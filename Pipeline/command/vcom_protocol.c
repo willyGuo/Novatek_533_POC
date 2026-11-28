@@ -56,6 +56,14 @@ int vcom_write_frame(VCOM_WRITE write, void *context, unsigned type,
     put32(h+8,request_id); put32(h+12,transfer_id); put32(h+16,sequence);
     put32(h+20,(uint32_t)size); put32(h+24,vcom_crc32(0,payload,size));
     put32(h+28,vcom_crc32(0,h,28));
+    /* A nonmultiple of 64 ends in a short packet at both USB 2.0 speeds. */
+    size_t frame_size = sizeof(h) + size;
+    if (type == VCOM_RAW_DATA && size && size <= VCOM_RAW_CHUNK && frame_size % 64U != 0) {
+        unsigned char frame[VCOM_HEADER_SIZE + VCOM_RAW_CHUNK];
+        memcpy(frame, h, sizeof(h));
+        memcpy(frame + sizeof(h), payload, size);
+        return write(context, frame, frame_size);
+    }
     if (write(context,h,sizeof(h))) return -1;
     return size ? write(context,payload,size) : 0;
 }

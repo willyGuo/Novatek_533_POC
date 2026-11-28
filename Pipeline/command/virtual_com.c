@@ -41,7 +41,7 @@ static int started, stopping, linked, negotiated;
 static int upload_busy;
 static uint32_t link_epoch, stream_epoch, transfer_counter, capture_counter;
 static uint32_t ack_transfer, ack_epoch;
-static int ack_result, accept_ack;
+static int ack_result, accept_ack, accept_retry;
 static COMMAND_STATE receive_state;
 /* Owned by the command worker. The calibration must not survive a link change. */
 static uint32_t nuc_epoch;
@@ -89,7 +89,7 @@ static int raw_session_result(uint32_t epoch)
     pthread_mutex_lock(&state_lock);
     int result = VCOM_RAW_LINK_LOST;
     if (started && !stopping && linked && negotiated && epoch == stream_epoch)
-        result = ack_result < 0 ? VCOM_RAW_PC_REJECTED : 0;
+        result = ack_result < 0 ? ack_result : 0;
     pthread_mutex_unlock(&state_lock);
     return result;
 }
@@ -118,7 +118,7 @@ void virtual_com_link_down(void)
 {
     pthread_mutex_lock(&state_lock);
     linked=negotiated=0; ++stream_epoch;
-    ack_result=-1; pthread_cond_broadcast(&ack_cond);
+    ack_result=VCOM_RAW_LINK_LOST; pthread_cond_broadcast(&ack_cond);
     pthread_cond_broadcast(&request_cond);
     pthread_mutex_unlock(&state_lock);
     liveview_remote_bpr_cancel();
@@ -126,7 +126,7 @@ void virtual_com_link_down(void)
 
 int virtual_com_raw(uint32_t id,uint32_t session,uint32_t expected_epoch,const char *kind,const char *stage,
     const char *filename,uint64_t index,uint64_t timestamp,const unsigned char *data,
-    size_t size,unsigned width,unsigned height)
+    size_t size,unsigned width,unsigned height,int allow_retry)
 {
     char json[640];
     uint32_t epoch,transfer,sequence=0,crc=0;
@@ -139,6 +139,7 @@ int virtual_com_raw(uint32_t id,uint32_t session,uint32_t expected_epoch,const c
     epoch=expected_epoch;
     transfer=++transfer_counter; if (!transfer) transfer=++transfer_counter;
     ack_transfer=transfer; ack_epoch=epoch; ack_result=0; accept_ack=0;
+    accept_retry=allow_retry;
     pthread_mutex_unlock(&state_lock);
     ret = raw_session_result(epoch);
     if (ret) goto done;
@@ -168,7 +169,7 @@ int virtual_com_raw(uint32_t id,uint32_t session,uint32_t expected_epoch,const c
     while (!ack_result && !stopping && linked && epoch==stream_epoch && !wait_ret)
         wait_ret=pthread_cond_timedwait(&ack_cond,&state_lock,&deadline);
     if (stopping || !linked || epoch!=stream_epoch) ret=VCOM_RAW_LINK_LOST;
-    else if (ack_result<0) ret=VCOM_RAW_PC_REJECTED;
+    else if (ack_result<0) ret=ack_result;
     else ret=ack_result==1 ? 0 : VCOM_RAW_ACK_TIMEOUT;
     pthread_mutex_unlock(&state_lock);
     goto done;
@@ -177,7 +178,9 @@ write_failed:
 done:
     if (ret) printf("Virtual COM RAW failed: capture=%u transfer=%u packet=%u result=%d\n",
         session,transfer,sequence ? sequence-1 : 0,ret);
-    pthread_mutex_lock(&state_lock); ack_transfer=0; accept_ack=0; pthread_mutex_unlock(&state_lock);
+    pthread_mutex_lock(&state_lock);
+    ack_transfer=0; accept_ack=0; accept_retry=0;
+    pthread_mutex_unlock(&state_lock);
     pthread_mutex_unlock(&raw_lock);
     return ret;
 }
@@ -370,7 +373,7 @@ static const char *send_nuc_raw(uint32_t id, LIVEVIEW_NUC_ACTION action)
     if (!error && virtual_com_raw(id, virtual_com_capture_id(), nuc_epoch, "nuc",
         high ? "nuc_high" : "nuc_low",
         high ? "nuc_high_raw16_640x480.raw" : "nuc_low_raw16_640x480.raw",
-        0, 0, raw, NUC_TABLE_BYTES, 640, 480) != 0)
+        0, 0, raw, NUC_TABLE_BYTES, 640, 480, 0) != 0)
         error = "NUC_RAW_TRANSFER_FAILED";
     free(raw);
     if (!error) {
@@ -475,11 +478,12 @@ static void execute(char *line)
         liveview_remote_bpr_cancel();
         cfg_upload_abort();set_upload_busy(0);
         pthread_mutex_lock(&state_lock);
-        negotiated=1; epoch=++stream_epoch; ack_result=-1; pthread_cond_broadcast(&ack_cond);
+        negotiated=1; epoch=++stream_epoch; ack_result=VCOM_RAW_LINK_LOST; pthread_cond_broadcast(&ack_cond);
         pthread_mutex_unlock(&state_lock);
         snprintf(json,sizeof(json),"{\"ok\":true,\"protocol\":1,\"device\":\"NT533\",\"firmware\":\"%s\","
             "\"link_session\":%u,\"width\":640,\"height\":480,\"container_bits\":16,\"sensor_bits\":12,"
-            "\"raw_chunk\":%u,\"raw_ack\":true,\"firmware_dfu\":%s,\"nuc_raw_calibration\":true,"
+            "\"raw_chunk\":%u,\"raw_ack\":true,\"record_crc_retry\":true,"
+            "\"firmware_dfu\":%s,\"nuc_raw_calibration\":true,"
             "\"bpr_capture\":true,\"table_upload\":true,"
             "\"cfg_upload\":true,\"file_download\":true,\"cfg_chunk\":%u,\"cfg_max_bytes\":%u,"
             "\"cfg_targets\":{\"app_cfg\":\"%s\",\"isp_cfg\":\"%s\"},"
@@ -640,9 +644,12 @@ static int receive_line(void *unused,const char *line,size_t size)
     unsigned transfer; char result[8],extra;
     if (sscanf(line,"@0 ACK %u %7s %c",&transfer,result,&extra)==2) {
         pthread_mutex_lock(&state_lock);
-        if (transfer && transfer==ack_transfer && ack_epoch==stream_epoch &&
-            ((accept_ack && !strcmp(result,"OK")) || !strcmp(result,"ERROR"))) {
-            ack_result=!strcmp(result,"OK") ? 1 : -1; pthread_cond_broadcast(&ack_cond);
+        if (transfer && transfer==ack_transfer && ack_epoch==stream_epoch && !ack_result) {
+            if (accept_ack && !strcmp(result,"OK")) ack_result=1;
+            else if (!strcmp(result,"ERROR")) ack_result=VCOM_RAW_PC_REJECTED;
+            else if (!strcmp(result,"RETRY"))
+                ack_result=accept_retry ? VCOM_RAW_RETRY : VCOM_RAW_PC_REJECTED;
+            if (ack_result) pthread_cond_broadcast(&ack_cond);
         }
         pthread_mutex_unlock(&state_lock); return 0;
     }
@@ -672,7 +679,7 @@ void virtual_com_stop(void)
 {
     pthread_mutex_lock(&state_lock);
     if (!started) { pthread_mutex_unlock(&state_lock); return; }
-    stopping=1; negotiated=0; ack_result=-1;
+    stopping=1; negotiated=0; ack_result=VCOM_RAW_LINK_LOST;
     pthread_cond_broadcast(&ack_cond); pthread_cond_broadcast(&request_cond);
     pthread_mutex_unlock(&state_lock);
     pthread_join(worker,NULL);

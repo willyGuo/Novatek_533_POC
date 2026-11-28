@@ -26,7 +26,7 @@ RAW owner copies a valid frame → fixed RAM capture slot
                              background RAW sender
                                       ↓ framed chunks / CRC
                        PC background file writer → disk commit
-                                      ↓ ACK OK / ERROR
+                                      ↓ ACK OK / ERROR / RETRY
                                saved count / event
 ```
 
@@ -180,15 +180,17 @@ RAW_BEGIN metadata：
 
 `session_id` 識別一次 Snapshot、Recording 或單張 NUC 擷取，`link_session` 識別本次 HELLO 協商。一般擷取以兩者和 kind 歸組，`timestamp_us` 來自 SDK frame timestamp。Recording 的 `frame_index` 從 0 起算。NUC 單張擷取的 `frame_index` 和 `timestamp_us` 為 0。`sensor_bits=12` 表示感測器名義範圍，傳輸保留完整 UINT16。
 
-RAW_DATA 每包最多 16384 bytes。640×480 RAW 共 614400 bytes，38 包 DATA。RAW_END：
+RAW_DATA 每包最多 16384 bytes。640×480 RAW 共 614400 bytes，38 包 DATA。533 可將 RAW_DATA 表頭與 payload 合成一次 CDC 寫入，合併長度需在 USB 封包邊界前結束。RAW_END payload 如下。
 
 ```json
 {"bytes":614400,"crc32":1234567890}
 ```
 
-crc32 是整張 RAW 的實際 CRC。PC 檢查每包 CRC、transfer／request／sequence、總長度與整張 CRC。Snapshot 與 Recording 會寫 `.raw.part`、同步寫入磁碟、保存 `frames.jsonl`、改名為 `.raw`，更新 `manifest.json` 後回 ACK OK。NUC 擷取在 Toolkit 記憶體確認整張 RAW 後回 ACK OK，並將數值累加至當前溫點。中斷或錯誤會回 ACK ERROR，放棄當前 RAW。
+crc32 是整張 RAW 的實際 CRC。PC 檢查每包 CRC、transfer／request／sequence、總長度與整張 CRC。Snapshot 與 Recording 會寫 `.raw.part`、同步寫入磁碟、保存 `frames.jsonl`、改名為 `.raw`，更新 `manifest.json` 後回 ACK OK。NUC 擷取在 Toolkit 記憶體確認整張 RAW 後回 ACK OK，並將數值累加至當前溫點。
 
-SoC 只在收到 RAW_END 之後的有效 ACK OK 才計數；提前 OK 不採用，ERROR 可提早取消。RAW_END 後等待 ACK 最多 10 秒，失敗停止這次擷取。PC 有固定大小背景佇列；佇列滿、磁碟失敗或 20 秒無資料會取消傳輸。未提供自動 RAW 重送。錄影輸出張數依 PC 寫入速度，不保證連續影格，skipped 可用來觀察跳過數量。
+SoC 只在收到 RAW_END 之後的有效 ACK OK 才計數。提前 OK 會被忽略，ERROR 可提早取消。RAW_END 後等待 ACK 最多 10 秒。PC 有固定大小背景佇列，佇列滿、磁碟失敗或 20 秒無資料會取消傳輸。錄影使用 `skipped` 記錄因 PC 尚在接收或存檔而略過的影格。
+
+HELLO 回覆包含 `record_crc_retry:true` 時，由 Toolkit 啟動的一般錄影可在目前影格的 RAW_DATA 或 RAW_END payload CRC 錯誤時回覆 `@0 ACK <transfer_id> RETRY`。Toolkit 會先清除該張的 `.raw.part`。533 中止該 transfer，使用新的 `transfer_id` 重送同一張 RAW，保留原本的 capture session、影格編號與檔名。每張最多重送一次。其他錯誤使用 ACK ERROR。收到停止指令、斷線或重送失敗時，結束本次擷取。
 
 FFC 到期時會先完成正在傳送的錄影 RAW，再執行快門校正。校正期間保留同一筆錄影的計數，校正完成後繼續擷取。Toolkit 在收到 `STATUS` 的 `shutter_calibrating:true` 且目前沒有 RAW 傳輸時顯示暫停狀態。USB 寫入失敗、PC 拒收、存檔 ACK 逾時與校正失敗會記錄各自的停止原因，未完成的 RAW 會從 PC 暫存清除。
 

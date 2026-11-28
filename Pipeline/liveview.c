@@ -1597,7 +1597,7 @@ static int snapshot_write_job(UINT32 id,int final_is_input,int has_agc,int has_d
         snprintf(filename,sizeof(filename),"snapshot_%04u_%s_raw16_%ux%u.raw",id,tags[stage],RAW_ACTIVE_W,RAW_ACTIVE_H);
         if (virtual_com_raw(g_snapshot_writer.request_id,g_snapshot_writer.capture_id,g_snapshot_writer.link_session,"snapshot",
                 raw_stage_name(stage),filename,id,g_snapshot_writer.timestamp_us,buffers[stage],
-                SNAPSHOT_FRAME_BYTES,RAW_ACTIVE_W,RAW_ACTIVE_H)) return -1;
+                SNAPSHOT_FRAME_BYTES,RAW_ACTIVE_W,RAW_ACTIVE_H,0)) return -1;
     }
     return 0;
 }
@@ -1721,12 +1721,34 @@ static const char *raw_recording_transfer_error(int result)
         default: return "RAW transfer failed";
     }
 }
+
+/* The snapshot writer owns the image buffer until both attempts have finished. */
+static int raw_recording_send(uint32_t request_id,int allow_retry)
+{
+    for (;;) {
+        int result = virtual_com_raw(request_id,g_raw_recording.capture_id,g_raw_recording.link_session,
+            "recording",raw_stage_name(g_raw_recording.type),g_raw_recording.path,
+            g_raw_recording.sequence-1U,g_raw_recording.timestamp_us,g_snapshot_writer.input_buffer,
+            SNAPSHOT_FRAME_BYTES,RAW_ACTIVE_W,RAW_ACTIVE_H,allow_retry);
+        if (result != VCOM_RAW_RETRY) return result;
+
+        pthread_mutex_lock(&g_snapshot_writer.lock);
+        int active = g_raw_recording.active && !g_snapshot_writer.exit_requested;
+        pthread_mutex_unlock(&g_snapshot_writer.lock);
+        if (!active) return result;
+
+        allow_retry = 0;
+        printf("RAW recording: resending frame %llu after PC CRC failure\n",
+            g_raw_recording.sequence-1U);
+    }
+}
+
 static void *snapshot_writer_thread(void *arg)
 {
     (void)arg;
     for (;;) {
         UINT32 id,request_id;
-        int final_is_input,has_agc,has_dns,recording,ret;
+        int final_is_input,has_agc,has_dns,recording,allow_retry,ret;
         char event[384];
         pthread_mutex_lock(&g_snapshot_writer.lock);
         while (!g_snapshot_writer.pending && !g_raw_recording.event_pending && !g_snapshot_writer.exit_requested)
@@ -1742,21 +1764,19 @@ static void *snapshot_writer_thread(void *arg)
             pthread_mutex_unlock(&g_snapshot_writer.lock); break;
         }
         recording=g_raw_recording.job; id=g_snapshot_writer.snapshot_id;
+        allow_retry=recording && !g_raw_recording.bpr_capture;
         request_id=recording?g_raw_recording.request_id:g_snapshot_writer.request_id;
         final_is_input=g_snapshot_writer.final_is_input;
         has_agc=g_snapshot_writer.has_agc_output; has_dns=g_snapshot_writer.has_dns;
         g_snapshot_writer.pending=0;
         pthread_mutex_unlock(&g_snapshot_writer.lock);
-        if (recording) {
-            ret=virtual_com_raw(request_id,g_raw_recording.capture_id,g_raw_recording.link_session,"recording",raw_stage_name(g_raw_recording.type),
-                g_raw_recording.path,g_raw_recording.sequence-1U,g_raw_recording.timestamp_us,
-                g_snapshot_writer.input_buffer,SNAPSHOT_FRAME_BYTES,RAW_ACTIVE_W,RAW_ACTIVE_H);
-        } else ret=snapshot_write_job(id,final_is_input,has_agc,has_dns);
+        if (recording) ret=raw_recording_send(request_id,allow_retry);
+        else ret=snapshot_write_job(id,final_is_input,has_agc,has_dns);
         pthread_mutex_lock(&g_snapshot_writer.lock);
         if (recording) {
             g_raw_recording.job=0;
             if (!ret) ++g_raw_recording.saved;
-            else {
+            else if (ret != VCOM_RAW_RETRY) {
                 const char *reason = raw_recording_transfer_error(ret);
                 raw_recording_stop_locked(reason);
                 /* The in-flight frame can fail after a Stop request. */

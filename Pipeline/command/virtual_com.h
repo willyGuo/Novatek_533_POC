@@ -19,9 +19,10 @@ enum {
     VCOM_RAW_ACK_TIMEOUT = -3,
     VCOM_RAW_PC_REJECTED = -4,
     VCOM_RAW_INVALID = -5,
+    VCOM_RAW_RETRY = -6,
 };
 /* Background RAW sender only. Wait for the PC to acknowledge the verified payload. */
 int virtual_com_raw(uint32_t request_id, uint32_t session_id, uint32_t link_session, const char *kind,
     const char *stage, const char *filename, uint64_t frame_index, uint64_t timestamp_us,
-    const unsigned char *data, size_t size, unsigned width, unsigned height);
+    const unsigned char *data, size_t size, unsigned width, unsigned height, int allow_retry);
 #endif
