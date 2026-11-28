@@ -12,49 +12,10 @@
 #define MENU_OPTION_REFRESH (-2)
 
 typedef struct {
-	int af_enable;
-	int wdr_enable;
-	int defog_enable;
-	int three_dnr_enable;
+
 	int liveview_mirror;
 	int pseudo_color_mode;
 } VIDEOPROC_ISP_SETTINGS;
-
-static VIDEOPROC_ISP_SETTINGS g_videoproc_isp_runtime = {
-	.af_enable = 1,
-	.wdr_enable = 1,
-	.defog_enable = 1,
-	.three_dnr_enable = 1,
-};
-
-void videoproc_isp_set_runtime(int af_enable, int wdr_enable,
-				       int defog_enable, int three_dnr_enable)
-{
-	g_videoproc_isp_runtime.af_enable = af_enable ? 1 : 0;
-	g_videoproc_isp_runtime.wdr_enable = wdr_enable ? 1 : 0;
-	g_videoproc_isp_runtime.defog_enable = defog_enable ? 1 : 0;
-	g_videoproc_isp_runtime.three_dnr_enable = three_dnr_enable ? 1 : 0;
-}
-
-int videoproc_isp_is_af_enabled(void)
-{
-	return g_videoproc_isp_runtime.af_enable;
-}
-
-int videoproc_isp_is_wdr_enabled(void)
-{
-	return g_videoproc_isp_runtime.wdr_enable;
-}
-
-int videoproc_isp_is_defog_enabled(void)
-{
-	return g_videoproc_isp_runtime.defog_enable;
-}
-
-int videoproc_isp_is_3dnr_enabled(void)
-{
-	return g_videoproc_isp_runtime.three_dnr_enable;
-}
 
 static int videoproc_isp_read_option(void)
 {
@@ -91,12 +52,6 @@ static int videoproc_isp_read_option(void)
 static int videoproc_isp_load_pending(VIDEOPROC_ISP_SETTINGS *pending)
 {
 	if (pending == NULL ||
-	    app_config_get_int("videoproc_af_enable", &pending->af_enable) != 0 ||
-	    app_config_get_int("videoproc_wdr_enable", &pending->wdr_enable) != 0 ||
-	    app_config_get_int("videoproc_defog_enable",
-			       &pending->defog_enable) != 0 ||
-	    app_config_get_int("videoproc_3dnr_enable",
-			       &pending->three_dnr_enable) != 0 ||
 	    app_config_get_int("liveview_mirror",
 			       &pending->liveview_mirror) != 0 ||
 	    app_config_get_int("pseudo_color_mode",
@@ -161,78 +116,32 @@ int videoproc_isp_menu_run(void)
 		}
 		printf("----------------------------------------\n");
 		printf("VideoProc / ISP setting\n");
-		printf(" 1. AF on/off\n");
-		printf(" 2. WDR on/off\n");
-		printf(" 3. DEFOG on/off\n");
-		printf(" 4. 3DNR + 3DNR statistics on/off\n");
-		printf(" 5. All on\n");
-		printf(" 6. All off\n");
-		printf(" 7. Gamma on/off\n");
-		printf(" 8. Horizontal mirror on/off\n");
-		printf(" 9. Pseudo color mode\n");
-		printf(" 0. Back\n");
+		printf("1. Gamma on/off\n");
+		printf("2. Horizontal mirror on/off\n");
+		printf("3. Pseudo color mode\n");
+		printf("0. Back\n");
 		printf("----------------------------------------\n");
-		printf("runtime: AF=%s, WDR=%s, DEFOG=%s, 3DNR=%s\n",
-		       videoproc_isp_is_af_enabled() ? "on" : "off",
-		       videoproc_isp_is_wdr_enabled() ? "on" : "off",
-		       videoproc_isp_is_defog_enabled() ? "on" : "off",
-		       videoproc_isp_is_3dnr_enabled() ? "on" : "off");
-		printf("pending CFG: AF=%s, WDR=%s, DEFOG=%s, 3DNR=%s\n",
-		       pending.af_enable ? "on" : "off",
-		       pending.wdr_enable ? "on" : "off",
-		       pending.defog_enable ? "on" : "off",
-		       pending.three_dnr_enable ? "on" : "off");
+
 		printf("Horizontal mirror: runtime=%s, pending CFG=%s\n",
 		       liveview_get_mirror() ? "on" : "off",
 		       pending.liveview_mirror ? "on" : "off");
 		printf("Pseudo color: runtime=%s, pending CFG=%s\n",
 		       pseudo_mode_name(pseudo_get_mode()),
 		       pseudo_mode_name(pending.pseudo_color_mode));
-		printf("AF/WDR/DEFOG/3DNR/mirror take effect after Liveview Restart\n");
 
 		option = videoproc_isp_read_option();
 		switch (option) {
 		case 1:
-			ret = videoproc_isp_prompt_bool(
-				"AF", "videoproc_af_enable", pending.af_enable);
-			break;
-
-		case 2:
-			ret = videoproc_isp_prompt_bool(
-				"WDR", "videoproc_wdr_enable", pending.wdr_enable);
-			break;
-
-		case 3:
-			ret = videoproc_isp_prompt_bool(
-				"DEFOG", "videoproc_defog_enable",
-				pending.defog_enable);
-			break;
-
-		case 4:
-			ret = videoproc_isp_prompt_bool(
-				"3DNR + 3DNR statistics",
-				"videoproc_3dnr_enable", pending.three_dnr_enable);
-			break;
-
-		case 5:
-			ret = app_config_update_videoproc_isp(1, 1, 1, 1);
-			break;
-
-		case 6:
-			ret = app_config_update_videoproc_isp(0, 0, 0, 0);
-			break;
-
-		case 7:
 			ret = gamma_menu_run();
 			break;
 
-		case 8:
+		case 2:
 			ret = videoproc_isp_prompt_bool(
 				"Horizontal mirror", "liveview_mirror",
 				pending.liveview_mirror);
 			break;
 
-		case 9:
+		case 3:
 			ret = videoproc_isp_prompt_pseudo_color(
 				pending.pseudo_color_mode);
 			break;

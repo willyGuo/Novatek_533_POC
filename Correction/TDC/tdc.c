@@ -55,6 +55,16 @@ static TDC_MEM tdc_buffer[1];
 static TDC_IMAGE_LAYOUT g_tdc_layout;
 static TDC_CAPTURE_RAW_CB g_tdc_capture_raw;
 static int g_tdc_enabled;
+static UINT32 g_tdc_generation;
+static int (*g_tdc_calibration_state)(const char *, int);
+void tdc_bind_calibration_state_callback(int (*callback)(const char *, int))
+{
+    g_tdc_calibration_state = callback;
+}
+UINT32 tdc_correction_generation(void)
+{
+    return __atomic_load_n(&g_tdc_generation, __ATOMIC_RELAXED);
+}
 static int g_tdc_sensor_table_loaded;
 static int g_tdc_lens_table_loaded;
 static UINT32 g_tdc_interval_sec = TDC_DEFAULT_INTERVAL_SEC;
@@ -220,12 +230,12 @@ int tdc_menu_run(void)
 	while (running) {
 		printf("----------------------------------------\n");
 		printf("TDC menu\n");
-		printf(" 1. Sensor TDC Calibration\n");
-		printf(" 2. Lens TDC Calibration\n");
-		printf(" 3. Reload\n");
-		printf(" 4. Show Current Sensor Temperature\n");
-		printf(" 5. Show Current Lens Temperature\n");
-		printf(" 0. Back\n");
+		printf("1. Sensor TDC Calibration\n");
+		printf("2. Lens TDC Calibration\n");
+		printf("3. Reload\n");
+		printf("4. Show Current Sensor Temperature\n");
+		printf("5. Show Current Lens Temperature\n");
+		printf("0. Back\n");
 		printf("----------------------------------------\n");
 		printf("runtime: %s, Sensor table=%s, Lens table=%s, interval=%u sec\n",
 		       g_tdc_enabled ? "on" : "off",
@@ -235,6 +245,9 @@ int tdc_menu_run(void)
 		printf("Settings: CFG Setting -> TDC setting\n");
 
 		option = tdc_menu_read_option();
+        if (option >= 1 && option <= 3 && g_tdc_calibration_state &&
+            g_tdc_calibration_state("TDC", 1) != 0)
+            continue;
 		switch (option) {
 		case 1:
 			ret = tdc_sensor_calibrate();
@@ -268,6 +281,11 @@ int tdc_menu_run(void)
 			printf("Invalid option\n");
 			break;
 		}
+        if (option >= 1 && option <= 3 && ret == 0 && tdc_table_is_loaded())
+            ret = tdc_update_correction_table();
+        if (option >= 1 && option <= 3 && g_tdc_calibration_state)
+            g_tdc_calibration_state("TDC", 0);
+
 	}
 
 	return ret;
@@ -897,11 +915,12 @@ HD_RESULT tdc_update_correction_table(void)
 	UINT32 correction_table_size;
 	const float *dcc_k_ptr;
 	const float *lc_k_ptr;
-	int16_t *out_plus_ptr;
-	int16_t *out_minus_ptr;
+	UINT16 *out_plus_ptr;
+	UINT16 *out_minus_ptr;
 	float correction;
 	int16_t TDC_value;
 	UINT32 i;
+    int changed = 0;
 
 	if (tdc_validate_image_layout() != 0) {
 		return HD_ERR_NG;
@@ -925,13 +944,11 @@ HD_RESULT tdc_update_correction_table(void)
 	}
 	diff_Temp_LC = Temp_LC - TDC_REFERENCE_TEMPERATURE_C;
 
-	memset((void *)tdc_buffer->TDC_PLUS_va, 0, pixel_count);
-	memset((void *)tdc_buffer->TDC_MINUS_va, 0, pixel_count);
 
 	dcc_k_ptr = (const float *)tdc_buffer->DCC_K_va;
 	lc_k_ptr = (const float *)tdc_buffer->LC_K_va;
-	out_plus_ptr = (int16_t *)tdc_buffer->TDC_PLUS_va;
-	out_minus_ptr = (int16_t *)tdc_buffer->TDC_MINUS_va;
+	out_plus_ptr = (UINT16 *)tdc_buffer->TDC_PLUS_va;
+	out_minus_ptr = (UINT16 *)tdc_buffer->TDC_MINUS_va;
 
 	for (i = 0; i < pixel_count; i++) {
 		correction = dcc_k_ptr[i] * diff_Temp_DCC + lc_k_ptr[i] * diff_Temp_LC;
@@ -939,16 +956,17 @@ HD_RESULT tdc_update_correction_table(void)
 		TDC_value = tdc_clip_correction(correction);
 
 
-		if (TDC_value > 0) {
-			out_plus_ptr[i] =  (UINT16) TDC_value;
-		} else if (TDC_value < 0) {
-			out_minus_ptr[i] = (UINT16)(-TDC_value);
-		}
+        UINT16 plus = TDC_value > 0 ? (UINT16)TDC_value : 0;
+        UINT16 minus = TDC_value < 0 ? (UINT16)(-(INT32)TDC_value) : 0;
+        if (out_plus_ptr[i] != plus || out_minus_ptr[i] != minus) changed = 1;
+        out_plus_ptr[i] = plus;
+        out_minus_ptr[i] = minus;
 
 	}
 
 	hd_common_mem_flush_cache((void *)tdc_buffer->TDC_PLUS_va, correction_table_size);
 	hd_common_mem_flush_cache((void *)tdc_buffer->TDC_MINUS_va, correction_table_size);
+	if (changed) __atomic_add_fetch(&g_tdc_generation, 1U, __ATOMIC_RELAXED);
 	return HD_OK;
 }
 

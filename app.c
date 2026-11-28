@@ -4,8 +4,9 @@
 #include "Driver/I2C/i2c.h"
 #include "Pipeline/menu.h"
 #include "Pipeline/liveview.h"
+#include "Pipeline/command/virtual_com.h"
 
-static const char g_app_version[] = "v3.5.0";
+static const char g_app_version[] = "v4.0.4";
 
 const char *app_get_version(void)
 {
@@ -40,7 +41,11 @@ int app_init(void)
 		return -1;
 	}
 
+    if (virtual_com_start() != 0) {
+        liveview_deinit(); I2C_0_Deinit(); return -1;
+    }
 	if (liveview_start() != 0) {
+        virtual_com_stop();
 		liveview_deinit();
 		I2C_0_Deinit();
 		return -1;
@@ -56,6 +61,7 @@ int app_run(void)
 
 void app_deinit(void)
 {
+    virtual_com_stop();
 	liveview_deinit();
 	I2C_0_Deinit();
 }

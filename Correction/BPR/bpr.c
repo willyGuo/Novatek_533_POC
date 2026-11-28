@@ -17,15 +17,14 @@
 #include <kwrap/util.h>
 #include "hdal.h"
 #include "hd_videocapture.h"
-#include "bpr.h"
+#include "bpr_table.h"
 #include "../../Config/hardware_config.h"
 #include "../../Config/app_config.h"
 #include "../NUC/nuc.h"
 
-#define VENDOR_DPC_DIR "/mnt/userdata/thermal_op"
-#define VENDOR_DPC_BIN_PATH VENDOR_DPC_DIR "/dpc_table.bin"
+#define VENDOR_DPC_DIR BPR_DPC_DIR
+#define VENDOR_DPC_BIN_PATH BPR_DPC_PATH
 #define VENDOR_DPC_BIN_TEMP_PATH VENDOR_DPC_BIN_PATH ".new"
-#define BPR_MAX_DP_COUNT 4095U
 
 #define BPR_RAW_WIDTH 640U
 #define BPR_RAW_HEIGHT 480U
@@ -112,11 +111,10 @@ static void print_sensor_crop_setting(const ISPT_SENSOR_MODE_INFO *sensor_mode_i
 
 
 static IQT_DPC_PARAM dpc_param = {0};
+_Static_assert(sizeof(dpc_param.dpc.table) == BPR_DPC_TABLE_BYTES, "DPC file size must match the ISP SDK");
 static IQT_SHADING_PARAM shading_par;
 static unsigned int g_bpr_threshold = 15;
 static int g_bpr_enabled = 1;
-static unsigned int g_runtime_bpr_threshold = 15;
-static int g_runtime_bpr_enabled;
 static BPR_CALIBRATION_STATE_CB g_bpr_calibration_state;
 
 void bpr_bind_calibration_state_callback(
@@ -136,7 +134,7 @@ unsigned int bpr_get_threshold(void)
 	return g_bpr_threshold;
 }
 
-int bpr_set_enabled(int enable)
+int bpr_set_isp_enabled(int enable, int *previous)
 {
 	int ret;
 	IQT_DPC_PARAM switch_param = {0};
@@ -148,6 +146,10 @@ int bpr_set_enabled(int enable)
 		return ret;
 	}
 
+	if (previous != NULL)
+		*previous = !!switch_param.dpc.enable;
+	if (previous != NULL && !!switch_param.dpc.enable == !!enable)
+		return 0;
 	switch_param.dpc.enable = enable ? 1 : 0;
 	ret = vendor_isp_set_iq(IQT_ITEM_DPC_PARAM, &switch_param);
 	if (ret < 0) {
@@ -155,7 +157,15 @@ int bpr_set_enabled(int enable)
 		return ret;
 	}
 
-	g_bpr_enabled = switch_param.dpc.enable;
+	return 0;
+}
+
+int bpr_set_enabled(int enable)
+{
+	int ret = bpr_set_isp_enabled(enable, NULL);
+	if (ret != 0)
+		return ret;
+	g_bpr_enabled = !!enable;
 	printf("BPR %s\n", g_bpr_enabled ? "on" : "off");
 	return 0;
 }
@@ -192,15 +202,15 @@ int bpr_load_table(void)
 	}
 
 	read_size = fread(table_buf, 1, table_size, fp);
+	int complete = read_size == table_size && fgetc(fp) == EOF && !ferror(fp);
 	if (fclose(fp) != 0) {
 		printf("close DPC table fail: %s\r\n", VENDOR_DPC_BIN_PATH);
 		fp = NULL;
 		goto exit;
 	}
 	fp = NULL;
-	if (read_size != table_size) {
-		printf("invalid DPC table size=%u, expected=%u\r\n",
-		       (unsigned int)read_size, (unsigned int)table_size);
+	if (!complete || !bpr_dpc_table_valid((const unsigned char *)table_buf, table_size)) {
+		printf("invalid DPC table: %s\r\n", VENDOR_DPC_BIN_PATH);
 		goto exit;
 	}
 
@@ -303,30 +313,6 @@ exit:
 	}
 	free(table_buf);
 	return ret;
-}
-
-void bpr_set_runtime_enabled(int enable)
-{
-	g_runtime_bpr_enabled = enable ? 1 : 0;
-	printf("Runtime BPR %s\n",
-	       g_runtime_bpr_enabled ? "on" : "off");
-}
-
-int bpr_is_runtime_enabled(void)
-{
-	return g_runtime_bpr_enabled;
-}
-
-void bpr_set_runtime_threshold(unsigned int threshold)
-{
-	g_runtime_bpr_threshold = threshold;
-	printf("Runtime BPR threshold=%u RAW8 DN\n",
-	       g_runtime_bpr_threshold);
-}
-
-unsigned int bpr_get_runtime_threshold(void)
-{
-	return g_runtime_bpr_threshold;
 }
 
 static int dpc_make_output_dir(void)
@@ -664,62 +650,6 @@ static int dpc_run_raw(const char *step_name, unsigned int sensor_id,
 	return 0;
 }
 
-int bpr_run_runtime_calibration(void)
-{
-	ISPT_RAW_INFO raw_info = {0};
-	ISPT_SENSOR_MODE_INFO sensor_mode_info;
-	CAL_ALG_DP_RST dp_rst;
-	char *raw_buf = NULL;
-	char *tmp_buf = NULL;
-	UINT32 *dp_buf = NULL;
-	unsigned int raw_size;
-	int ret = -1;
-
-	if (!g_runtime_bpr_enabled) {
-		return 0;
-	}
-
-	raw_info.id = g_thermal_pipeline_id;
-	if (dpc_get_sensor_info(g_thermal_pipeline_id, &sensor_mode_info) != 0) {
-		printf("Runtime BPR get sensor info fail\n");
-		return -1;
-	}
-	raw_size = sensor_mode_info.info.crp_size.w *
-		sensor_mode_info.info.crp_size.h;
-	print_sensor_crop_setting(&sensor_mode_info);
-	printf("Runtime BPR start: threshold=%u RAW8 DN, raw_size=%u\r\n",
-	       g_runtime_bpr_threshold, raw_size);
-
-	if (dpc_alloc_buf(raw_size, BPR_MAX_DP_COUNT,
-			  &raw_buf, &tmp_buf, &dp_buf) != 0) {
-		goto exit;
-	}
-
-	memset(&dp_rst, 0, sizeof(dp_rst));
-	if (dpc_run_raw("Runtime BPR Shutter Close Pixel",
-			g_thermal_pipeline_id, &raw_info, &sensor_mode_info,
-			raw_buf, tmp_buf, dp_buf, raw_size,
-			g_runtime_bpr_threshold, 0, BPR_MAX_DP_COUNT,
-			DP_PARAM_CHGFMT_AUTO, &dp_rst) != 0) {
-		goto exit;
-	}
-
-	if (dpc_save_bin(dp_buf) != 0) {
-		goto exit;
-	}
-
-	if (bpr_load_table() != 0) {
-		goto exit;
-	}
-
-	printf("Runtime BPR calibration done\n");
-	ret = 0;
-
-exit:
-	dpc_free_buf(&raw_buf, &tmp_buf, &dp_buf);
-	return ret;
-}
-
 static int dpc_run_bright_dark(unsigned int sensor_id, unsigned int dpc_th, UINT32 max_cnt)
 {
 	ISPT_RAW_INFO raw_info = {0};
@@ -743,10 +673,9 @@ static int dpc_run_bright_dark(unsigned int sensor_id, unsigned int dpc_th, UINT
 		goto exit;
 	}
 
+	if (g_bpr_calibration_state && g_bpr_calibration_state("BPR", 1) != 0)
+		goto exit;
 	calibration_state = g_bpr_calibration_state;
-	if (calibration_state != 0) {
-		calibration_state("BPR", 1);
-	}
 
 	/* Manual BPR must inspect the sensor without old BPR/NUC correction. */
 	if (app_config_update_int("nuc_correction", 0) != 0 ||
@@ -1173,7 +1102,7 @@ int bpr_menu_run(void)
 	int ret = 0;
 	static char dbg_raw_file_path[64] = "/mnt/userdata/";
 
-	UINT32 max_cnt = BPR_MAX_DP_COUNT;
+	UINT32 max_cnt = BPR_DPC_MAX_POINTS;
 
 	printf("----------------------------------------\n");
 	printf("sample 2.10, lib: %x\r\n",get_dpc_lib_version());
@@ -1185,17 +1114,13 @@ int bpr_menu_run(void)
 	while (infinite_loop) {
 		printf("----------------------------------------\n");
 		printf("BPR menu\n");
-		printf(" 1. Bright/Dark BPR calibration\n");
-		printf(" 2. Reload BPR table\n");
-		printf(" 3. BPR debug on/off\n");
-		printf(" 0. Back\n");
+		printf("1. Bright/Dark BPR calibration\n");
+		printf("2. Reload BPR table\n");
+		printf("3. BPR debug on/off\n");
+		printf("0. Back\n");
 		printf("----------------------------------------\n");
-		printf("runtime: BPR=%s, threshold=%u RAW8 DN, "
-		       "Runtime BPR=%s, threshold=%u RAW8 DN\r\n",
-		       bpr_is_enabled() ? "on" : "off",
-		       bpr_get_threshold(),
-		       bpr_is_runtime_enabled() ? "on" : "off",
-		       bpr_get_runtime_threshold());
+		printf("runtime: BPR=%s, threshold=%u RAW8 DN\r\n",
+		       bpr_is_enabled() ? "on" : "off", bpr_get_threshold());
 		printf("Settings: CFG Setting -> BPR setting\r\n");
 
 		do {
@@ -1220,7 +1145,11 @@ int bpr_menu_run(void)
 
 		case 2:
 			// 從 SD 卡重新讀取 DPC table，直接套用到 ISP。
+			if (g_bpr_calibration_state && g_bpr_calibration_state("BPR table reload", 1) != 0)
+				break;
 			ret = bpr_load_table();
+			if (g_bpr_calibration_state)
+				g_bpr_calibration_state("BPR table reload", 0);
 			//printf("dpc_param 0x%x 0x%x\e\n",dpc_param.dpc.table[0],dpc_param.dpc.table[1]);
 			break;
 

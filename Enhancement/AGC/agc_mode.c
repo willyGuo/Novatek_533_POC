@@ -5,38 +5,31 @@
 #include <stdlib.h>
 #include <pthread.h>
 
-#include "agc_fieldscale.h"
 #include "agc_histogram_p1_p99.h"
-#include "agc_min_max_tone_curve.h"
+#include "agc_weighted.h"
 
 #define MENU_OPTION_REFRESH (-2)
 
 static AGC_MODE g_agc_mode = AGC_MODE_OFF;
-static AGC_MODE g_session_mode = AGC_MODE_OFF;
 static int g_requested_mode = -1;
 static pthread_mutex_t g_mode_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void agc_mode_begin_session(void)
 {
     pthread_mutex_lock(&g_mode_lock);
-    g_session_mode = g_agc_mode;
     g_requested_mode = -1;
     pthread_mutex_unlock(&g_mode_lock);
 }
 
-/* A different algorithm is saved for restart, not switched live. */
+/* The RAW worker applies the latest selection at a completed frame boundary. */
 int agc_mode_request(AGC_MODE mode)
 {
-    int ret = 0;
+    if (mode != AGC_MODE_OFF && mode != AGC_MODE_HISTOGRAM_P1_P99_CPU &&
+        mode != AGC_MODE_WEIGHTED_CPU) return -1;
     pthread_mutex_lock(&g_mode_lock);
-    if (mode != AGC_MODE_OFF && mode != g_session_mode) {
-        g_requested_mode = -1;
-        ret = 1;
-    } else {
-        g_requested_mode = (int)mode;
-    }
+    g_requested_mode = (int)mode;
     pthread_mutex_unlock(&g_mode_lock);
-    return ret;
+    return 0;
 }
 
 int agc_mode_take_request(void)
@@ -49,13 +42,10 @@ int agc_mode_take_request(void)
     return mode;
 }
 
-
 int agc_mode_set(AGC_MODE mode)
 {
 	if (mode != AGC_MODE_OFF &&
-	    mode != AGC_MODE_HISTOGRAM_P1_P99_CPU &&
-	    mode != AGC_MODE_MIN_MAX_TONE_CURVE_ISP &&
-	    mode != AGC_MODE_FIELDSCALE_CPU) {
+	    mode != AGC_MODE_HISTOGRAM_P1_P99_CPU && mode != AGC_MODE_WEIGHTED_CPU) {
 		return -1;
 	}
 
@@ -79,10 +69,8 @@ const char *agc_mode_name(AGC_MODE mode)
 	switch (mode) {
 	case AGC_MODE_HISTOGRAM_P1_P99_CPU:
 		return "Histogram P1/P99 AGC (CPU)";
-	case AGC_MODE_MIN_MAX_TONE_CURVE_ISP:
-		return "Min/Max Tone Curve AGC (ISP)";
-	case AGC_MODE_FIELDSCALE_CPU:
-		return "Fieldscale Local Adaptive AGC (CPU)";
+	case AGC_MODE_WEIGHTED_CPU:
+		return "Weighted Mapping AGC (CPU)";
 	case AGC_MODE_OFF:
 	default:
 		return "off";
@@ -129,12 +117,11 @@ int agc_menu_run(void)
 
 	while (running) {
 		printf("----------------------------------------\n");
-		printf("AGC menu (mutually exclusive)\n");
-		printf(" 1. Histogram P1/P99 (CPU)\n");
-		printf(" 2. Min/Max Tone Curve (ISP)\n");
-		printf(" 3. Fieldscale Local Adaptive AGC (CPU)\n");
-		printf(" 4. Disable all AGC\n");
-		printf(" 0. Back\n");
+		printf("AGC menu\n");
+		printf("1. Histogram P1/P99 (CPU)\n");
+		printf("2. Weighted Mapping (CPU)\n");
+		printf("3. Disable all AGC\n");
+		printf("0. Back\n");
 		printf("----------------------------------------\n");
 		printf("selected runtime AGC: %s\n",
 		       agc_mode_name(agc_mode_get()));
@@ -146,15 +133,19 @@ int agc_menu_run(void)
 			ret = agc_histogram_p1_p99_menu_run();
 			break;
 
-		case 2:
-			ret = agc_min_max_tone_curve_menu_run();
+		case 2: {
+			AGC_WEIGHTED_PARAMS params;
+			agc_weighted_get_params(&params);
+			printf("Weighted Mapping: %s, bins=1024, redistribution=on, RAW12\n",
+				agc_weighted_is_enabled() ? "on" : "off");
+			printf("Clip=%.1f, Gain High=%.1f, Low=%.1f, High Span=%u DN, Fast Optimize=%s (%u%%)\n",
+				params.clip_tenths / 10.0, params.gain_limit_tenths / 10.0,
+				params.gain_limit_low_tenths / 10.0, params.gain_limit_high_span_dn,
+				params.fast_optimize_enable ? "on" : "off", params.fast_optimize_strength_percent);
+			printf("Settings: CFG Setting -> AGC setting -> Weighted Mapping\n");
 			break;
-
+		}
 		case 3:
-			ret = agc_fieldscale_menu_run();
-			break;
-
-		case 4:
 			agc_mode_request(AGC_MODE_OFF);
 			printf("AGC off requested for next RAW frame\n");
 			printf("Saved CFG is unchanged; a Liveview restart may restore it\n");

@@ -30,5 +30,7 @@ int tdc_is_enabled(void);
 void tdc_set_interval_sec(UINT32 interval_sec);
 UINT32 tdc_get_interval_sec(void);
 int tdc_menu_run(void);
+UINT32 tdc_correction_generation(void);
+void tdc_bind_calibration_state_callback(int (*callback)(const char *, int));
 
 #endif /* TDC_H */

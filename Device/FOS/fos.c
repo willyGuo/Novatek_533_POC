@@ -245,7 +245,8 @@ int fos_adjust_once(void)
 	}
 
 	if (g_fos.calibration_state != NULL) {
-		g_fos.calibration_state("FOS", 1);
+		if (g_fos.calibration_state("FOS", 1) != 0)
+			goto exit;
 		calibration_active = 1;
 	}
 
@@ -341,8 +342,8 @@ int fos_menu_run(void)
 	while (running) {
 		printf("----------------------------------------\n");
 		printf("FOS menu\n");
-		printf(" 1. Run one-shot FOS adjustment\n");
-		printf(" 0. Back\n");
+		printf("1. Run one-shot FOS adjustment\n");
+		printf("0. Back\n");
 		printf("----------------------------------------\n");
 		printf("mode: menu-triggered only, target RAW12 mean=%u\n",
 		       (unsigned int)g_fos.target_raw12);

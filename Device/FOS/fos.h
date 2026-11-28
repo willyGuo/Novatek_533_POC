@@ -8,7 +8,7 @@
 #define FOS_RAW12_TARGET_DEFAULT 2048U
 
 typedef int (*FOS_CAPTURE_RAW_CB)(UINTPTR dst_va, UINT32 size);
-typedef void (*FOS_CALIBRATION_STATE_CB)(const char *name, int active);
+typedef int (*FOS_CALIBRATION_STATE_CB)(const char *name, int active);
 
 void fos_bind_capture_callback(FOS_CAPTURE_RAW_CB capture_raw,
 			       UINT32 raw_width, UINT32 raw_height);

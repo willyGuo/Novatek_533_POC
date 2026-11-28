@@ -42,36 +42,37 @@ EXTRA_LDFLAGS = \
 	-l:libFileSys.a -l:libFsLinux.a \
 	-Wl,--end-group -lrt -lstdc++
 SRC += \
-	Enhancement/DDE/dde_dt_opt.c \
-	Enhancement/DDE/dde.c \
-	Enhancement/DDE/dde_frame.c \
 	main.c \
 	app.c \
 	Pipeline/menu.c \
 	Config/app_config.c \
+	Config/config_file.c \
 	Config/hardware_config.c \
 	Pipeline/liveview.c \
 	ISP/Pseudo/pseudo.c \
 	ISP/VPE/vpe_mirror.c \
 	Pipeline/Output/video_output.c \
 	Pipeline/UVC/uvc_output.c \
+	Pipeline/command/command.c \
+	Pipeline/command/vcom_protocol.c \
+	Pipeline/command/virtual_com.c \
+	Pipeline/command/cfg_upload.c \
+	Pipeline/command/dfu_update.c \
+	Driver/CDC/cdc.c \
 	Pipeline/RTSP/rtsp_output.c \
 	Correction/BPR/bpr.c \
 	Correction/NUC/nuc.c \
 	Correction/FFC/ffc.c \
 	Correction/TDC/tdc.c \
 	Enhancement/AGC/agc_mode.c \
-	Enhancement/AGC/agc_fieldscale.c \
 	Enhancement/AGC/agc_histogram_p1_p99.c \
-	Enhancement/AGC/agc_min_max_tone_curve.c \
-	Enhancement/CLAHE/clahe.c \
-	Enhancement/CLAHE/clahe_frame.c \
+	Enhancement/AGC/agc_weighted.c \
+	Enhancement/Denoise/raw_temporal_denoise.c \
+	Enhancement/Denoise/Spatial/raw_spatial_denoise.c \
+	Enhancement/Denoise/Temporal/raw_temporal_kernel.c \
 	Enhancement/Gamma/gamma.c \
 	ISP/menu.c \
 	ISP/videoproc/videoproc_isp.c \
-	Diagnostics/diagnostics_menu.c \
-	Diagnostics/ISP/isp_ob_runtime_diagnostic.c \
-	Diagnostics/ISP/isp_raw_to_y_step_diagnostic.c \
 	Driver/GPIO/gpio_control.c \
 	Driver/SPI/spi.c \
 	Driver/I2C/i2c.c \

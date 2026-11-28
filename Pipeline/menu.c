@@ -12,7 +12,6 @@
 #include "../Device/FOS/fos.h"
 #include "../Enhancement/AGC/agc_mode.h"
 #include "../ISP/menu.h"
-#include "../Diagnostics/diagnostics_menu.h"
 #include "../app.h"
 #include "liveview.h"
 
@@ -60,17 +59,16 @@ int menu_run(void)
 	while (running) {
 		printf("----------------------------------------\n");
 		printf("Tiffany Thermal Firmware %s\n", app_get_version());
-		printf(" 1. Liveview\n");
-		printf(" 2. CFG Setting\n");
-		printf(" 3. BPR\n");
-		printf(" 4. NUC\n");
-		printf(" 5. FFC\n");
-		printf(" 6. TDC\n");
-		printf(" 7. AGC\n");
-		printf(" 8. FOS\n");
-		printf(" 9. ISP\n");
-		printf("10. Image Pipeline Diagnostics\n");
-		printf(" q. Quit\n");
+		printf("1. Liveview\n");
+		printf("2. CFG Setting\n");
+		printf("3. BPR\n");
+		printf("4. NUC\n");
+		printf("5. FFC\n");
+		printf("6. TDC\n");
+		printf("7. AGC\n");
+		printf("8. FOS\n");
+		printf("9. ISP\n");
+		printf("q. Quit\n");
 		printf("----------------------------------------\n");
 
 		option = menu_read_option();
@@ -109,10 +107,6 @@ int menu_run(void)
 
 		case 9:
 			ret = isp_menu_run();
-			break;
-
-		case 10:
-			ret = diagnostics_menu_run();
 			break;
 
 		case MENU_OPTION_REFRESH:

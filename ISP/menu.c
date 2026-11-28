@@ -71,10 +71,10 @@ int isp_menu_run(void)
 		}
 		printf("----------------------------------------\n");
 		printf("ISP setting\n");
-		printf(" 1. videoproc_isp\n");
-		printf(" 2. Horizontal mirror\n");
-		printf(" 3. Pseudo color\n");
-		printf(" 0. Back\n");
+		printf("1. videoproc_isp\n");
+		printf("2. Horizontal mirror\n");
+		printf("3. Pseudo color\n");
+		printf("0. Back\n");
 		printf("----------------------------------------\n");
 		printf("Horizontal mirror: runtime=%s, pending CFG=%s\n",
 		       liveview_get_mirror() ? "on" : "off", mirror ? "on" : "off");

@@ -106,7 +106,8 @@ HD_RESULT video_output_close(VIDEO_OUTPUT *output)
 	if (output == NULL) {
 		return HD_ERR_NG;
 	}
-	if (!output->opened) {
+	/* A failed UVC open may retain resources for cleanup retry. */
+	if (!output->opened && output->mode != VIDEO_OUTPUT_MODE_UVC) {
 		memset(output, 0, sizeof(*output));
 		return HD_OK;
 	}
@@ -123,7 +124,7 @@ HD_RESULT video_output_close(VIDEO_OUTPUT *output)
 		break;
 	}
 
-	memset(output, 0, sizeof(*output));
+	if (ret == HD_OK) memset(output, 0, sizeof(*output));
 	return ret;
 }
 
@@ -139,6 +140,7 @@ HD_RESULT video_output_push_frame(VIDEO_OUTPUT *output,
 	switch (output->mode) {
 	case VIDEO_OUTPUT_MODE_UVC:
 		enc_path = output->backend.uvc.enc_path;
+		if (__atomic_load_n(&output->backend.uvc.failed, __ATOMIC_ACQUIRE)) return HD_ERR_NG;
 		break;
 	case VIDEO_OUTPUT_MODE_RTSP:
 		enc_path = output->backend.rtsp.enc_path;

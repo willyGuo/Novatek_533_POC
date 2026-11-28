@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "../../Config/hardware_config.h"
+#include "../../Pipeline/liveview.h"
 #include "vendor_isp.h"
 
 #define MENU_OPTION_REFRESH (-2)
@@ -74,7 +75,7 @@ void gamma_reset(void)
 	memset(&g_gamma_runtime, 0, sizeof(g_gamma_runtime));
 }
 
-HD_RESULT gamma_set_enabled(int enable)
+static HD_RESULT gamma_set_enabled_impl(int enable)
 {
 	IQT_GAMMA_PARAM gamma;
 	HD_RESULT ret;
@@ -103,7 +104,16 @@ HD_RESULT gamma_set_enabled(int enable)
 
 int gamma_is_enabled(void)
 {
-	return g_gamma_ready && g_gamma_runtime.gamma.enable;
+    int enabled;
+    liveview_control_lock(); enabled=g_gamma_ready && g_gamma_runtime.gamma.enable;
+    liveview_control_unlock(); return enabled;
+}
+
+HD_RESULT gamma_set_enabled(int enable)
+{
+    HD_RESULT ret;
+    liveview_control_lock(); ret=gamma_set_enabled_impl(enable); liveview_control_unlock();
+    return ret;
 }
 
 int gamma_menu_run(void)
@@ -122,8 +132,8 @@ int gamma_menu_run(void)
 	while (running) {
 		printf("----------------------------------------\n");
 		printf("Gamma\n");
-		printf(" 1. Gamma on/off\n");
-		printf(" 0. Back\n");
+		printf("1. Gamma on/off\n");
+		printf("0. Back\n");
 		printf("----------------------------------------\n");
 		printf("ISP cfg: %s\n", THERMAL_ISP_CONFIG_PATH);
 		printf("runtime: Gamma=%s\n",

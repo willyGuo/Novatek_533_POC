@@ -24,6 +24,12 @@
 static int gpio_shutter_fd = -1;
 #endif
 static GPIO_SHUTTER_FAILURE_CALLBACK gpio_shutter_failure_callback;
+static int gpio_shutter_state = GPIO_SHUTTER_UNKNOWN;
+
+GPIO_SHUTTER_STATE gpio_shutter_get_state(void)
+{
+	return (GPIO_SHUTTER_STATE)__atomic_load_n(&gpio_shutter_state, __ATOMIC_ACQUIRE);
+}
 
 void gpio_shutter_set_failure_callback(
 	GPIO_SHUTTER_FAILURE_CALLBACK callback)
@@ -96,11 +102,12 @@ int gpio_shutter_init(void)
 	}
 
 	if (gpio_set_value(gpio_shutter_fd, GPIO_SHUTTER_OPEN_VALUE) != 0) {
-		printf("shutter gpio initial low fail\r\n");
+		printf("shutter gpio initial open output fail\r\n");
 		gpio_close(gpio_shutter_fd);
 		gpio_shutter_fd = -1;
 		return -1;
 	}
+	__atomic_store_n(&gpio_shutter_state, GPIO_SHUTTER_OPEN, __ATOMIC_RELEASE);
 
 #endif
 	return 0;
@@ -117,10 +124,12 @@ int gpio_shutter_open(void)
 			       attempt, GPIO_SHUTTER_RETRY_COUNT);
 			if (gpio_set_value(gpio_shutter_fd,
 				GPIO_SHUTTER_OPEN_VALUE) == 0) {
+				__atomic_store_n(&gpio_shutter_state, GPIO_SHUTTER_OPEN, __ATOMIC_RELEASE);
 				return 0;
 			}
 		}
 
+		__atomic_store_n(&gpio_shutter_state, GPIO_SHUTTER_UNKNOWN, __ATOMIC_RELEASE);
 		gpio_close(gpio_shutter_fd);
 		gpio_shutter_fd = -1;
 
@@ -152,10 +161,12 @@ int gpio_shutter_close(void)
 			       attempt, GPIO_SHUTTER_RETRY_COUNT);
 			if (gpio_set_value(gpio_shutter_fd,
 				GPIO_SHUTTER_CLOSE_VALUE) == 0) {
+				__atomic_store_n(&gpio_shutter_state, GPIO_SHUTTER_CLOSED, __ATOMIC_RELEASE);
 				return 0;
 			}
 		}
 
+		__atomic_store_n(&gpio_shutter_state, GPIO_SHUTTER_UNKNOWN, __ATOMIC_RELEASE);
 		gpio_close(gpio_shutter_fd);
 		gpio_shutter_fd = -1;
 

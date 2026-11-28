@@ -9,6 +9,9 @@
 
 #include "UVAC.h"
 #include "kwrap/error_no.h"
+#include "../../Driver/CDC/cdc.h"
+#include "../command/virtual_com.h"
+#include "../command/command.h"
 
 #define UVC_USB_VID                 0x0603U
 #define UVC_USB_PID                 0x8612U
@@ -22,17 +25,14 @@
 
 /* UVAC callbacks do not carry an application pointer. Only one UVC output is used. */
 static UVC_OUTPUT *g_uvc_output;
+static pthread_mutex_t g_uvc_transfer_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_uvc_transfer_cond = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t g_uvc_diagnostic_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_uvc_mjpeg_snapshot_pending;
 static char g_uvc_mjpeg_snapshot_path[UVC_DIAGNOSTIC_PATH_SIZE];
 
 static UVAC_VID_RESO g_uvc_mjpg_resolution[] = {
-	{640, 480, 1, 30, 0, 0},
-};
-
-/* This UVAC release builds H.264 and MJPEG descriptors as one group. */
-static UVAC_VID_RESO g_uvc_h264_resolution[] = {
-	{640, 480, 1, 30, 0, 0},
+	{640, 480, 1, {30, 0, 0}},
 };
 
 static UINT32 g_uvc_audio_sample_rates[] = {
@@ -56,10 +56,11 @@ static UINT16 g_uvc_serial[] __attribute__((aligned(4))) = {
 static UINT32 uvc_start_video_cb(UVAC_VID_DEV_CNT vid_dev_idx,
 	UVAC_STRM_INFO *stream_info)
 {
-	UVC_OUTPUT *output = g_uvc_output;
-
 	(void)vid_dev_idx;
+	pthread_mutex_lock(&g_uvc_transfer_lock);
+	UVC_OUTPUT *output = g_uvc_output;
 	if (output == NULL || stream_info == NULL) {
+		pthread_mutex_unlock(&g_uvc_transfer_lock);
 		return 1U;
 	}
 
@@ -72,21 +73,26 @@ static UINT32 uvc_start_video_cb(UVAC_VID_DEV_CNT vid_dev_idx,
 	    stream_info->strmFps != output->fps) {
 		printf("Unsupported UVC request; expected MJPEG %ux%u %u fps\n",
 			output->width, output->height, output->fps);
+		pthread_mutex_unlock(&g_uvc_transfer_lock);
 		return 1U;
 	}
 
-	output->host_format = stream_info->strmCodec;
+	++output->host_session;
 	output->host_streaming = 1;
+	pthread_mutex_unlock(&g_uvc_transfer_lock);
 	return E_OK;
 }
 
 static UINT32 uvc_stop_video_cb(UINT32 is_closed)
 {
 	(void)is_closed;
+	pthread_mutex_lock(&g_uvc_transfer_lock);
 	if (g_uvc_output != NULL) {
 		g_uvc_output->host_streaming = 0;
-		g_uvc_output->host_format = 0;
+		++g_uvc_output->host_session;
 	}
+	pthread_cond_signal(&g_uvc_transfer_cond);
+	pthread_mutex_unlock(&g_uvc_transfer_lock);
 	printf("UVC host stop\n");
 	return E_OK;
 }
@@ -258,61 +264,138 @@ exit:
 	return ret;
 }
 
-static HD_RESULT uvc_copy_and_send_mjpeg(UVC_OUTPUT *output,
+static HD_RESULT uvc_copy_mjpeg(UVC_TRANSFER_BUFFER *slot, UINT32 capacity,
 	const HD_VIDEOENC_BUFINFO *encoder_buffer, uintptr_t encoder_va,
-	const HD_VIDEOENC_BS *bitstream, int send_to_host)
+	const HD_VIDEOENC_BS *bitstream)
 {
-	UVAC_STRM_FRM stream_frame = {0};
 	UINT32 total_size = 0;
-	UINT32 i;
 
-	if (bitstream->pack_num == 0) {
+	if (bitstream->pack_num == 0 ||
+	    bitstream->pack_num > sizeof(bitstream->video_pack) / sizeof(bitstream->video_pack[0])) {
 		return HD_ERR_NG;
 	}
 
-	for (i = 0; i < bitstream->pack_num; i++) {
+	for (UINT32 i = 0; i < bitstream->pack_num; i++) {
 		uintptr_t pack_pa = bitstream->video_pack[i].phy_addr;
 		UINT32 pack_size = bitstream->video_pack[i].size;
-		UINT32 pack_offset;
+		uintptr_t pack_offset;
 
 		if (pack_pa < encoder_buffer->buf_info.phy_addr ||
 		    pack_size > encoder_buffer->buf_info.buf_size) {
 			printf("UVC MJPEG invalid encoder pack %u\n", i);
 			return HD_ERR_NG;
 		}
-		pack_offset = (UINT32)(pack_pa - encoder_buffer->buf_info.phy_addr);
-		if (pack_size > output->frame_size ||
+		pack_offset = pack_pa - encoder_buffer->buf_info.phy_addr;
+		if (pack_size > capacity ||
 		    pack_offset > encoder_buffer->buf_info.buf_size - pack_size ||
-		    total_size > output->frame_size - pack_size) {
+		    total_size > capacity - pack_size) {
 			printf("UVC MJPEG frame exceeds buffer: pack=%u total=%u\n",
 				pack_size, total_size);
 			return HD_ERR_NG;
 		}
 
-		memcpy((void *)(output->frame_va + total_size),
+		if (pack_size == 0) continue;
+		HD_RESULT cache_ret = hd_common_mem_cache_sync((void *)(encoder_va + pack_offset),
+			pack_size, HD_COMMON_MEM_DMA_FROM_DEVICE);
+		if (cache_ret != HD_OK) return cache_ret;
+		memcpy((void *)(slot->va + total_size),
 			(const void *)(encoder_va + pack_offset), pack_size);
 		total_size += pack_size;
 	}
 
-	hd_common_mem_flush_cache((void *)output->frame_va, total_size);
-	if (send_to_host) {
-		stream_frame.path = UVAC_STRM_VID;
-		stream_frame.addr = output->frame_pa;
-		stream_frame.size = total_size;
-		stream_frame.pStrmHdr = 0;
-		stream_frame.strmHdrSize = 0;
-		stream_frame.va = output->frame_va;
-		stream_frame.timestamp = bitstream->timestamp;
-		stream_frame.frame_type = UVAC_VIDEO_FRM_NORMAL;
-		UVAC_SetEachStrmInfo(&stream_frame);
-		UVAC_WaitStrmDone(UVAC_STRM_VID);
-	}
-	uvc_save_mjpeg_snapshot(output->frame_va, total_size,
-		bitstream->timestamp);
+	if (total_size == 0) return HD_ERR_NG;
+	slot->size = total_size;
+	slot->timestamp = bitstream->timestamp;
 	return HD_OK;
 }
 
-static void *uvc_output_thread(void *arg)
+static void uvc_request_worker_exit(UVC_OUTPUT *output)
+{
+	pthread_mutex_lock(&g_uvc_transfer_lock);
+	output->exit_requested = 1;
+	pthread_cond_broadcast(&g_uvc_transfer_cond);
+	pthread_mutex_unlock(&g_uvc_transfer_lock);
+}
+
+static void uvc_worker_failed(UVC_OUTPUT *output)
+{
+	__atomic_store_n(&output->failed, 1, __ATOMIC_RELEASE);
+	uvc_request_worker_exit(output);
+}
+
+static int uvc_workers_exiting(UVC_OUTPUT *output)
+{
+	pthread_mutex_lock(&g_uvc_transfer_lock);
+	int exiting = output->exit_requested;
+	pthread_mutex_unlock(&g_uvc_transfer_lock);
+	return exiting;
+}
+
+/* transfer_count includes the USB-owned head. Only the encoder worker writes
+ * the unqueued tail, so it stays reserved while the USB worker pops the head. */
+static UVC_TRANSFER_BUFFER *uvc_get_copy_slot(UVC_OUTPUT *output, int snapshot, int *send)
+{
+	UVC_TRANSFER_BUFFER *slot = NULL;
+	pthread_mutex_lock(&g_uvc_transfer_lock);
+	*send = output->host_streaming;
+	if (!output->exit_requested && (*send || snapshot)) {
+		if (output->transfer_count < UVC_TRANSFER_BUFFER_COUNT) {
+			unsigned int tail = (output->transfer_head + output->transfer_count) %
+				UVC_TRANSFER_BUFFER_COUNT;
+			slot = &output->transfer[tail];
+			slot->host_session = output->host_session;
+		} else if (*send) {
+			++output->queue_drops;
+		}
+	}
+	pthread_mutex_unlock(&g_uvc_transfer_lock);
+	return slot;
+}
+
+static void uvc_pop_transfer_locked(UVC_OUTPUT *output)
+{
+	output->transfer_head = (output->transfer_head + 1U) % UVC_TRANSFER_BUFFER_COUNT;
+	--output->transfer_count;
+}
+
+static void *uvc_usb_thread(void *arg)
+{
+	UVC_OUTPUT *output = arg;
+
+	pthread_mutex_lock(&g_uvc_transfer_lock);
+	while (!output->exit_requested) {
+		if (output->transfer_count == 0) {
+			pthread_cond_wait(&g_uvc_transfer_cond, &g_uvc_transfer_lock);
+			continue;
+		}
+		UVC_TRANSFER_BUFFER *slot = &output->transfer[output->transfer_head];
+		if (!output->host_streaming || slot->host_session != output->host_session) {
+			uvc_pop_transfer_locked(output);
+			continue;
+		}
+		UVAC_STRM_FRM stream_frame = {
+			.path = UVAC_STRM_VID, .addr = slot->pa, .size = slot->size, .va = slot->va,
+			.timestamp = slot->timestamp, .frame_type = UVAC_VIDEO_FRM_NORMAL
+		};
+		output->uvac_frame_pending = 1;
+		pthread_mutex_unlock(&g_uvc_transfer_lock);
+		UVAC_SetEachStrmInfo(&stream_frame);
+		ER wait_ret = UVAC_WaitStrmDone(UVAC_STRM_VID);
+		if (wait_ret != E_OK) {
+			output->wait_errors++;
+			printf("UVC wait failed=%d; retain transfer buffer until UVAC close\n", wait_ret);
+			uvc_worker_failed(output);
+			return NULL;
+		}
+		pthread_mutex_lock(&g_uvc_transfer_lock);
+		output->uvac_frame_pending = 0;
+		uvc_pop_transfer_locked(output);
+	}
+	pthread_mutex_unlock(&g_uvc_transfer_lock);
+	return NULL;
+}
+
+static void *uvc_encoder_thread(void *arg)
 {
 	UVC_OUTPUT *output = (UVC_OUTPUT *)arg;
 	HD_VIDEOENC_BUFINFO encoder_buffer = {0};
@@ -324,17 +407,21 @@ static void *uvc_output_thread(void *arg)
 		&encoder_buffer);
 	if (ret != HD_OK) {
 		printf("get UVC MJPEG buffer info failed=%d\n", ret);
+		uvc_worker_failed(output);
 		return NULL;
 	}
 	encoder_va = (uintptr_t)hd_common_mem_mmap(
 		HD_COMMON_MEM_MEM_TYPE_CACHE, encoder_buffer.buf_info.phy_addr,
 		encoder_buffer.buf_info.buf_size);
-	if (encoder_va == 0) {
+	if (encoder_va == 0 || encoder_va == (uintptr_t)-1) {
 		printf("map UVC MJPEG buffer failed\n");
+		uvc_worker_failed(output);
 		return NULL;
 	}
 
-	while (!output->thread_exit) {
+	output->encoder_va = encoder_va;
+	output->encoder_map_size = encoder_buffer.buf_info.buf_size;
+	while (!uvc_workers_exiting(output)) {
 		ret = hd_videoenc_pull_out_buf(output->enc_path, &bitstream,
 			UVC_FRAME_TIMEOUT_MS);
 		if (ret != HD_OK) {
@@ -345,25 +432,46 @@ static void *uvc_output_thread(void *arg)
 		}
 
 		/* Always drain the encoder so it cannot fill before the host opens UVC. */
-		if ((output->host_streaming &&
-		     output->host_format == UVAC_VIDEO_FORMAT_MJPG) ||
-		    uvc_mjpeg_snapshot_is_pending()) {
-			uvc_copy_and_send_mjpeg(output, &encoder_buffer,
-				encoder_va, &bitstream,
-				output->host_streaming &&
-				output->host_format == UVAC_VIDEO_FORMAT_MJPG);
-		}
+		output->held_bitstream = bitstream;
+		output->bitstream_held = 1;
+		output->pulled++;
+		int send;
+		int snapshot = uvc_mjpeg_snapshot_is_pending();
+		UVC_TRANSFER_BUFFER *slot = uvc_get_copy_slot(output, snapshot, &send);
+		HD_RESULT copy_ret = slot ? uvc_copy_mjpeg(slot, output->frame_size,
+			&encoder_buffer, encoder_va, &bitstream) : HD_OK;
 
+		/* Encoder storage can be recycled before the USB slot is published. */
 		ret = hd_videoenc_release_out_buf(output->enc_path, &bitstream);
 		if (ret != HD_OK) {
+			output->release_errors++;
 			printf("UVC encoder release failed=%d\n", ret);
+			uvc_worker_failed(output);
+			break;
 		}
-	}
-
-	ret = hd_common_mem_munmap((void *)encoder_va,
-		encoder_buffer.buf_info.buf_size);
-	if (ret != HD_OK) {
-		printf("unmap UVC MJPEG buffer failed=%d\n", ret);
+		output->bitstream_held = 0;
+		output->released++;
+		if (copy_ret != HD_OK) {
+			printf("UVC copy failed=%d; Stop/Restart required\n", copy_ret);
+			uvc_worker_failed(output);
+			break;
+		}
+		if (slot == NULL) continue;
+		if (snapshot) uvc_save_mjpeg_snapshot(slot->va, slot->size, slot->timestamp);
+		if (!send) continue;
+		ret = hd_common_mem_cache_sync((void *)slot->va, slot->size, HD_COMMON_MEM_DMA_TO_DEVICE);
+		if (ret != HD_OK) {
+			printf("UVC transfer cache clean failed=%d\n", ret);
+			uvc_worker_failed(output);
+			break;
+		}
+		pthread_mutex_lock(&g_uvc_transfer_lock);
+		if (!output->exit_requested && output->host_streaming &&
+		    slot->host_session == output->host_session) {
+			++output->transfer_count;
+			pthread_cond_signal(&g_uvc_transfer_cond);
+		}
+		pthread_mutex_unlock(&g_uvc_transfer_lock);
 	}
 	return NULL;
 }
@@ -380,7 +488,8 @@ HD_RESULT uvc_output_request_mjpeg_snapshot(UVC_OUTPUT *output,
 	HD_RESULT ret = HD_OK;
 
 	if (output == NULL || file_path == NULL || output != g_uvc_output ||
-	    !output->thread_started || !output->encoder_started) {
+	    !output->encoder_thread_started || !output->encoder_started ||
+	    __atomic_load_n(&output->failed, __ATOMIC_ACQUIRE)) {
 		return HD_ERR_NG;
 	}
 	path_length = strlen(file_path);
@@ -410,7 +519,8 @@ HD_RESULT uvc_output_open(UVC_OUTPUT *output, UINT32 width, UINT32 height,
 	UINT32 fps, UINT32 isp_id)
 {
 	UVAC_INFO uvac_info = {0};
-	UVAC_VEND_DEV_DESC device_desc = {0};
+	/* UVAC retains this pointer; it must remain valid after open returns. */
+	static UVAC_VEND_DEV_DESC device_desc;
 	UVAC_VID_RESO_ARY resolution_array = {0};
 	UVAC_AUD_SAMPLERATE_ARY audio_rate_array = {0};
 	void *buffer_va = NULL;
@@ -446,29 +556,14 @@ HD_RESULT uvc_output_open(UVC_OUTPUT *output, UINT32 width, UINT32 height,
 	g_uvc_mjpg_resolution[0].width = width;
 	g_uvc_mjpg_resolution[0].height = height;
 	g_uvc_mjpg_resolution[0].fps[0] = fps;
-	g_uvc_h264_resolution[0].width = width;
-	g_uvc_h264_resolution[0].height = height;
-	g_uvc_h264_resolution[0].fps[0] = fps;
-
-	resolution_array.aryCnt = sizeof(g_uvc_h264_resolution) /
-		sizeof(g_uvc_h264_resolution[0]);
-	resolution_array.pVidResAry = g_uvc_h264_resolution;
-	UVAC_SetConfig(UVAC_CONFIG_UVC_H264_FRM_INFO,
-		(ULONG)&resolution_array);
-// origin: 	UVAC_SetConfig(UVAC_CONFIG_UVC_HS_H264_FRM_INFO,
-// origin: 		(ULONG)&resolution_array);
-// 533: USB2 SDK uses the standard frame-info configuration above.
-
 	resolution_array.aryCnt = sizeof(g_uvc_mjpg_resolution) /
 		sizeof(g_uvc_mjpg_resolution[0]);
 	resolution_array.pVidResAry = g_uvc_mjpg_resolution;
 	UVAC_SetConfig(UVAC_CONFIG_UVC_MJPG_FRM_INFO,
 		(ULONG)&resolution_array);
-// origin: 	UVAC_SetConfig(UVAC_CONFIG_UVC_HS_MJPG_FRM_INFO,
-// origin: 		(ULONG)&resolution_array);
-// 533: USB2 SDK uses the standard frame-info configuration above.
+	/* Advertise exactly the codec accepted by uvc_start_video_cb(). */
 	UVAC_SetConfig(UVAC_CONFIG_VIDEO_FORMAT_TYPE,
-		(ULONG)UVAC_VIDEO_FORMAT_H264_MJPEG);
+		(ULONG)UVAC_VIDEO_FORMAT_MJPEG_ONLY);
 	UVAC_SetConfig(UVAC_CONFIG_MAX_FRAME_SIZE,
 		(ULONG)UVC_MJPEG_MAX_FRAME_SIZE);
 
@@ -482,6 +577,7 @@ HD_RESULT uvc_output_open(UVC_OUTPUT *output, UINT32 width, UINT32 height,
 	UVAC_SetConfig(UVAC_CONFIG_AUD_START_CB,
 		(ULONG)uvc_start_audio_cb);
 
+	memset(&device_desc, 0, sizeof(device_desc));
 	device_desc.pManuStringDesc = (UVAC_STRING_DESC *)g_uvc_manufacturer;
 	device_desc.pProdStringDesc = (UVAC_STRING_DESC *)g_uvc_product;
 	device_desc.pSerialStringDesc = (UVAC_STRING_DESC *)g_uvc_serial;
@@ -489,6 +585,12 @@ HD_RESULT uvc_output_open(UVC_OUTPUT *output, UINT32 width, UINT32 height,
 	device_desc.PID = UVC_USB_PID;
 	UVAC_SetConfig(UVAC_CONFIG_VEND_DEV_DESC, (ULONG)&device_desc);
 
+	if (cdc_prepare() != 0) {
+		printf("CDC prepare failed\n");
+		ret = HD_ERR_NG;
+		goto fail;
+	}
+	output->cdc_prepared = 1;
 	output->uvac_size = UVAC_GetNeedMemSize();
 	if (output->uvac_size == 0) {
 		printf("UVAC_GetNeedMemSize returned zero\n");
@@ -505,17 +607,19 @@ HD_RESULT uvc_output_open(UVC_OUTPUT *output, UINT32 width, UINT32 height,
 	output->uvac_pa = buffer_pa;
 	output->uvac_va = (uintptr_t)buffer_va;
 
-	buffer_pa = 0;
-	buffer_va = NULL;
-	ret = hd_common_mem_alloc("tiffany_uvc_frame", &buffer_pa, &buffer_va,
-		output->frame_size, DDR_ID0);
-	if (ret != HD_OK) {
-		printf("allocate UVC MJPEG frame memory failed=%d size=%u\n",
-			ret, output->frame_size);
-		goto fail;
+	for (unsigned int i = 0; i < UVC_TRANSFER_BUFFER_COUNT; ++i) {
+		buffer_pa = 0;
+		buffer_va = NULL;
+		ret = hd_common_mem_alloc("tiffany_uvc_frame", &buffer_pa, &buffer_va,
+			output->frame_size, DDR_ID0);
+		if (ret != HD_OK) {
+			printf("allocate UVC MJPEG slot %u failed=%d size=%u\n",
+				i, ret, output->frame_size);
+			goto fail;
+		}
+		output->transfer[i].pa = buffer_pa;
+		output->transfer[i].va = (uintptr_t)buffer_va;
 	}
-	output->frame_pa = buffer_pa;
-	output->frame_va = (uintptr_t)buffer_va;
 
 	uvac_info.UvacMemAdr = output->uvac_pa;
 	uvac_info.UvacMemSize = output->uvac_size;
@@ -528,30 +632,30 @@ HD_RESULT uvc_output_open(UVC_OUTPUT *output, UINT32 width, UINT32 height,
 	uvac_info.strmInfo.strmCodec = UVAC_VIDEO_FORMAT_MJPG;
 	uvac_info.channel = UVAC_CHANNEL_1V1A;
 
+	pthread_mutex_lock(&g_uvc_transfer_lock);
 	g_uvc_output = output;
+	pthread_mutex_unlock(&g_uvc_transfer_lock);
 	open_ret = UVAC_Open(&uvac_info);
 	if (open_ret != E_OK) {
 		printf("UVAC_Open failed=%u\n", open_ret);
-		g_uvc_output = NULL;
 		ret = HD_ERR_NG;
 		goto fail;
 	}
 	output->uvac_opened = 1;
+    virtual_com_link_up();
+	if (cdc_start(virtual_com_receive, NULL) != 0) {
+		ret = HD_ERR_NG;
+		goto fail;
+	}
+	printf("CDC Virtual COM control ready: 115200 8N1, max %u bytes per line\n",
+		(unsigned int)COMMAND_LINE_MAX);
 	printf("UVC device ready: MJPEG %ux%u %u fps quality=%u\n",
 		width, height, fps, UVC_MJPEG_QUALITY);
 	return HD_OK;
 
 fail:
-	if (output->frame_pa != 0 && output->frame_va != 0) {
-		hd_common_mem_free(output->frame_pa, (void *)output->frame_va);
-	}
-	if (output->uvac_pa != 0 && output->uvac_va != 0) {
-		hd_common_mem_free(output->uvac_pa, (void *)output->uvac_va);
-	}
-	if (output->enc_path != 0) {
-		hd_videoenc_close(output->enc_path);
-	}
-	uvc_output_reset(output);
+	if (uvc_output_close(output) != HD_OK)
+		printf("UVC open cleanup incomplete; retry Stop\n");
 	return ret;
 }
 
@@ -563,9 +667,11 @@ HD_RESULT uvc_output_start(UVC_OUTPUT *output)
 	if (output == NULL || !output->uvac_opened || output->enc_path == 0) {
 		return HD_ERR_NG;
 	}
-	if (output->thread_started) {
+	if (output->encoder_thread_started && output->usb_thread_started) {
 		return HD_OK;
 	}
+	if (output->encoder_started || output->encoder_thread_started || output->usb_thread_started)
+		return HD_ERR_NG;
 
 	ret = hd_videoenc_start(output->enc_path);
 	if (ret != HD_OK) {
@@ -573,16 +679,22 @@ HD_RESULT uvc_output_start(UVC_OUTPUT *output)
 		return ret;
 	}
 	output->encoder_started = 1;
-	output->thread_exit = 0;
-	thread_ret = pthread_create(&output->thread_id, NULL,
-		uvc_output_thread, output);
+	pthread_mutex_lock(&g_uvc_transfer_lock);
+	output->exit_requested = 0;
+	pthread_mutex_unlock(&g_uvc_transfer_lock);
+	__atomic_store_n(&output->failed, 0, __ATOMIC_RELEASE);
+	thread_ret = pthread_create(&output->usb_thread_id, NULL, uvc_usb_thread, output);
+	if (thread_ret == 0) {
+		output->usb_thread_started = 1;
+		thread_ret = pthread_create(&output->encoder_thread_id, NULL, uvc_encoder_thread, output);
+	}
 	if (thread_ret != 0) {
 		printf("create UVC output thread failed=%d\n", thread_ret);
-		hd_videoenc_stop(output->enc_path);
-		output->encoder_started = 0;
+		if (uvc_output_stop(output) != HD_OK)
+			printf("UVC start cleanup incomplete; retry Stop\n");
 		return HD_ERR_NG;
 	}
-	output->thread_started = 1;
+	output->encoder_thread_started = 1;
 	return HD_OK;
 }
 
@@ -594,19 +706,51 @@ HD_RESULT uvc_output_stop(UVC_OUTPUT *output)
 		return HD_ERR_NG;
 	}
 
-	output->host_streaming = 0;
-	output->host_format = 0;
+	int had_workers = output->encoder_thread_started || output->usb_thread_started;
+	uvc_request_worker_exit(output);
+	if (output->cdc_prepared) {
+		virtual_com_link_down();
+		if (cdc_stop() != 0) return HD_ERR_NG;
+	}
 	uvc_cancel_mjpeg_snapshot();
-	output->thread_exit = 1;
-	if (output->thread_started) {
-		pthread_join(output->thread_id, NULL);
-		output->thread_started = 0;
-		output->thread_id = (pthread_t)0;
+	if (output->encoder_thread_started) {
+		if (pthread_join(output->encoder_thread_id, NULL) != 0) return HD_ERR_NG;
+		output->encoder_thread_started = 0;
+	}
+	if (output->usb_thread_started) {
+		if (pthread_join(output->usb_thread_id, NULL) != 0) return HD_ERR_NG;
+		output->usb_thread_started = 0;
+	}
+	pthread_mutex_lock(&g_uvc_transfer_lock);
+	output->host_streaming = 0;
+	pthread_mutex_unlock(&g_uvc_transfer_lock);
+	/* USB owns the in-flight slot until completion or synchronous close. */
+	if (output->uvac_frame_pending && output->uvac_opened) {
+		UVAC_Close();
+		output->uvac_opened = 0;
+		output->uvac_frame_pending = 0;
+	}
+	output->transfer_head = 0;
+	output->transfer_count = 0;
+	if (had_workers && output->queue_drops)
+		printf("UVC transfer queue dropped %llu preview frames\n", output->queue_drops);
+	if (output->bitstream_held) {
+		HD_VIDEOENC_BS descriptor = output->held_bitstream;
+		ret = hd_videoenc_release_out_buf(output->enc_path, &descriptor);
+		if (ret != HD_OK) { output->release_errors++; return ret; }
+		output->bitstream_held = 0;
+		output->released++;
+	}
+	if (output->encoder_va) {
+		ret = hd_common_mem_munmap((void *)output->encoder_va, output->encoder_map_size);
+		if (ret != HD_OK) return ret;
+		output->encoder_va = 0;
 	}
 	if (output->encoder_started) {
 		ret = hd_videoenc_stop(output->enc_path);
 		if (ret != HD_OK) {
 			printf("stop UVC MJPEG encoder failed=%d\n", ret);
+			return ret;
 		}
 		output->encoder_started = 0;
 	}
@@ -623,33 +767,39 @@ HD_RESULT uvc_output_close(UVC_OUTPUT *output)
 	}
 
 	ret = uvc_output_stop(output);
+	if (ret != HD_OK) return ret;
 	if (output->uvac_opened) {
 		UVAC_Close();
 		output->uvac_opened = 0;
 	}
-	if (g_uvc_output == output) {
-		g_uvc_output = NULL;
-	}
+    if (output->cdc_prepared) {
+        if (cdc_release() != 0) return HD_ERR_NG;
+        output->cdc_prepared = 0;
+    }
+	pthread_mutex_lock(&g_uvc_transfer_lock);
+	if (g_uvc_output == output) g_uvc_output = NULL;
+	pthread_mutex_unlock(&g_uvc_transfer_lock);
 	if (output->enc_path != 0) {
 		close_ret = hd_videoenc_close(output->enc_path);
 		if (close_ret != HD_OK) {
 			printf("close UVC MJPEG encoder failed=%d\n", close_ret);
-			ret = close_ret;
+			return close_ret;
 		}
+		output->enc_path = 0;
 	}
-	if (output->frame_pa != 0 && output->frame_va != 0) {
-		close_ret = hd_common_mem_free(output->frame_pa,
-			(void *)output->frame_va);
-		if (close_ret != HD_OK && ret == HD_OK) {
-			ret = close_ret;
+	for (unsigned int i = 0; i < UVC_TRANSFER_BUFFER_COUNT; ++i) {
+		UVC_TRANSFER_BUFFER *slot = &output->transfer[i];
+		if (slot->pa != 0 && slot->va != 0) {
+			close_ret = hd_common_mem_free(slot->pa, (void *)slot->va);
+			if (close_ret != HD_OK) return close_ret;
+			slot->pa = slot->va = 0;
 		}
 	}
 	if (output->uvac_pa != 0 && output->uvac_va != 0) {
 		close_ret = hd_common_mem_free(output->uvac_pa,
 			(void *)output->uvac_va);
-		if (close_ret != HD_OK && ret == HD_OK) {
-			ret = close_ret;
-		}
+		if (close_ret != HD_OK) return close_ret;
+		output->uvac_pa = output->uvac_va = 0;
 	}
 	uvc_output_reset(output);
 	return ret;
