@@ -32,6 +32,16 @@ typedef enum {
 } LIVEVIEW_NUC_ACTION;
 const char *liveview_remote_nuc(LIVEVIEW_NUC_ACTION action, void *raw);
 int liveview_remote_ffc(int shading);
+#define LIVEVIEW_FFC_RAW_COUNT 4U
+typedef struct {
+    unsigned char *frames; /* Original and FFC input, interleaved by sample. */
+    uint64_t timestamp_us[LIVEVIEW_FFC_RAW_COUNT];
+    size_t frame_bytes;
+    unsigned width, height, count;
+    int shutter_reopened;
+} LIVEVIEW_FFC_RAW_CAPTURE;
+int liveview_remote_ffc_raw(LIVEVIEW_FFC_RAW_CAPTURE *capture);
+void liveview_release_ffc_raw(LIVEVIEW_FFC_RAW_CAPTURE *capture);
 int liveview_remote_shutter(int open);
 int liveview_remote_gamma(int enabled);
 int liveview_init(void);

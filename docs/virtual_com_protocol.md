@@ -5,7 +5,7 @@
 1. 使用 UVC output 模式啟動韌體；CDC 與 UVC 一起列舉，不需要先在 PC 開啟 UVC 視窗。
 2. 開啟 Toolkit 的 **Serial Terminal**，選擇 USB CDC COM，按 **Connect**。
 3. Toolkit 自動送 `HELLO` → `LIST`／`STATUS`。Device Settings 依韌體回報的 schema 建立控制項。
-4. 選擇設定後按 **Apply**。`GET`／`LIST` 是保存的 CFG 值；介面會提示立即、下一張 frame 或重啟才套用。`STATUS` 回傳部分目前 runtime 狀態。
+4. 選擇設定後按 **Write**。`GET`／`LIST` 是保存的 CFG 值；介面會提示立即、下一張 frame 或重啟才套用。`STATUS` 回傳部分目前 runtime 狀態。
 5. **RAW Capture to PC** 可選 Snapshot 階段，或選 Recording 階段與張數後開始。接收成功後使用既有 **Open Last Result Folder**。
 
 預設輸出：`Thermal_RAW_Results/virtual_com/<timestamp>/`。沿用 Toolkit 全域 output root，不另設 Serial Terminal 專用資料夾欄位。每次 snapshot／recording session 各用一個資料夾，同一次 snapshot 的多個階段放在一起。
@@ -60,6 +60,7 @@ request_id 為非零 UINT32，由 PC 遞增；同時等待的要求最多 8 個�
 | `RECORD START original count BPR` | PC BPR 校正取樣。擷取期間暫時停用 ISP DPC，並於結束時恢復先前狀態。 |
 | `RECORD STOP` | 不再排入新 frame，完成正在傳送的一張。停止回覆是 accepted；最終 EVENT 顯示最後計數。 |
 | `FFC RUN` | 使用既有安全取樣流程執行一次 FFC。完成才回覆。 |
+| `FFC RUN RAW` | 執行 FFC 並保留用於平均的四組 Original 與 FFC 輸入 RAW。快門重新打開後傳回八個檔案。 |
 | `FFC SHADING` | 使用既有黑體／快門流程重做 shading correction；先對準充滿畫面的均勻黑體。完成才回覆。 |
 | `SHUTTER OPEN` / `SHUTTER CLOSE` | 手動快門；shutter calibration 進行中會拒絕。 |
 | `GAMMA 0` / `GAMMA 1` | 修改目前 ISP Gamma enable，runtime-only；重啟後重新採用 ISP CFG。 |
@@ -180,6 +181,8 @@ RAW_BEGIN metadata：
 
 `session_id` 識別一次 Snapshot、Recording 或單張 NUC 擷取，`link_session` 識別本次 HELLO 協商。一般擷取以兩者和 kind 歸組，`timestamp_us` 來自 SDK frame timestamp。Recording 的 `frame_index` 從 0 起算。NUC 單張擷取的 `frame_index` 和 `timestamp_us` 為 0。`sensor_bits=12` 表示感測器名義範圍，傳輸保留完整 UINT16。
 
+韌體在 HELLO 回傳 `ffc_raw_capture:true` 時，Toolkit 的 Calibration 提供 **Run FFC + Save RAW**。533 將此次取樣保留在 RAM，重新打開快門後使用同一個 snapshot session 傳回四組 `ffc_original` 和 `ffc_input`。每組兩檔共用 `frame_index`（1～4）和擷取的 `timestamp_us`。Original 是 VCAP RAW，FFC 輸入則是經當下啟用的 TDC／NUC 後實際用來平均的 RAW。完成事件記錄 `saved`、`target` 和 `ffc_calibration_ok`。若四組取樣完整且快門重新打開，即使後段校正驗證失敗仍可取回 RAW。
+
 RAW_DATA 每包最多 16384 bytes。640×480 RAW 共 614400 bytes，38 包 DATA。533 可將 RAW_DATA 表頭與 payload 合成一次 CDC 寫入，合併長度需在 USB 封包邊界前結束。RAW_END payload 如下。
 
 ```json
@@ -191,6 +194,8 @@ crc32 是整張 RAW 的實際 CRC。PC 檢查每包 CRC、transfer／request／s
 SoC 只在收到 RAW_END 之後的有效 ACK OK 才計數。提前 OK 會被忽略，ERROR 可提早取消。RAW_END 後等待 ACK 最多 10 秒。PC 有固定大小背景佇列，佇列滿、磁碟失敗或 20 秒無資料會取消傳輸。錄影使用 `skipped` 記錄因 PC 尚在接收或存檔而略過的影格。
 
 HELLO 回覆包含 `record_crc_retry:true` 時，由 Toolkit 啟動的一般錄影可在目前影格的 RAW_DATA 或 RAW_END payload CRC 錯誤時回覆 `@0 ACK <transfer_id> RETRY`。Toolkit 會先清除該張的 `.raw.part`。533 中止該 transfer，使用新的 `transfer_id` 重送同一張 RAW，保留原本的 capture session、影格編號與檔名。每張最多重送一次。其他錯誤使用 ACK ERROR。收到停止指令、斷線或重送失敗時，結束本次擷取。
+
+HELLO 回覆包含 `snapshot_crc_retry:true` 時，由 Toolkit 啟動的 `SNAPSHOT` 也可使用同一套 ACK RETRY。每個 RAW 階段最多重送一次，已成功寫入的階段會保留。
 
 FFC 到期時會先完成正在傳送的錄影 RAW，再執行快門校正。校正期間保留同一筆錄影的計數，校正完成後繼續擷取。Toolkit 在收到 `STATUS` 的 `shutter_calibrating:true` 且目前沒有 RAW 傳輸時顯示暫停狀態。USB 寫入失敗、PC 拒收、存檔 ACK 逾時與校正失敗會記錄各自的停止原因，未完成的 RAW 會從 PC 暫存清除。
 

@@ -465,6 +465,45 @@ static void execute_firmware_dfu(uint32_t id)
     liveview_control_unlock();
 }
 
+static void execute_ffc_raw(uint32_t id)
+{
+    const char *const stages[] = {"ffc_original", "ffc_input"};
+    uint32_t epoch = virtual_com_session();
+    LIVEVIEW_FFC_RAW_CAPTURE capture = {0};
+    int calibration_ok = liveview_remote_ffc_raw(&capture) == 0;
+    if (epoch != virtual_com_session()) goto done;
+    if (!capture.frames || !capture.shutter_reopened || capture.count != LIVEVIEW_FFC_RAW_COUNT) {
+        error_response(id,"FFC_RAW_CAPTURE_FAILED_OR_BUSY");
+        goto done;
+    }
+
+    uint32_t session = virtual_com_capture_id();
+    if (response(id,"{\"ok\":true,\"accepted\":\"ffc_raw\"}")) goto done;
+    unsigned saved = 0;
+    for (; saved < 2U * capture.count; ++saved) {
+        unsigned sample = saved / 2U;
+        const char *stage = stages[saved % 2U];
+        char filename[96];
+        snprintf(filename,sizeof(filename),"snapshot_%04u_%s_%02u_raw16_%ux%u.raw",
+            session,stage,sample+1U,capture.width,capture.height);
+        if (virtual_com_raw(id,session,epoch,"snapshot",stage,filename,sample+1U,
+                capture.timestamp_us[sample],capture.frames+saved*capture.frame_bytes,
+                capture.frame_bytes,capture.width,capture.height,0))
+            break;
+    }
+    if (epoch == virtual_com_session()) {
+        char event[256];
+        snprintf(event,sizeof(event),
+            "{\"event\":\"snapshot_complete\",\"ok\":%s,\"session_id\":%u,\"link_session\":%u,"
+            "\"ffc_calibration_ok\":%s,\"saved\":%u,\"target\":%u}",
+            saved == 2U * capture.count ? "true" : "false",session,epoch,
+            calibration_ok ? "true" : "false",saved,2U*capture.count);
+        virtual_com_event(id,event);
+    }
+done:
+    liveview_release_ffc_raw(&capture);
+}
+
 static void execute(char *line)
 {
     char *save=NULL,*tag=strtok_r(line," \t",&save),*verb=strtok_r(NULL," \t",&save);
@@ -482,8 +521,8 @@ static void execute(char *line)
         pthread_mutex_unlock(&state_lock);
         snprintf(json,sizeof(json),"{\"ok\":true,\"protocol\":1,\"device\":\"NT533\",\"firmware\":\"%s\","
             "\"link_session\":%u,\"width\":640,\"height\":480,\"container_bits\":16,\"sensor_bits\":12,"
-            "\"raw_chunk\":%u,\"raw_ack\":true,\"record_crc_retry\":true,"
-            "\"firmware_dfu\":%s,\"nuc_raw_calibration\":true,"
+            "\"raw_chunk\":%u,\"raw_ack\":true,\"record_crc_retry\":true,\"snapshot_crc_retry\":true,"
+            "\"firmware_dfu\":%s,\"nuc_raw_calibration\":true,\"ffc_raw_capture\":true,"
             "\"bpr_capture\":true,\"table_upload\":true,"
             "\"cfg_upload\":true,\"file_download\":true,\"cfg_chunk\":%u,\"cfg_max_bytes\":%u,"
             "\"cfg_targets\":{\"app_cfg\":\"%s\",\"isp_cfg\":\"%s\"},"
@@ -553,7 +592,10 @@ static void execute(char *line)
         } else error_response(id,"BAD_RECORD_REQUEST");
     } else if (!strcmp(verb,"FFC")) {
         char *action=strtok_r(NULL," \t",&save);
-        if (!action || (strcmp(action,"RUN") && strcmp(action,"SHADING")) || strtok_r(NULL," \t",&save)) error_response(id,"BAD_FFC_REQUEST");
+        char *mode=strtok_r(NULL," \t",&save);
+        if (action && !strcmp(action,"RUN") && mode && !strcmp(mode,"RAW") &&
+            !strtok_r(NULL," \t",&save)) execute_ffc_raw(id);
+        else if (!action || mode || (strcmp(action,"RUN") && strcmp(action,"SHADING"))) error_response(id,"BAD_FFC_REQUEST");
         else if (liveview_remote_ffc(!strcmp(action,"SHADING"))) error_response(id,"FFC_FAILED_OR_BUSY");
         else response(id,"{\"ok\":true,\"completed\":\"ffc\"}");
     } else if (!strcmp(verb,"SHUTTER")) {
@@ -584,7 +626,7 @@ static void execute(char *line)
         response(id,"{\"ok\":true,\"commands\":[\"HELLO\",\"LIST\",\"GET key\",\"SET key value\",\"STATUS\","
             "\"SNAPSHOT [all|original|corrected|dns|agc]\",\"RECORD START stage count\",\"RECORD START original count BPR\",\"RECORD STOP\","
             "\"NUC START\",\"NUC CAPTURE LOW|HIGH\",\"NUC FINISH LOW|HIGH\",\"NUC CANCEL\","
-            "\"FFC RUN\",\"FFC SHADING\",\"SHUTTER OPEN|CLOSE\",\"GAMMA 0|1\",\"LIVEVIEW RESTART\",\"FIRMWARE ENTER_DFU\","
+            "\"FFC RUN\",\"FFC RUN RAW\",\"FFC SHADING\",\"SHUTTER OPEN|CLOSE\",\"GAMMA 0|1\",\"LIVEVIEW RESTART\",\"FIRMWARE ENTER_DFU\","
             "\"FILE BEGIN app_cfg|isp_cfg|dpc|nuc_kb|ffc_shading size crc32\",\"FILE DATA upload_id sequence hex\",\"FILE END upload_id\","
             "\"FILE GET app_cfg|isp_cfg|dpc|nuc_kb|ffc_shading\",\"FILE READ download_id sequence\",\"FILE DONE download_id\",\"FILE ABORT transfer_id\"]}");
     } else error_response(id,"UNKNOWN_COMMAND");
