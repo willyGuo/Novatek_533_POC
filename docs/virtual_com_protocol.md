@@ -1,10 +1,10 @@
-# NT533 Virtual COM v1
+# NT533 Virtual COM：Framing v1／Application API 2
 
 ## 使用方式
 
 1. 使用 UVC output 模式啟動韌體；CDC 與 UVC 一起列舉，不需要先在 PC 開啟 UVC 視窗。
 2. 開啟 Toolkit 的 **Serial Terminal**，選擇 USB CDC COM，按 **Connect**。
-3. Toolkit 自動送 `HELLO` → `LIST`／`STATUS`。Device Settings 依韌體回報的 schema 建立控制項。
+3. Toolkit 自動送 `HELLO` → `LIST system settings`／`GET system status`。Device Settings 依韌體回報的 schema 建立控制項；舊韌體使用相容格式。
 4. 選擇設定後按 **Write**。`GET`／`LIST` 是保存的 CFG 值；介面會提示立即、下一張 frame 或重啟才套用。`STATUS` 回傳部分目前 runtime 狀態。
 5. **RAW Capture to PC** 可選 Snapshot 階段，或選 Recording 階段與張數後開始。接收成功後使用既有 **Open Last Result Folder**。
 
@@ -34,7 +34,22 @@ RAW owner copies a valid frame → fixed RAM capture slot
 
 命令 worker 不屬於 CDC RX thread，所以 `LIVEVIEW RESTART` 不會從 RX thread join 自己。PC 存檔 ACK 直接由 RX handler 處理，不排在 FFC 等較慢控制命令後面。TX frame 鎖保證 header／payload 不會被其他回覆插入；不同 frame 之間可以交錯傳送控制回覆。
 
-## PC → SoC 指令
+## Application Command API 2
+
+完整新指令、40 項參數對照、個別溫度、runtime 控制與版本相容規則見 [Application Command API 2](application_command_api.md)。HELLO 回報 `command_api:2`，Sensor／Lens 各自回報溫度讀取能力。Binary Header 仍為版本 1。
+
+```text
+GET weighted_mapping clip_limit
+SET spatial_mean kernel_size 5
+GET sensor temperature
+GET lens temperature
+EXEC nuc CAPTURE LOW
+EXEC raw RECORD corrected 30
+EXEC firmware ENTER DFU
+LIST system modules
+```
+
+## 相容層：既有 Application 指令
 
 Toolkit 傳送的一般 UTF-8 文字與協定指令都以 CRLF（`\r\n`）結束。SoC 收到完整 CRLF 才處理一行，即使 CR 和 LF 分在兩個 USB 接收區塊也能辨識。每行內容最多 1024 bytes。含單獨 CR、單獨 LF、NUL 或超長的資料會丟棄到下一個 CRLF。
 
@@ -92,13 +107,13 @@ UART 提供 Bright/Dark BPR 和 TDC 校正。切換 output_mode=RTSP 並重啟�
 
 韌體在 `HELLO` 回傳 `nuc_raw_calibration:true`。Toolkit 的 **Calibrate NUC** 子視窗提供 **Average Frames per Point**，範圍 1～64，預設 4。按 **Start Calibration** 後，Toolkit 保存畫面上的張數供本次低溫和高溫擷取使用，533 驗證並載入 DPC 表。無法載入時回覆 `NUC_DPC_REQUIRED`，請先執行 **Calibrate BPR** 或上傳有效 DPC 表。
 
-待黑體穩定後依序按 **Capture Low**、**Capture High**。Toolkit 每次發一條 `NUC CAPTURE` 取得一張 640×480 little-endian UINT16 RAW。這些封包使用 `kind:"nuc"` 與 `stage:"nuc_low"` 或 `stage:"nuc_high"`。Toolkit 檢查長度與 CRC 後回 ACK OK，並確認 533 回覆成功。Toolkit 收齊該溫點的張數，於記憶體逐像素平均並四捨五入，再送出 `NUC FINISH`。兩組平均 RAW 用來計算 Q7 K 和有號加法 B，並以 `FILE BEGIN nuc_kb` 傳回。533 驗證、成對保存及載入後開啟 NUC，回覆 `completed:"nuc_kb_upload"` 與 `apply:"loaded"`。
+待黑體穩定後依序按 **Capture Low**、**Capture High**。Toolkit 每次發一條 `EXEC nuc CAPTURE` 取得一張 640×480 little-endian UINT16 RAW。這些封包使用 `kind:"nuc"` 與 `stage:"nuc_low"` 或 `stage:"nuc_high"`。Toolkit 檢查長度與 CRC 後回 ACK OK，並確認 533 回覆成功。Toolkit 收齊該溫點的張數，於記憶體逐像素平均並四捨五入，再送出 `EXEC nuc FINISH`。兩組平均 RAW 用來計算 Q7 K 和有號加法 B，並以 `FILE BEGIN nuc_kb` 傳回。533 驗證、成對保存及載入後開啟 NUC，回覆 `completed:"nuc_kb_upload"` 與 `apply:"loaded"`。
 
-`STATUS` 的 `nuc_phase` 為 0（閒置）、1（低溫）、2（高溫）或 3（等候 K/B）。`nuc_table_loaded` 和 `nuc_active` 回報表格載入與 NUC 啟用狀態。校正期間允許讀取狀態、擷取當前溫點的 RAW，以及在等候 K/B 階段上傳。重新握手、連線中斷或閒置 15 分鐘會取消未完成的校正並恢復 FFC 排程。取樣、驗證或傳輸在提交前失敗時保留舊 K/B。
+`GET system status` 的 `nuc_phase` 為 0（閒置）、1（低溫）、2（高溫）或 3（等候 K/B）。`nuc_table_loaded` 和 `nuc_active` 回報表格載入與 NUC 啟用狀態。校正期間允許讀取狀態、擷取當前溫點的 RAW，以及在等候 K/B 階段上傳。重新握手、連線中斷或閒置 15 分鐘會取消未完成的校正並恢復 FFC 排程。取樣、驗證或傳輸在提交前失敗時保留舊 K/B。
 
 ## Toolkit BPR 校正
 
-韌體在 `HELLO` 回傳 `bpr_capture:true` 和 DPC 上傳路徑時，Toolkit 在 **Calibration** 提供 **Calibrate BPR**。可在子視窗調整 **BPR Parameters**。開啟 Liveview 和快門，再按 **Start Calibration** 保存並套用參數，依序對準充滿畫面的穩定黑體並按 **Capture Low**（25 °C）及 **Capture High**（50 °C）。兩組各用 `RECORD START original 12 BPR` 擷取 12 張 PC 已確認保存的 RAW。
+韌體在 `HELLO` 回傳 `bpr_capture:true` 和 DPC 上傳路徑時，Toolkit 在 **Calibration** 提供 **Calibrate BPR**。可在子視窗調整 **BPR Parameters**。開啟 Liveview 和快門，再按 **Start Calibration** 保存並套用參數，依序對準充滿畫面的穩定黑體並按 **Capture Low**（25 °C）及 **Capture High**（50 °C）。兩組各用 `EXEC raw RECORD original 12 BPR` 擷取 12 張 PC 已確認保存的 RAW。
 
 BPR 擷取開始前會暫停 ISP DPC，並丟棄管線內尚未更新的影像。擷取期間會暫緩 FFC，避免在 DPC 停用時更新補償表。每組擷取完成、停止或失敗時，恢復先前 ISP DPC 狀態。若快門關閉或 ISP DPC 無法停用，裝置分別回覆 `BPR_SHUTTER_CLOSED` 或 `BPR_DPC_BYPASS_FAILED`。
 
@@ -106,7 +121,7 @@ Toolkit 取 Low 第一張作為 Temperature A、High 第一張作為 Temperature
 
 ## 韌體更新
 
-`HELLO` 的 `firmware_dfu:true` 表示目前 Linux 程式可觸發 DFU 重啟。板上的 SPI NOR U-Boot 也需支援 `dfu_update_flag` 及 `update_done`。Toolkit 的 **Maintenance → Firmware Update** 會載入上次用 **Browse** 選定的資料夾，並讀取 `dfu_image` 上一層的 `dfu.cfg` 和 `dfu-util-static.exe`。使用者確認選取的映像後，Toolkit 送出 `FIRMWARE ENTER_DFU`。
+`HELLO` 的 `firmware_dfu:true` 表示目前 Linux 程式可觸發 DFU 重啟。板上的 SPI NOR U-Boot 也需支援 `dfu_update_flag` 及 `update_done`。Toolkit 的 **Maintenance → Firmware Update** 會載入上次用 **Browse** 選定的資料夾，並讀取 `dfu_image` 上一層的 `dfu.cfg` 和 `dfu-util-static.exe`。使用者確認選取的映像後，Toolkit 送出 `EXEC firmware ENTER DFU`。
 
 裝置先回覆 `accepted:"firmware_dfu"`，再用 SDK 的 `fw_setenv` 設定旗標、同步磁碟資料，並以 `reboot -f` 直接重啟。這樣重啟不會等到 rcS 裡的前景 UART 選單結束。若寫旗標或重啟失敗，會回 `firmware_dfu_failed` 事件。擷取、檔案傳輸和 NUC 校正期間，裝置會拒絕重啟指令。
 
@@ -200,6 +215,8 @@ HELLO 回覆包含 `snapshot_crc_retry:true` 時，由 Toolkit 啟動的 `SNAPSH
 FFC 到期時會先完成正在傳送的錄影 RAW，再執行快門校正。校正期間保留同一筆錄影的計數，校正完成後繼續擷取。Toolkit 在收到 `STATUS` 的 `shutter_calibrating:true` 且目前沒有 RAW 傳輸時顯示暫停狀態。USB 寫入失敗、PC 拒收、存檔 ACK 逾時與校正失敗會記錄各自的停止原因，未完成的 RAW 會從 PC 暫存清除。
 
 ## CFG 套用方式
+
+下表是內部 CFG key 與既有套用規則；API 2 對外的 module／parameter 對照見 [新版指令表](application_command_api.md)。
 
 `frame`：下一張相關 frame；`immediate`：立即要求套用；`next_start`：下一次啟動；`restart`：重啟才套用；`restart_disconnect`：重啟並可能失去 CDC。FFC enable 在沒有可用 table 時先排程校正，並非收到 SET 回覆即已完成補償。
 

@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #if defined(__LINUX)
 #include <unistd.h>
 #endif
@@ -16,6 +17,7 @@
 #define UVC_USB_VID                 0x0603U
 #define UVC_USB_PID                 0x8612U
 #define UVC_FRAME_TIMEOUT_MS        100
+#define UVC_JPEG_COMPLETION_TIMEOUT_MS 500U
 #define UVC_AUDIO_SAMPLE_RATE       48000U
 #define UVC_MJPEG_BITRATE_BPS       (12U * 1024U * 1024U)
 #define UVC_MJPEG_ENCODER_BUF_MS    3000U
@@ -27,6 +29,7 @@
 static UVC_OUTPUT *g_uvc_output;
 static pthread_mutex_t g_uvc_transfer_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_uvc_transfer_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_uvc_jpeg_cond = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t g_uvc_diagnostic_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_uvc_mjpeg_snapshot_pending;
 static char g_uvc_mjpeg_snapshot_path[UVC_DIAGNOSTIC_PATH_SIZE];
@@ -309,18 +312,107 @@ static HD_RESULT uvc_copy_mjpeg(UVC_TRANSFER_BUFFER *slot, UINT32 capacity,
 	return HD_OK;
 }
 
-static void uvc_request_worker_exit(UVC_OUTPUT *output)
+void uvc_output_request_stop(UVC_OUTPUT *output)
 {
+	if (output == NULL) return;
 	pthread_mutex_lock(&g_uvc_transfer_lock);
 	output->exit_requested = 1;
 	pthread_cond_broadcast(&g_uvc_transfer_cond);
+	pthread_cond_broadcast(&g_uvc_jpeg_cond);
 	pthread_mutex_unlock(&g_uvc_transfer_lock);
 }
 
 static void uvc_worker_failed(UVC_OUTPUT *output)
 {
 	__atomic_store_n(&output->failed, 1, __ATOMIC_RELEASE);
-	uvc_request_worker_exit(output);
+	uvc_output_request_stop(output);
+}
+
+/* Called only after a successful JPEG copy (if needed) and bitstream release.
+ * A stale/nonmatching output must not retire the currently submitted YUV. */
+static void uvc_jpeg_complete(UVC_OUTPUT *output, UINT64 timestamp)
+{
+	pthread_mutex_lock(&g_uvc_transfer_lock);
+	output->jpeg_last_timestamp = timestamp;
+	if (output->jpeg_pending && !output->jpeg_done &&
+	    timestamp == output->jpeg_timestamp) {
+		output->jpeg_done = 1;
+		++output->jpeg_completed;
+		pthread_cond_broadcast(&g_uvc_jpeg_cond);
+	} else {
+		++output->jpeg_unmatched;
+		if (output->jpeg_unmatched == 1ULL)
+			printf("UVC JPEG output unmatched: pending=%d input=%llu output=%llu\n",
+				output->jpeg_pending, (unsigned long long)output->jpeg_timestamp,
+				(unsigned long long)timestamp);
+	}
+	pthread_mutex_unlock(&g_uvc_transfer_lock);
+}
+
+HD_RESULT uvc_output_push_frame(UVC_OUTPUT *output, HD_VIDEO_FRAME *frame)
+{
+	struct timespec deadline;
+	HD_RESULT ret;
+	int wait_ret = 0, complete;
+	UINT64 last_timestamp;
+	if (output == NULL || frame == NULL) return HD_ERR_NG;
+	pthread_mutex_lock(&g_uvc_transfer_lock);
+	if (!output->encoder_started || !output->encoder_thread_started ||
+	    output->exit_requested || output->jpeg_pending ||
+	    __atomic_load_n(&output->failed, __ATOMIC_ACQUIRE)) {
+		pthread_mutex_unlock(&g_uvc_transfer_lock);
+		return HD_ERR_NG;
+	}
+	/* Arm before push: the encoder worker may finish before push returns. */
+	output->jpeg_pending = 1;
+	output->jpeg_done = 0;
+	output->jpeg_timestamp = frame->timestamp;
+	pthread_mutex_unlock(&g_uvc_transfer_lock);
+	ret = hd_videoenc_push_in_buf(output->enc_path, frame, NULL, 100);
+	if (ret != HD_OK) {
+		pthread_mutex_lock(&g_uvc_transfer_lock);
+		output->jpeg_pending = 0; /* Rejected input is not hardware-owned. */
+		output->jpeg_done = 0;
+		pthread_mutex_unlock(&g_uvc_transfer_lock);
+		uvc_worker_failed(output);
+		return ret;
+	}
+	if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
+		uvc_worker_failed(output);
+		return HD_ERR_NG;
+	}
+	deadline.tv_sec += UVC_JPEG_COMPLETION_TIMEOUT_MS / 1000U;
+	deadline.tv_nsec += (UVC_JPEG_COMPLETION_TIMEOUT_MS % 1000U) * 1000000L;
+	if (deadline.tv_nsec >= 1000000000L) {
+		++deadline.tv_sec;
+		deadline.tv_nsec -= 1000000000L;
+	}
+	pthread_mutex_lock(&g_uvc_transfer_lock);
+	while (!output->jpeg_done && !output->exit_requested &&
+	       !__atomic_load_n(&output->failed, __ATOMIC_ACQUIRE) && wait_ret == 0)
+		wait_ret = pthread_cond_timedwait(&g_uvc_jpeg_cond,
+			&g_uvc_transfer_lock, &deadline);
+	complete = output->jpeg_done && !output->exit_requested &&
+		!__atomic_load_n(&output->failed, __ATOMIC_ACQUIRE);
+	last_timestamp = output->jpeg_last_timestamp;
+	if (complete) {
+		output->jpeg_pending = 0;
+		output->jpeg_done = 0;
+	} else if (wait_ret == ETIMEDOUT) {
+		++output->jpeg_wait_timeouts;
+	}
+	int stopping = output->exit_requested;
+	pthread_mutex_unlock(&g_uvc_transfer_lock);
+	if (!complete) {
+		if (!stopping) {
+			printf("UVC JPEG completion not confirmed: input=%llu last_output=%llu wait=%d; retaining YUV until encoder stop\n",
+				(unsigned long long)frame->timestamp,
+				(unsigned long long)last_timestamp, wait_ret);
+			uvc_worker_failed(output);
+		}
+		return HD_ERR_NG;
+	}
+	return HD_OK;
 }
 
 static int uvc_workers_exiting(UVC_OUTPUT *output)
@@ -440,6 +532,7 @@ static void *uvc_encoder_thread(void *arg)
 		UVC_TRANSFER_BUFFER *slot = uvc_get_copy_slot(output, snapshot, &send);
 		HD_RESULT copy_ret = slot ? uvc_copy_mjpeg(slot, output->frame_size,
 			&encoder_buffer, encoder_va, &bitstream) : HD_OK;
+		UINT64 completed_timestamp = bitstream.timestamp;
 
 		/* Encoder storage can be recycled before the USB slot is published. */
 		ret = hd_videoenc_release_out_buf(output->enc_path, &bitstream);
@@ -456,6 +549,7 @@ static void *uvc_encoder_thread(void *arg)
 			uvc_worker_failed(output);
 			break;
 		}
+		uvc_jpeg_complete(output, completed_timestamp);
 		if (slot == NULL) continue;
 		if (snapshot) uvc_save_mjpeg_snapshot(slot->va, slot->size, slot->timestamp);
 		if (!send) continue;
@@ -681,6 +775,9 @@ HD_RESULT uvc_output_start(UVC_OUTPUT *output)
 	output->encoder_started = 1;
 	pthread_mutex_lock(&g_uvc_transfer_lock);
 	output->exit_requested = 0;
+	output->jpeg_pending = output->jpeg_done = 0;
+	output->jpeg_timestamp = output->jpeg_last_timestamp = 0;
+	output->jpeg_completed = output->jpeg_unmatched = output->jpeg_wait_timeouts = 0;
 	pthread_mutex_unlock(&g_uvc_transfer_lock);
 	__atomic_store_n(&output->failed, 0, __ATOMIC_RELEASE);
 	thread_ret = pthread_create(&output->usb_thread_id, NULL, uvc_usb_thread, output);
@@ -695,6 +792,8 @@ HD_RESULT uvc_output_start(UVC_OUTPUT *output)
 		return HD_ERR_NG;
 	}
 	output->encoder_thread_started = 1;
+	printf("UVC JPEG completion wait enabled: one YUV in flight, timeout=%u ms\n",
+		UVC_JPEG_COMPLETION_TIMEOUT_MS);
 	return HD_OK;
 }
 
@@ -707,7 +806,7 @@ HD_RESULT uvc_output_stop(UVC_OUTPUT *output)
 	}
 
 	int had_workers = output->encoder_thread_started || output->usb_thread_started;
-	uvc_request_worker_exit(output);
+	uvc_output_request_stop(output);
 	if (output->cdc_prepared) {
 		virtual_com_link_down();
 		if (cdc_stop() != 0) return HD_ERR_NG;
@@ -754,6 +853,13 @@ HD_RESULT uvc_output_stop(UVC_OUTPUT *output)
 		}
 		output->encoder_started = 0;
 	}
+	/* A timeout/cancel never authorizes source reuse before this stop succeeds. */
+	pthread_mutex_lock(&g_uvc_transfer_lock);
+	output->jpeg_pending = output->jpeg_done = 0;
+	pthread_mutex_unlock(&g_uvc_transfer_lock);
+	if (had_workers)
+		printf("UVC JPEG completion: completed=%llu unmatched=%llu timeouts=%llu\n",
+			output->jpeg_completed, output->jpeg_unmatched, output->jpeg_wait_timeouts);
 	return ret;
 }
 

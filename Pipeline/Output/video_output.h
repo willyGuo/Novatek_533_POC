@@ -29,6 +29,7 @@ HD_RESULT video_output_open(VIDEO_OUTPUT *output, VIDEO_OUTPUT_MODE mode,
 	UINT32 width, UINT32 height, UINT32 fps, UINT32 rtsp_bitrate,
 	UINT32 isp_id);
 HD_RESULT video_output_start(VIDEO_OUTPUT *output);
+void video_output_request_stop(VIDEO_OUTPUT *output);
 HD_RESULT video_output_stop(VIDEO_OUTPUT *output);
 HD_RESULT video_output_close(VIDEO_OUTPUT *output);
 HD_RESULT video_output_push_frame(VIDEO_OUTPUT *output,

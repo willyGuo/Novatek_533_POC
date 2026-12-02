@@ -381,7 +381,11 @@ TDC menu
 0. Back
 ```
 
-選項 `4` 與 `5` 會分別透過 SPI 與 I2C 讀取當下的 Sensor／Lens 溫度並顯示攝氏值，不會修改 CFG、TDC table 或目前的 TDC enable 狀態。TDC enable 與 interval 已集中到 `CFG Setting -> TDC setting`。
+選項 `4` 與 `5` 會呼叫 Sensor／Lens 溫度讀取函式並顯示攝氏值；目前 Sensor 由系統 ADC 讀取，Lens 由 I2C 讀取。不會修改 CFG、TDC table 或目前的 TDC enable 狀態。TDC enable 與 interval 已集中到 `CFG Setting -> TDC setting`。
+
+Toolkit 的 **Serial Terminal → Temperature** 提供 Sensor、Lens 各自的 **Read**，使用 `GET sensor temperature`、`GET lens temperature` 分別呼叫讀取函式，顯示 °C 小數四位。HELLO 回報 `command_api:2` 與各自的 `sensor_temperature`／`lens_temperature` 能力。各通道獨立回報成功、失敗與逾時；讀取不依賴 TDC enable。
+
+Virtual COM 的 Application 指令已統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear`、`spatial_mean`、`temporal_basic`、`temporal_motion` 等模組。完整指令與 40 項設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG key、FILE、ACK 與 Framing v1 維持既有格式。
 
 TDC 與 NUC 使用相同的 RAW layout：目前程式預期 VCAP 回傳 active-only `640x480`，active window 為 `(0,0,640,480)`。Sensor/Lens 校正的 Low 與 High 都擷取 4 張完整 RAW；CPU 對全張 `640x480` 做平均並計算 DCC/LC slope。
 
@@ -458,6 +462,8 @@ Histogram 與 Weighted 失敗時丟棄當張，不送出未經 AGC、但 ISP ton
 
 VCAP／RAWALL frame 使用 `Pipeline/frame_lease.h` 保存持有狀態；釋放失敗保留原 descriptor，停止後再重試。UVC 使用兩個 2 MiB 傳輸 buffer。Encoder worker 複製後即可釋放 bitstream，USB worker 依序提交並等待完成。兩個 buffer 都在使用時跳過新到的預覽影格，Stop 會列出因佇列滿而跳過的張數。USB 等待失敗時保留正在傳輸的 buffer 至 UVAC 關閉。Stop 先 join CDC、encoder 與 USB worker，再關閉 USB、釋放記憶體。清理尚未成功時，Start／Restart 會要求先重試 Stop。
 
+UVC JPEG 同步試驗：`video_output_push_frame()` 送入一張 YUV 後，等待 encoder worker 取得相同 timestamp 的 JPEG、完成必要的 USB buffer 複製並成功歸還 bitstream，才返回成功，讓顯示 worker 釋放這張 YUV 並取得下一張。JPEG 同時最多一張輸入，不加入固定 sleep、不等待 USB 傳輸完成，RTSP 維持原流程。沒有 UVC host 或 USB queue 已滿時，encoder 仍持續取出／歸還 JPEG，並通知完成，避免相互等待。不匹配的 JPEG 不會解除當前等待；第一筆會印出輸入／輸出 timestamp。500 ms 仍未確認完成即停止管線，YUV／VPE output 引用保留到 encoder 成功停止後再釋放。Liveview Stop 先通知取消等待，再 join 顯示 worker。啟動會印出 `UVC JPEG completion wait enabled: one YUV in flight, timeout=500 ms`；Stop 列出 completed／unmatched／timeouts。這是用來查 30 FPS 舊畫面閃回的單點同步試驗；實際 FPS、JPEG timestamp 傳遞與閃回結果仍需上板確認，不能將降至 15 FPS 視為修復。
+
 CPU 降噪、AGC、快照與錄製共用固定 RAW block 的既有映射。硬體寫完後，CPU 讀取前執行 FROM_DEVICE cache 同步。DNS 接 CPU AGC 時直接交接同一個 VA。送給 GFX 的最終 CPU 輸出才執行 TO_DEVICE 同步。VCAP RAW 仍由持有 frame 的 RAW worker 暫時映射。
 
 NUC 成功載入 K/B 後增加校正版本；TDC 只在實際 correction DN 改變時增加版本。手動 NUC／TDC 校正或 reload 會暫停 runtime 使用正在更新的表。上游開關／版本／校正狀態改變後，舊的一般 FFC reference 失效；FFC 開啟時由 RAW worker 先重新取得 shutter reference，之後才恢復 FFC。Denoise／Histogram／Weighted 的歷史也同步重設。Shading C 與一般 FFC reference 是不同的表：更換 NUC／TDC 校正資料後仍應重新做黑體／快門 shading 校正。
@@ -495,6 +501,7 @@ python tests/test_raw_stop_cleanup.py
 python tests/test_pipeline_initialization.py
 python tests/test_uvc_format.py
 python tests/test_uvc_failure_cleanup.py
+python tests/test_uvc_jpeg_completion.py
 python tests/test_ffc_shading.py
 python tests/test_histogram_controls.py
 python tests/test_raw_denoise_config.py

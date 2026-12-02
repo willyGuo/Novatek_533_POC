@@ -39,11 +39,17 @@ typedef struct {
 	uintptr_t encoder_va;
 	UINT32 encoder_map_size;
 	int failed;
+	/* Protected by g_uvc_transfer_lock; only one YUV may await JPEG output. */
+	int jpeg_pending, jpeg_done;
+	UINT64 jpeg_timestamp, jpeg_last_timestamp;
+	unsigned long long jpeg_completed, jpeg_unmatched, jpeg_wait_timeouts;
 } UVC_OUTPUT;
 
 HD_RESULT uvc_output_open(UVC_OUTPUT *output, UINT32 width, UINT32 height,
 	UINT32 fps, UINT32 isp_id);
 HD_RESULT uvc_output_start(UVC_OUTPUT *output);
+void uvc_output_request_stop(UVC_OUTPUT *output);
+HD_RESULT uvc_output_push_frame(UVC_OUTPUT *output, HD_VIDEO_FRAME *frame);
 HD_RESULT uvc_output_stop(UVC_OUTPUT *output);
 HD_RESULT uvc_output_close(UVC_OUTPUT *output);
 HD_RESULT uvc_output_request_mjpeg_snapshot(UVC_OUTPUT *output,

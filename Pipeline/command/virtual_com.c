@@ -4,6 +4,7 @@
 #include "virtual_com.h"
 #include "vcom_protocol.h"
 #include "command.h"
+#include "application_command.h"
 #include "cfg_upload.h"
 #include "dfu_update.h"
 #include "../../Driver/CDC/cdc.h"
@@ -12,6 +13,7 @@
 #include "../../Correction/BPR/bpr.h"
 #include "../../Correction/FFC/ffc_files.h"
 #include "../../Correction/NUC/nuc_files.h"
+#include "../../Device/SensorTemp/sensor_temp.h"
 #include "../liveview.h"
 #include "../../app.h"
 #include <pthread.h>
@@ -22,6 +24,8 @@
 #include <time.h>
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
+#include <stdarg.h>
 
 #define QUEUE_SIZE 8U
 #define NUC_IDLE_TIMEOUT_SEC 900
@@ -504,7 +508,7 @@ done:
     liveview_release_ffc_raw(&capture);
 }
 
-static void execute(char *line)
+static void execute_legacy(char *line)
 {
     char *save=NULL,*tag=strtok_r(line," \t",&save),*verb=strtok_r(NULL," \t",&save);
     uint32_t id=0;
@@ -523,7 +527,8 @@ static void execute(char *line)
             "\"link_session\":%u,\"width\":640,\"height\":480,\"container_bits\":16,\"sensor_bits\":12,"
             "\"raw_chunk\":%u,\"raw_ack\":true,\"record_crc_retry\":true,\"snapshot_crc_retry\":true,"
             "\"firmware_dfu\":%s,\"nuc_raw_calibration\":true,\"ffc_raw_capture\":true,"
-            "\"bpr_capture\":true,\"table_upload\":true,"
+            "\"bpr_capture\":true,\"table_upload\":true,\"command_api\":2,"
+            "\"sensor_temperature\":true,\"lens_temperature\":true,"
             "\"cfg_upload\":true,\"file_download\":true,\"cfg_chunk\":%u,\"cfg_max_bytes\":%u,"
             "\"cfg_targets\":{\"app_cfg\":\"%s\",\"isp_cfg\":\"%s\"},"
             "\"table_targets\":{\"dpc\":\"%s\",\"nuc_kb\":\"%s\",\"ffc_shading\":\"%s\"}}",
@@ -622,14 +627,235 @@ static void execute(char *line)
             /* A separate worker owns Restart; never join the CDC RX thread from itself. */
             if (!response(id,"{\"ok\":true,\"accepted\":\"restart\",\"reconnect_required\":true}")) liveview_restart();
         }
-    } else if (!strcmp(verb,"HELP")) {
-        response(id,"{\"ok\":true,\"commands\":[\"HELLO\",\"LIST\",\"GET key\",\"SET key value\",\"STATUS\","
-            "\"SNAPSHOT [all|original|corrected|dns|agc]\",\"RECORD START stage count\",\"RECORD START original count BPR\",\"RECORD STOP\","
-            "\"NUC START\",\"NUC CAPTURE LOW|HIGH\",\"NUC FINISH LOW|HIGH\",\"NUC CANCEL\","
-            "\"FFC RUN\",\"FFC RUN RAW\",\"FFC SHADING\",\"SHUTTER OPEN|CLOSE\",\"GAMMA 0|1\",\"LIVEVIEW RESTART\",\"FIRMWARE ENTER_DFU\","
-            "\"FILE BEGIN app_cfg|isp_cfg|dpc|nuc_kb|ffc_shading size crc32\",\"FILE DATA upload_id sequence hex\",\"FILE END upload_id\","
-            "\"FILE GET app_cfg|isp_cfg|dpc|nuc_kb|ffc_shading\",\"FILE READ download_id sequence\",\"FILE DONE download_id\",\"FILE ABORT transfer_id\"]}");
     } else error_response(id,"UNKNOWN_COMMAND");
+}
+/* Append bounded JSON made only from registered names and existing scalar values. */
+static int app_append(char *out,size_t capacity,size_t *used,const char *format,...)
+{
+    va_list args;
+    va_start(args,format);
+    int n=vsnprintf(out+*used,capacity-*used,format,args);
+    va_end(args);
+    if (n<0 || (size_t)n>=capacity-*used) return -1;
+    *used+=(size_t)n;
+    return 0;
+}
+static int app_json_value(const char *json,const char *key,char *out,size_t capacity)
+{
+    char pattern[64];
+    snprintf(pattern,sizeof(pattern),"\"%s\":",key);
+    const char *begin=strstr(json,pattern);
+    if (!begin) return -1;
+    begin+=strlen(pattern);
+    const char *end=begin;
+    if (*end=='"') {
+        ++end;
+        while (*end && *end!='"') { if (*end=='\\' && end[1]) ++end; ++end; }
+        if (*end!='"') return -1;
+        ++end;
+    } else while (*end && *end!=',' && *end!='}') ++end;
+    size_t size=(size_t)(end-begin);
+    if (!size || size>=capacity) return -1;
+    memcpy(out,begin,size);out[size]=0;return 0;
+}
+static const APP_CONFIG_SETTING *app_cfg_descriptor(const char *key)
+{
+    for (size_t i=0;i<app_config_setting_count();++i) {
+        const APP_CONFIG_SETTING *d=app_config_setting(i);
+        if (!strcmp(d->key,key)) return d;
+    }
+    return NULL;
+}
+static int app_runtime_value(const char *module,char *value,size_t capacity)
+{
+    char snapshot[1024],scalar[32];
+    if (liveview_remote_status(snapshot,sizeof(snapshot)) ||
+        app_json_value(snapshot,module,scalar,sizeof(scalar))) return -1;
+    if (!strcmp(module,"gamma")) {
+        if (strcmp(scalar,"true") && strcmp(scalar,"false")) return -1;
+        return snprintf(value,capacity,"%s",!strcmp(scalar,"true") ? "1" : "0")<0 ? -1 : 0;
+    }
+    if (strcmp(scalar,"\"open\"") && strcmp(scalar,"\"closed\"") && strcmp(scalar,"\"unknown\"")) return -1;
+    size_t size=strlen(scalar)-2U;
+    if (size>=capacity) return -1;
+    memcpy(value,scalar+1,size);value[size]=0;return 0;
+}
+static int app_setting_json(char *out,size_t capacity,size_t *used,const VCOM_APP_SETTING *s,int *first)
+{
+    const APP_CONFIG_SETTING *d=app_cfg_descriptor(s->key);
+    char value[48];
+    if (!d || app_config_get_text(s->key,value,sizeof(value))) return -1;
+    if (app_append(out,capacity,used,
+        "%s{\"key\":\"%s\",\"module\":\"%s\",\"parameter\":\"%s\",\"group\":\"%s\","
+        "\"value\":\"%s\",\"min\":%.1f,\"max\":%.1f,\"step\":%.1f,\"apply\":\"%s\",\"persistent\":true}",
+        *first ? "" : ",",s->key,s->module,s->parameter,d->group,value,
+        d->minimum,d->maximum,d->step,d->apply)) return -1;
+    *first=0;return 0;
+}
+static int app_runtime_json(char *out,size_t capacity,size_t *used,const char *module,int *first)
+{
+    char value[32];
+    if (app_runtime_value(module,value,sizeof(value))) return -1;
+    if (app_append(out,capacity,used,
+        "%s{\"key\":\"%s\",\"module\":\"%s\",\"parameter\":\"%s\",\"group\":\"%s\","
+        "\"value\":\"%s\",\"min\":0,\"max\":1,\"step\":1,\"apply\":\"runtime_only\",\"persistent\":false}",
+        *first ? "" : ",",module,module,!strcmp(module,"gamma") ? "enable" : "state",
+        !strcmp(module,"gamma") ? "Display" : "Shutter",value)) return -1;
+    *first=0;return 0;
+}
+static int app_list_settings(const char *module,char *out,size_t capacity)
+{
+    size_t used=0;int first=1,all=!strcmp(module,"system");
+    if (app_append(out,capacity,&used,"{\"ok\":true,\"settings\":[")) return -1;
+    for (size_t i=0;i<vcom_app_setting_count;++i) {
+        const VCOM_APP_SETTING *s=&vcom_app_settings[i];
+        if ((all || !strcmp(module,s->module)) && app_setting_json(out,capacity,&used,s,&first)) return -1;
+    }
+    if ((all || !strcmp(module,"gamma")) && app_runtime_json(out,capacity,&used,"gamma",&first)) return -1;
+    if ((all || !strcmp(module,"shutter")) && app_runtime_json(out,capacity,&used,"shutter",&first)) return -1;
+    return app_append(out,capacity,&used,"]}");
+}
+static const char *const app_read_commands[] = {
+    "GET system status", "GET liveview status", "GET nuc status", "GET ffc status", "GET raw status",
+    "GET gamma enable", "SET gamma enable <value>", "GET shutter state", "SET shutter state <value>",
+    "GET sensor temperature", "GET lens temperature"
+};
+static const char *const app_file_commands[] = {
+    "FILE BEGIN <type> <size> <crc32>", "FILE DATA <upload_id> <sequence> <hex>", "FILE END <upload_id>",
+    "FILE GET <type>", "FILE READ <download_id> <sequence>", "FILE DONE <download_id>", "FILE ABORT <transfer_id>"
+};
+static int app_list_item(char *out,size_t capacity,size_t *used,int *first,const char *text)
+{
+    if (app_append(out,capacity,used,"%s\"%s\"",*first ? "" : ",",text)) return -1;
+    *first=0;return 0;
+}
+static int app_list_commands(const char *module,char *out,size_t capacity)
+{
+    size_t used=0;int first=1,all=!strcmp(module,"system");char text[256];
+    if (app_append(out,capacity,&used,"{\"ok\":true,\"commands\":[")) return -1;
+    for (size_t i=0;i<vcom_app_setting_count;++i) {
+        const VCOM_APP_SETTING *s=&vcom_app_settings[i];
+        if (!all && strcmp(module,s->module)) continue;
+        snprintf(text,sizeof(text),"GET %s %s",s->module,s->parameter);
+        if (app_list_item(out,capacity,&used,&first,text)) return -1;
+        snprintf(text,sizeof(text),"SET %s %s <value>",s->module,s->parameter);
+        if (app_list_item(out,capacity,&used,&first,text)) return -1;
+    }
+    for (size_t i=0;i<sizeof(app_read_commands)/sizeof(app_read_commands[0]);++i) {
+        const char *text=app_read_commands[i],*m=strchr(text,' ')+1;
+        if ((all || (!strncmp(m,module,strlen(module)) && m[strlen(module)]==' ')) &&
+            app_list_item(out,capacity,&used,&first,text)) return -1;
+    }
+    for (size_t i=0;i<vcom_app_operation_count;++i) {
+        const VCOM_APP_EXEC *op=&vcom_app_operations[i];
+        if (!all && strcmp(module,op->module)) continue;
+        const char *arguments="";
+        if (!strcmp(op->operation,"SNAPSHOT")) arguments=" [stage]";
+        else if (!strcmp(op->operation,"RECORD")) arguments=" <stage> <count> [BPR]";
+        else if (!strcmp(op->operation,"CAPTURE") || !strcmp(op->operation,"FINISH")) arguments=" <LOW|HIGH>";
+        snprintf(text,sizeof(text),"EXEC %s %s%s",op->module,op->operation,arguments);
+        if (app_list_item(out,capacity,&used,&first,text)) return -1;
+    }
+    if (all || !strcmp(module,"file"))
+        for (size_t i=0;i<sizeof(app_file_commands)/sizeof(app_file_commands[0]);++i)
+            if (app_list_item(out,capacity,&used,&first,app_file_commands[i])) return -1;
+    snprintf(text,sizeof(text),"LIST %s settings",module);
+    if (app_list_item(out,capacity,&used,&first,text)) return -1;
+    snprintf(text,sizeof(text),"LIST %s commands",module);
+    if (app_list_item(out,capacity,&used,&first,text)) return -1;
+    if (all && (app_list_item(out,capacity,&used,&first,"LIST system modules") ||
+        app_list_item(out,capacity,&used,&first,"HELLO") ||
+        app_list_item(out,capacity,&used,&first,"@0 ACK <transfer_id> OK|ERROR|RETRY"))) return -1;
+    return app_append(out,capacity,&used,"]}");
+}
+static int app_status_json(const char *module,char *out,size_t capacity)
+{
+    char snapshot[1024],value[256];size_t used=0;
+    if (liveview_remote_status(snapshot,sizeof(snapshot))) return -1;
+    if (!strcmp(module,"system")) {
+        int n=snprintf(out,capacity,"{\"firmware\":\"%s\",%s",app_get_version(),snapshot+1);
+        return n<0 || (size_t)n>=capacity ? -1 : 0;
+    }
+    const char *const liveview[]={"liveview","fps","output_mode","liveview_mirror","pseudo_color_mode",NULL};
+    const char *const nuc[]={"nuc_active","nuc_table_loaded","nuc_phase",NULL};
+    const char *const ffc[]={"ffc","ffc_ready","shutter_calibrating",NULL};
+    const char *const raw[]={"capture_busy","recording","saved","skipped","target","reason",NULL};
+    const char *const *keys=!strcmp(module,"liveview") ? liveview : !strcmp(module,"nuc") ? nuc : !strcmp(module,"ffc") ? ffc : raw;
+    if (app_append(out,capacity,&used,"{\"ok\":true,\"module\":\"%s\"",module)) return -1;
+    for (;*keys;++keys)
+        if (!app_json_value(snapshot,*keys,value,sizeof(value)) && app_append(out,capacity,&used,",\"%s\":%s",*keys,value)) return -1;
+    return app_append(out,capacity,&used,"}");
+}
+static void execute(char *line)
+{
+    char parsed[COMMAND_LINE_MAX+1U],*save=NULL;
+    memcpy(parsed,line,strlen(line)+1U);
+    char *tag=strtok_r(parsed," \t",&save);uint32_t id;
+    if (!tag || tag[0]!='@' || number(tag+1,&id) || !id || !save || !*save) { error_response(0,"BAD_REQUEST");return; }
+    VCOM_APP_COMMAND cmd;
+    vcom_app_parse(save,&cmd);
+    if (cmd.kind==VCOM_APP_LEGACY) { execute_legacy(line);return; }
+    if (dfu_reboot_requested) { error_response(id,"FW_UPDATE_BUSY");return; }
+    if (!virtual_com_ready()) { error_response(id,"HELLO_REQUIRED");return; }
+    if (cmd.kind==VCOM_APP_INVALID) { error_response(id,cmd.error);return; }
+    if (cmd.kind==VCOM_APP_EXECUTE) {
+        char legacy[COMMAND_LINE_MAX+1U];
+        int n=snprintf(legacy,sizeof(legacy),"@%u %s",id,cmd.legacy);
+        if (n<0 || (size_t)n>=sizeof(legacy)) { error_response(id,"BAD_REQUEST");return; }
+        execute_legacy(legacy);return;
+    }
+    int readonly=cmd.kind==VCOM_APP_CFG_GET || cmd.kind==VCOM_APP_STATUS || cmd.kind==VCOM_APP_GAMMA_GET ||
+        cmd.kind==VCOM_APP_SHUTTER_GET || cmd.kind==VCOM_APP_LIST_MODULES || cmd.kind==VCOM_APP_LIST_COMMANDS || cmd.kind==VCOM_APP_LIST_SETTINGS;
+    if (!readonly && nuc_epoch) { error_response(id,"NUC_BUSY");return; }
+    if (!readonly && cfg_upload_active()) { error_response(id,cfg_upload_info()->downloading ? "FILE_DOWNLOAD_BUSY" : "CFG_UPLOAD_BUSY");return; }
+    char json[VCOM_PAYLOAD_MAX],value[48];
+    switch (cmd.kind) {
+    case VCOM_APP_CFG_GET:
+    case VCOM_APP_CFG_SET: {
+        const APP_CONFIG_SETTING *d=app_cfg_descriptor(cmd.setting->key);
+        if (!d || (cmd.kind==VCOM_APP_CFG_SET && app_config_set_remote(d->key,cmd.value))) { error_response(id,"SETTING_REJECTED");return; }
+        if (app_config_get_text(d->key,value,sizeof(value))) { error_response(id,"UNKNOWN_SETTING");return; }
+        snprintf(json,sizeof(json),"{\"ok\":true,\"key\":\"%s\",\"module\":\"%s\",\"parameter\":\"%s\",\"value\":\"%s\",\"apply\":\"%s\",\"persistent\":true}",
+            d->key,cmd.module,cmd.parameter,value,d->apply);break;
+    }
+    case VCOM_APP_GAMMA_SET:
+        if ((strcmp(cmd.value,"0") && strcmp(cmd.value,"1")) || liveview_remote_gamma(!strcmp(cmd.value,"1"))) { error_response(id,"GAMMA_FAILED_OR_UNAVAILABLE");return; }
+        snprintf(value,sizeof(value),"%s",cmd.value);
+        goto runtime_reply;
+    case VCOM_APP_SHUTTER_SET:
+        if ((strcmp(cmd.value,"OPEN") && strcmp(cmd.value,"CLOSE")) || liveview_remote_shutter(!strcmp(cmd.value,"OPEN"))) { error_response(id,"SHUTTER_FAILED_OR_BUSY");return; }
+        snprintf(value,sizeof(value),"%s",!strcmp(cmd.value,"OPEN") ? "open" : "closed");
+        goto runtime_reply;
+    case VCOM_APP_GAMMA_GET:
+    case VCOM_APP_SHUTTER_GET:
+        if (app_runtime_value(cmd.module,value,sizeof(value))) { error_response(id,"STATUS_FAILED");return; }
+runtime_reply:
+        snprintf(json,sizeof(json),"{\"ok\":true,\"key\":\"%s\",\"module\":\"%s\",\"parameter\":\"%s\",\"value\":\"%s\",\"apply\":\"runtime_only\",\"persistent\":false}",cmd.module,cmd.module,cmd.parameter,value);break;
+    case VCOM_APP_SENSOR_TEMPERATURE:
+    case VCOM_APP_LENS_TEMPERATURE: {
+        float temperature=0.0f;
+        int sensor=cmd.kind==VCOM_APP_SENSOR_TEMPERATURE;
+        if ((sensor ? sensor_temp_read(&temperature) : lens_temp_read(&temperature)) || !isfinite(temperature)) {
+            error_response(id,sensor ? "SENSOR_TEMPERATURE_READ_FAILED" : "LENS_TEMPERATURE_READ_FAILED");return;
+        }
+        snprintf(json,sizeof(json),"{\"ok\":true,\"module\":\"%s\",\"parameter\":\"temperature\",\"value\":%.4f,\"unit\":\"C\"}",cmd.module,temperature);break;
+    }
+    case VCOM_APP_STATUS:
+        if (app_status_json(cmd.module,json,sizeof(json))) { error_response(id,"STATUS_FAILED");return; }break;
+    case VCOM_APP_LIST_SETTINGS:
+        if (app_list_settings(cmd.module,json,sizeof(json))) { error_response(id,"SCHEMA_FAILED");return; }break;
+    case VCOM_APP_LIST_COMMANDS:
+        if (app_list_commands(cmd.module,json,sizeof(json))) { error_response(id,"SCHEMA_FAILED");return; }break;
+    case VCOM_APP_LIST_MODULES: {
+        size_t used=0;int first=1;
+        if (app_append(json,sizeof(json),&used,"{\"ok\":true,\"modules\":[")) return;
+        for (size_t i=0;i<vcom_app_module_count;++i)
+            if (app_list_item(json,sizeof(json),&used,&first,vcom_app_modules[i])) { error_response(id,"SCHEMA_FAILED");return; }
+        if (app_append(json,sizeof(json),&used,"]}")) { error_response(id,"SCHEMA_FAILED");return; }break;
+    }
+    default: error_response(id,"UNKNOWN_COMMAND");return;
+    }
+    response(id,json);
 }
 static void expire_upload(void)
 {

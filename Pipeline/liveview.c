@@ -3885,8 +3885,13 @@ static void *yuv_statistics_thread(void *arg)
 			if (display_ok) {
 				ret = video_output_push_frame(&p_stream0->video_output, display);
 				if (ret != HD_OK) {
-                    printf("videoenc push error=%d\n", ret);
-                    liveview_request_fault_stop(p_stream0, 0);
+                    if (!p_stream0->proc_exit) {
+                        printf("videoenc push/completion error=%d; retaining YUV until encoder stop\n", ret);
+                        liveview_request_fault_stop(p_stream0, 0);
+                    }
+                    /* Stop first stops the encoder, then releases held RAWALL
+                     * and (when enabled) VPE output references. */
+                    break;
                 }
 			}
 			if (have_mirror) {
@@ -4227,6 +4232,7 @@ static void liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)
     pthread_mutex_lock(&g_raw_input_lock);
     pthread_cond_broadcast(&g_raw_input_cond);
     pthread_mutex_unlock(&g_raw_input_lock);
+	video_output_request_stop(&stream[0].video_output);
 
 	if (ctx->cap_thread_created) {
 		pthread_join(stream[0].cap_thread_id, NULL);

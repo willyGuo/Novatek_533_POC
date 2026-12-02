@@ -56,6 +56,7 @@ SRC += \
 	Pipeline/command/command.c \
 	Pipeline/command/vcom_protocol.c \
 	Pipeline/command/virtual_com.c \
+	Pipeline/command/application_command.c \
 	Pipeline/command/cfg_upload.c \
 	Pipeline/command/dfu_update.c \
 	Driver/CDC/cdc.c \

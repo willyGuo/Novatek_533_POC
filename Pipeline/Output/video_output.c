@@ -80,6 +80,12 @@ HD_RESULT video_output_start(VIDEO_OUTPUT *output)
 	}
 }
 
+void video_output_request_stop(VIDEO_OUTPUT *output)
+{
+	if (output != NULL && output->opened && output->mode == VIDEO_OUTPUT_MODE_UVC)
+		uvc_output_request_stop(&output->backend.uvc);
+}
+
 HD_RESULT video_output_stop(VIDEO_OUTPUT *output)
 {
 	if (output == NULL) {
@@ -139,9 +145,7 @@ HD_RESULT video_output_push_frame(VIDEO_OUTPUT *output,
 
 	switch (output->mode) {
 	case VIDEO_OUTPUT_MODE_UVC:
-		enc_path = output->backend.uvc.enc_path;
-		if (__atomic_load_n(&output->backend.uvc.failed, __ATOMIC_ACQUIRE)) return HD_ERR_NG;
-		break;
+		return uvc_output_push_frame(&output->backend.uvc, frame);
 	case VIDEO_OUTPUT_MODE_RTSP:
 		enc_path = output->backend.rtsp.enc_path;
 		break;
