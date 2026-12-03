@@ -1744,8 +1744,9 @@ static const char *raw_recording_transfer_error(int result)
 }
 
 /* The snapshot writer owns the image buffer until both attempts have finished. */
-static int raw_recording_send(uint32_t request_id,int allow_retry)
+static int raw_recording_send(uint32_t request_id)
 {
+    int allow_retry = 1;
     for (;;) {
         int result = virtual_com_raw(request_id,g_raw_recording.capture_id,g_raw_recording.link_session,
             "recording",raw_stage_name(g_raw_recording.type),g_raw_recording.path,
@@ -1759,7 +1760,7 @@ static int raw_recording_send(uint32_t request_id,int allow_retry)
         if (!active) return result;
 
         allow_retry = 0;
-        printf("RAW recording: resending frame %llu after PC CRC failure\n",
+        printf("RAW recording: resending frame %llu after PC retry request\n",
             g_raw_recording.sequence-1U);
     }
 }
@@ -1769,7 +1770,7 @@ static void *snapshot_writer_thread(void *arg)
     (void)arg;
     for (;;) {
         UINT32 id,request_id;
-        int final_is_input,has_agc,has_dns,recording,allow_retry,ret;
+        int final_is_input,has_agc,has_dns,recording,ret;
         char event[384];
         pthread_mutex_lock(&g_snapshot_writer.lock);
         while (!g_snapshot_writer.pending && !g_raw_recording.event_pending && !g_snapshot_writer.exit_requested)
@@ -1785,13 +1786,12 @@ static void *snapshot_writer_thread(void *arg)
             pthread_mutex_unlock(&g_snapshot_writer.lock); break;
         }
         recording=g_raw_recording.job; id=g_snapshot_writer.snapshot_id;
-        allow_retry=recording && !g_raw_recording.bpr_capture;
         request_id=recording?g_raw_recording.request_id:g_snapshot_writer.request_id;
         final_is_input=g_snapshot_writer.final_is_input;
         has_agc=g_snapshot_writer.has_agc_output; has_dns=g_snapshot_writer.has_dns;
         g_snapshot_writer.pending=0;
         pthread_mutex_unlock(&g_snapshot_writer.lock);
-        if (recording) ret=raw_recording_send(request_id,allow_retry);
+        if (recording) ret=raw_recording_send(request_id);
         else ret=snapshot_write_job(id,final_is_input,has_agc,has_dns);
         pthread_mutex_lock(&g_snapshot_writer.lock);
         if (recording) {

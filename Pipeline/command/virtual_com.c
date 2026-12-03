@@ -312,9 +312,10 @@ static void execute_file(uint32_t id,char *arguments)
         set_upload_busy(cfg_upload_active());
         liveview_control_unlock();
         if (!download && activate_nuc && !cfg_upload_active()) {
-            if (error)
+            /* A bad payload was discarded before install. Keep the collected samples for a new upload. */
+            if (error && strcmp(error, "UPLOAD_LENGTH_OR_CRC"))
                 cancel_nuc();
-            else
+            else if (!error)
                 nuc_epoch = 0;
         }
         if (error) { error_response(id,error);return; }
@@ -374,11 +375,18 @@ static const char *send_nuc_raw(uint32_t id, LIVEVIEW_NUC_ACTION action)
         return "NUC_MEMORY_FAILED";
     int high = action == LIVEVIEW_NUC_HIGH;
     const char *error = liveview_remote_nuc(action, raw);
-    if (!error && virtual_com_raw(id, virtual_com_capture_id(), nuc_epoch, "nuc",
-        high ? "nuc_high" : "nuc_low",
-        high ? "nuc_high_raw16_640x480.raw" : "nuc_low_raw16_640x480.raw",
-        0, 0, raw, NUC_TABLE_BYTES, 640, 480, 0) != 0)
-        error = "NUC_RAW_TRANSFER_FAILED";
+    if (!error) {
+        uint32_t capture_id = virtual_com_capture_id();
+        const char *stage = high ? "nuc_high" : "nuc_low";
+        const char *filename = high ? "nuc_high_raw16_640x480.raw" : "nuc_low_raw16_640x480.raw";
+        int result = virtual_com_raw(id, capture_id, nuc_epoch, "nuc", stage, filename,
+            0, 0, raw, NUC_TABLE_BYTES, 640, 480, 1);
+        if (result == VCOM_RAW_RETRY)
+            result = virtual_com_raw(id, capture_id, nuc_epoch, "nuc", stage, filename,
+                0, 0, raw, NUC_TABLE_BYTES, 640, 480, 0);
+        if (result)
+            error = "NUC_RAW_TRANSFER_FAILED";
+    }
     free(raw);
     if (!error) {
         liveview_control_lock();
@@ -528,6 +536,7 @@ static void execute_legacy(char *line)
             "\"raw_chunk\":%u,\"raw_ack\":true,\"record_crc_retry\":true,\"snapshot_crc_retry\":true,"
             "\"firmware_dfu\":%s,\"nuc_raw_calibration\":true,\"ffc_raw_capture\":true,"
             "\"bpr_capture\":true,\"table_upload\":true,\"command_api\":2,"
+            "\"bpr_crc_retry\":true,\"nuc_crc_retry\":true,\"calibration_file_retry\":true,"
             "\"sensor_temperature\":true,\"lens_temperature\":true,"
             "\"cfg_upload\":true,\"file_download\":true,\"cfg_chunk\":%u,\"cfg_max_bytes\":%u,"
             "\"cfg_targets\":{\"app_cfg\":\"%s\",\"isp_cfg\":\"%s\"},"
