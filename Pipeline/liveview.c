@@ -3344,7 +3344,47 @@ static void liveview_recover_agc_failure(VIDEO_LIVEVIEW *stream)
     printf("AGC recovery: restored ISP tone, runtime AGC off; failed frame dropped (CFG unchanged)\n");
 }
 
-static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_frame)
+typedef struct {
+	UINT64 previous_count;
+	UINTPTR previous_pa;
+	uint64_t dropped;
+	int enabled;
+} VCAP_GUARD;
+
+/* A gate hit consumes the source lease through the ordinary release path. */
+static int liveview_vcap_guard_drop(VIDEO_LIVEVIEW *stream, VCAP_GUARD *guard,
+	HD_VIDEO_FRAME *frame)
+{
+	if (!guard->enabled || liveview_manual_calibration_busy()) {
+		guard->previous_pa = 0;
+		return 0;
+	}
+
+	UINT64 previous_count = guard->previous_count;
+	UINTPTR previous_pa = guard->previous_pa;
+	/* Advance on every pull, including the one withheld from preview. */
+	guard->previous_count = frame->count;
+	guard->previous_pa = frame->phy_addr[0];
+	if (!previous_pa || !frame->phy_addr[0] || frame->phy_addr[0] == previous_pa ||
+	    frame->count <= previous_count || frame->count - previous_count <= 1U)
+		return 0;
+	if (liveview_bpr_capture_active()) {
+		guard->previous_pa = 0;
+		return 0;
+	}
+
+	if (liveview_cap_release(stream, frame) == HD_OK &&
+	    (++guard->dropped == 1 || guard->dropped % 64U == 0)) {
+		printf("VCAP guard dropped: fc=%" PRIu64 "->%" PRIu64
+			" pa=0x%" PRIxPTR "->0x%" PRIxPTR " total=%" PRIu64 "\n",
+			(uint64_t)previous_count, (uint64_t)frame->count,
+			(uintptr_t)previous_pa, (uintptr_t)frame->phy_addr[0], guard->dropped);
+	}
+	return 1;
+}
+
+static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_frame,
+	VCAP_GUARD *guard)
 {
 	HD_VIDEO_FRAME vcap_video_frame = {0};
 	HD_VIDEO_FRAME tdc_video_frame = {0};
@@ -3382,6 +3422,7 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 		}
 		return;
 	}
+	if (liveview_vcap_guard_drop(p_stream0, guard, &vcap_video_frame)) return;
 	if (liveview_apply_agc_request(p_stream0) != HD_OK) goto release_vcap_frame;
 	if (raw_input_prepare(p_stream0, &raw_slot_index) != HD_OK) goto release_vcap_frame;
 	raw_slot = &p_stream0->raw_input_slots[raw_slot_index];
@@ -3714,6 +3755,7 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 
 	/* Do not delay the next calibration RAW request with runtime skipping. */
 	if (!raw_copy_handled && g_runtime_skip_frames > 0) {
+		guard->previous_pa = 0;
 		skip_vcap_frame(p_stream0, g_runtime_skip_frames);
 	}
 	return;
@@ -3744,6 +3786,12 @@ static void *raw_pipeline_thread(void *arg)
 		liveview_set_ffc_test_worker_active(0);
 		return 0;
 	}
+	VCAP_GUARD guard = {
+		.enabled = p_stream0->video_output.mode == VIDEO_OUTPUT_MODE_UVC &&
+			p_stream0->video_output.backend.uvc.fps == 30,
+	};
+	if (guard.enabled)
+		printf("VCAP gap/address guard enabled (30 FPS UVC)\n");
 
 	// Skip unstable frames once when the liveview pipeline starts.
 	printf("startup skip %u frame ++\r\n", g_startup_skip_frames);
@@ -3765,13 +3813,14 @@ static void *raw_pipeline_thread(void *arg)
 
 		if (!shutter_calibration_paused && liveview_ffc_request_pending()) {
 			if (raw_recording_transfer_pending()) {
-				liveview_process_live_frame(p_stream0, 0);
+				liveview_process_live_frame(p_stream0, 0, &guard);
 				continue;
 			}
 			LIVEVIEW_FFC_RAW_CAPTURE *ffc_capture;
 			ffc_operation = liveview_take_ffc_test_request(&ffc_capture);
 			if (!ffc_operation) continue;
 			if (raw_input_drain(p_stream0) != HD_OK || p_stream0->cap_exit) break;
+			guard.previous_pa = 0;
 			__atomic_store_n(&g_shutter_calibrating, 1, __ATOMIC_RELEASE);
 			shutter_calibration_result = ffc_operation == 2 ?
                 liveview_run_shading_calibration(p_stream0, &tdc_next_update_ms) :
@@ -3799,10 +3848,11 @@ static void *raw_pipeline_thread(void *arg)
 			/* Complete the current PC file before switching the shutter. Keep
 			 * serving preview frames without starting another RAW transfer. */
 			if (raw_recording_transfer_pending()) {
-				liveview_process_live_frame(p_stream0, 0);
+				liveview_process_live_frame(p_stream0, 0, &guard);
 				continue;
 			}
 			if (raw_input_drain(p_stream0) != HD_OK || p_stream0->cap_exit) break;
+			guard.previous_pa = 0;
 			__atomic_store_n(&g_shutter_calibrating, 1, __ATOMIC_RELEASE);
 			printf("Automatic shutter calibration started\n");
 			shutter_calibration_result =
@@ -3829,7 +3879,7 @@ static void *raw_pipeline_thread(void *arg)
 			continue;
 		}
 
-		liveview_process_live_frame(p_stream0, 1);
+		liveview_process_live_frame(p_stream0, 1, &guard);
 		usleep(100);
 	}
 
@@ -3837,6 +3887,8 @@ static void *raw_pipeline_thread(void *arg)
 	raw_recording_stop_locked("RAW pipeline stopped");
 	pthread_mutex_unlock(&g_snapshot_writer.lock);
 	liveview_set_ffc_test_worker_active(0);
+	if (guard.enabled)
+		printf("VCAP guard stopped: guard_drops=%" PRIu64 "\n", guard.dropped);
 	return 0;
 }
 

@@ -6,7 +6,7 @@
 #include "Pipeline/liveview.h"
 #include "Pipeline/command/virtual_com.h"
 
-static const char g_app_version[] = "v4.1.1";
+static const char g_app_version[] = "v4.1.2";
 
 const char *app_get_version(void)
 {
