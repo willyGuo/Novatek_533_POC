@@ -151,6 +151,7 @@
 #define VIDEOCAP_ALG_FUNC 0//HD_VIDEOCAP_FUNC_AE | HD_VIDEOCAP_FUNC_AWB
 
 static UINT32 g_fps = 30;
+static UINT32 g_sensor_fps;
 static VIDEO_OUTPUT_MODE g_output_mode = VIDEO_OUTPUT_MODE_UVC;
 static int g_liveview_mirror = 1;
 
@@ -304,6 +305,47 @@ static UINT64 liveview_get_time_ms(void)
 }
 
 
+
+#ifdef RAW_STAGE_TIMING
+typedef struct {
+	UINT64 total_us;
+	UINT32 samples;
+} RAW_STAGE_SAMPLE;
+
+typedef struct {
+	UINT64 start_us;
+	UINT32 pulled, paced, runtime_skipped, submitted, early_release;
+	RAW_STAGE_SAMPLE pull_wait, vcap_hold, pre_agc, weighted_read, weighted_calc, staging, rawall_wait;
+} RAW_STAGE_STATS;
+
+static UINT64 raw_stage_time_us(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+	return (UINT64)ts.tv_sec * 1000000U + (UINT64)ts.tv_nsec / 1000U;
+}
+
+static void raw_stage_record(RAW_STAGE_SAMPLE *sample, UINT64 start_us)
+{
+	UINT64 end_us = raw_stage_time_us();
+	if (!start_us || end_us < start_us) return;
+	sample->total_us += end_us - start_us;
+	++sample->samples;
+}
+
+static uint64_t raw_stage_average(const RAW_STAGE_SAMPLE *sample)
+{
+	return sample->samples ? (uint64_t)(sample->total_us / sample->samples) : 0;
+}
+
+#define RAW_STAGE_BEGIN(name) UINT64 name = raw_stage_time_us()
+#define RAW_STAGE_RECORD(stream, stage, start) raw_stage_record(&(stream)->raw_stage.stage, (start))
+#define RAW_STAGE_COUNT(stream, counter) (++(stream)->raw_stage.counter)
+#else
+#define RAW_STAGE_BEGIN(name) ((void)0)
+#define RAW_STAGE_RECORD(stream, stage, start) ((void)0)
+#define RAW_STAGE_COUNT(stream, counter) ((void)0)
+#endif
 
 static void liveview_sleep_ms(UINT32 duration_ms)
 {
@@ -671,6 +713,9 @@ typedef struct _VIDEO_LIVEVIEW {
 	HD_DIM  cap_dim;
 
 	// RAW pipeline worker state
+#ifdef RAW_STAGE_TIMING
+	RAW_STAGE_STATS raw_stage;
+#endif
 	pthread_t  cap_thread_id;
 	UINT32	cap_enter;
 	UINT32	cap_exit;
@@ -769,6 +814,32 @@ typedef struct _VIDEO_LIVEVIEW {
 	UINT32 agc_histogram_p1_p99_error_count;
 
 } VIDEO_LIVEVIEW;
+
+#ifdef RAW_STAGE_TIMING
+static void raw_stage_report(VIDEO_LIVEVIEW *stream)
+{
+	RAW_STAGE_STATS *stats = &stream->raw_stage;
+	UINT64 now_us = raw_stage_time_us();
+	if (!now_us) return;
+	if (!stats->start_us) {
+		*stats = (RAW_STAGE_STATS){ .start_us = now_us };
+		return;
+	}
+	UINT64 elapsed_us = now_us - stats->start_us;
+	if (elapsed_us < 3000000U) return;
+	printf("RAW_STAGE_US window_ms=%" PRIu64
+	       " pull_ok=%u pace_skip=%u runtime_skip=%u weighted=%u rawall_push=%u early_release=%u"
+	       " pull_wait=%" PRIu64 " vcap_hold=%" PRIu64 " pre_agc=%" PRIu64 " weighted_read=%" PRIu64
+	       " weighted_calc=%" PRIu64 " staging=%" PRIu64 " rawall_wait=%" PRIu64 "\n",
+	       (uint64_t)(elapsed_us / 1000U), stats->pulled, stats->paced, stats->runtime_skipped,
+	       stats->weighted_calc.samples, stats->submitted, stats->early_release,
+	       raw_stage_average(&stats->pull_wait), raw_stage_average(&stats->vcap_hold),
+	       raw_stage_average(&stats->pre_agc),
+	       raw_stage_average(&stats->weighted_read), raw_stage_average(&stats->weighted_calc),
+	       raw_stage_average(&stats->staging), raw_stage_average(&stats->rawall_wait));
+	*stats = (RAW_STAGE_STATS){ .start_us = now_us };
+}
+#endif
 
 typedef struct {
 	VIDEO_LIVEVIEW stream[1];
@@ -3152,11 +3223,13 @@ static int liveview_apply_agc_weighted(
 	RAW_CPU_READ read;
 	AGC_WEIGHTED_PARAMS params;
 
+	RAW_STAGE_BEGIN(weighted_read_start);
 	if (!stream || !output || !stream->thermal_agc_histogram_p1_p99_out_pa ||
 	    !stream->thermal_agc_histogram_p1_p99_out_va ||
 	    !stream->thermal_agc_histogram_p1_p99_out_blk || !stream->agc_weighted_workspace ||
 	    raw_cpu_read_open(stream, input, &read) != HD_OK)
 		return AGC_HISTOGRAM_P1_P99_STATUS_INVALID_ARGUMENT;
+	RAW_STAGE_RECORD(stream, weighted_read, weighted_read_start);
 
 	agc_weighted_get_params(&params);
 	unsigned generation = __atomic_load_n(&g_weighted_history_generation, __ATOMIC_RELAXED);
@@ -3164,9 +3237,11 @@ static int liveview_apply_agc_weighted(
 		agc_weighted_state_reset(stream->agc_weighted_workspace);
 		stream->weighted_history_generation = generation;
 	}
+	RAW_STAGE_BEGIN(weighted_calc_start);
 	int status = agc_weighted_apply_u12(read.data, read.stride,
 		(uint16_t *)stream->thermal_agc_histogram_p1_p99_out_va, output_stride,
 		RAW_SIZE_W, RAW_SIZE_H, stream->agc_weighted_workspace, &params);
+	RAW_STAGE_RECORD(stream, weighted_calc, weighted_calc_start);
 	if (raw_cpu_read_close(stream, &read) != HD_OK)
 		return AGC_HISTOGRAM_P1_P99_STATUS_INVALID_ARGUMENT;
 	if (status == 0)
@@ -3345,46 +3420,54 @@ static void liveview_recover_agc_failure(VIDEO_LIVEVIEW *stream)
 }
 
 typedef struct {
-	UINT64 previous_count;
-	UINTPTR previous_pa;
-	uint64_t dropped;
-	int enabled;
-} VCAP_GUARD;
+	UINT64 next_us;
+	UINT64 previous_us;
+	UINT32 period_us;
+	UINT32 runtime_skip_frames;
+	UINT32 runtime_skip_remaining;
+	int capture_clock;
+} VCAP_RATE_LIMIT;
 
-/* A gate hit consumes the source lease through the ordinary release path. */
-static int liveview_vcap_guard_drop(VIDEO_LIVEVIEW *stream, VCAP_GUARD *guard,
-	HD_VIDEO_FRAME *frame)
+static int liveview_vcap_rate_skip(VCAP_RATE_LIMIT *limit,
+	const HD_VIDEO_FRAME *frame, int bypass_skip)
 {
-	if (!guard->enabled || liveview_manual_calibration_busy()) {
-		guard->previous_pa = 0;
+	if (!limit->period_us) return 0;
+	if (bypass_skip) {
+		limit->next_us = 0;
 		return 0;
 	}
 
-	UINT64 previous_count = guard->previous_count;
-	UINTPTR previous_pa = guard->previous_pa;
-	/* Advance on every pull, including the one withheld from preview. */
-	guard->previous_count = frame->count;
-	guard->previous_pa = frame->phy_addr[0];
-	if (!previous_pa || !frame->phy_addr[0] || frame->phy_addr[0] == previous_pa ||
-	    frame->count <= previous_count || frame->count - previous_count <= 1U)
-		return 0;
-	if (liveview_bpr_capture_active()) {
-		guard->previous_pa = 0;
+	int capture_clock = frame->timestamp != 0;
+	UINT64 now_us = capture_clock ? frame->timestamp : liveview_get_time_ms() * 1000U;
+	if (capture_clock != limit->capture_clock || now_us < limit->previous_us)
+		limit->next_us = 0;
+	limit->capture_clock = capture_clock;
+	limit->previous_us = now_us;
+	if (!now_us) {
+		limit->next_us = 0;
 		return 0;
 	}
 
-	if (liveview_cap_release(stream, frame) == HD_OK &&
-	    (++guard->dropped == 1 || guard->dropped % 64U == 0)) {
-		printf("VCAP guard dropped: fc=%" PRIu64 "->%" PRIu64
-			" pa=0x%" PRIxPTR "->0x%" PRIxPTR " total=%" PRIu64 "\n",
-			(uint64_t)previous_count, (uint64_t)frame->count,
-			(uintptr_t)previous_pa, (uintptr_t)frame->phy_addr[0], guard->dropped);
-	}
+	/* Allow capture timestamp jitter without letting it shift future deadlines. */
+	if (limit->next_us > now_us && limit->next_us - now_us > 1000U)
+		return 1;
+	if (!limit->next_us || (now_us >= limit->next_us &&
+	    now_us - limit->next_us >= limit->period_us))
+		limit->next_us = now_us + limit->period_us;
+	else
+		limit->next_us += limit->period_us;
+	return 0;
+}
+
+static int liveview_runtime_skip(VCAP_RATE_LIMIT *limit, int bypass_skip)
+{
+	if (bypass_skip || !limit->runtime_skip_remaining) return 0;
+	--limit->runtime_skip_remaining;
 	return 1;
 }
 
 static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_frame,
-	VCAP_GUARD *guard)
+	VCAP_RATE_LIMIT *rate_limit)
 {
 	HD_VIDEO_FRAME vcap_video_frame = {0};
 	HD_VIDEO_FRAME tdc_video_frame = {0};
@@ -3415,14 +3498,17 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 	RAW_INPUT_SLOT *raw_slot;
 	unsigned correction_epoch;
 
+	RAW_STAGE_BEGIN(pull_start);
 	ret = liveview_cap_pull(p_stream0, &vcap_video_frame, 100);
+	RAW_STAGE_RECORD(p_stream0, pull_wait, pull_start);
 	if (ret != HD_OK) {
 		if (ret != HD_ERR_UNDERRUN) {
 			printf("cap_pull error=%d !!\r\n\r\n", ret);
 		}
 		return;
 	}
-	if (liveview_vcap_guard_drop(p_stream0, guard, &vcap_video_frame)) return;
+	RAW_STAGE_COUNT(p_stream0, pulled);
+	RAW_STAGE_BEGIN(vcap_hold_start);
 	if (liveview_apply_agc_request(p_stream0) != HD_OK) goto release_vcap_frame;
 	if (raw_input_prepare(p_stream0, &raw_slot_index) != HD_OK) goto release_vcap_frame;
 	raw_slot = &p_stream0->raw_input_slots[raw_slot_index];
@@ -3439,6 +3525,25 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 	}
 	pthread_mutex_unlock(&g_raw_copy_lock);
 
+	const UINT32 runtime_skip_frames = liveview_get_runtime_skip_frames();
+	if (rate_limit->runtime_skip_frames != runtime_skip_frames) {
+		rate_limit->runtime_skip_frames = runtime_skip_frames;
+		rate_limit->runtime_skip_remaining = 0;
+	}
+	const int bypass_skip = raw_copy_handled ||
+		((rate_limit->period_us || runtime_skip_frames) &&
+		 (liveview_manual_calibration_busy() || liveview_bpr_capture_active()));
+	if (liveview_vcap_rate_skip(rate_limit, &vcap_video_frame, bypass_skip)) {
+		RAW_STAGE_COUNT(p_stream0, paced);
+		goto release_vcap_frame;
+	}
+	/* Runtime skip counts only frames accepted by the FPS selector. */
+	if (liveview_runtime_skip(rate_limit, bypass_skip)) {
+		RAW_STAGE_COUNT(p_stream0, runtime_skipped);
+		goto release_vcap_frame;
+	}
+
+	RAW_STAGE_BEGIN(pre_agc_start);
 	/*
 	 * A calibration callback first waits for any in-flight correction here,
 	 * then marks manual calibration active. While active, keep pulling VCAP
@@ -3559,6 +3664,26 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
     }
     pthread_mutex_unlock(&g_manual_calibration_lock);
     correction_lock_held = 0;
+	RAW_STAGE_RECORD(p_stream0, pre_agc, pre_agc_start);
+
+	const int weighted_enabled = agc_weighted_is_enabled();
+	/* Weighted can read the independent corrected/denoised RAW after the
+	 * capture lease is returned in paced or high-FPS preview.
+	 * Keep the original for pending RAW jobs. */
+	if (weighted_enabled && !current_frame_is_vcap &&
+	    p_stream0->video_output.mode == VIDEO_OUTPUT_MODE_UVC &&
+	    (rate_limit->period_us || g_fps > 30U)) {
+		pthread_mutex_lock(&g_snapshot_writer.lock);
+		int keep_original = __atomic_load_n(&p_stream0->cap_snap, __ATOMIC_ACQUIRE) ||
+			(record_frame && g_raw_recording.active);
+		pthread_mutex_unlock(&g_snapshot_writer.lock);
+		if (!keep_original) {
+			ret = liveview_cap_release(p_stream0, &vcap_video_frame);
+			if (ret != HD_OK) return;
+			RAW_STAGE_RECORD(p_stream0, vcap_hold, vcap_hold_start);
+			RAW_STAGE_COUNT(p_stream0, early_release);
+		}
+	}
 
 	/*
 	 * Display enhancement runs after the correction snapshot point.  A
@@ -3610,7 +3735,7 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 		}
 	}
 
-    if (agc_weighted_is_enabled()) {
+    if (weighted_enabled) {
         agc_status = liveview_apply_agc_weighted(p_stream0, current_frame,
             &agc_histogram_p1_p99_video_frame);
         if (agc_status == 0) {
@@ -3629,6 +3754,7 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
         }
     }
 
+	RAW_STAGE_BEGIN(staging_start);
 	{
 		UINTPTR cpu_output_va = 0;
 		if (current_frame == snapshot_agc_output_frame)
@@ -3687,9 +3813,9 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 		current_frame_is_vcap = 0;
 	}
 
-	/* A dropped AGC/scale frame must leave the snapshot request for retry. */
-	if (p_stream0->cap_snap) {
-		p_stream0->cap_snap = 0;
+	/* Defer a newly requested RAW capture if this frame was released early. */
+	if (p_stream0->cap_lease.held &&
+	    __atomic_exchange_n(&p_stream0->cap_snap, 0U, __ATOMIC_ACQ_REL)) {
 		snapshot_requested = 1;
 	}
 	if (snapshot_requested &&
@@ -3701,20 +3827,22 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 		printf("Snapshot frame queue failed\n");
 	}
 
-	if (record_frame)
+	if (record_frame && p_stream0->cap_lease.held)
 		raw_recording_queue(p_stream0, &vcap_video_frame, snapshot_final_frame,
 				snapshot_agc_output_frame, snapshot_dns_frame);
 
 	/* A processed frame no longer depends on the held VCAP buffer. */
-	if (!current_frame_is_vcap) {
+	if (!current_frame_is_vcap && p_stream0->cap_lease.held) {
 		ret = liveview_cap_release(p_stream0, &vcap_video_frame);
 		if (ret != HD_OK) {
 			printf("cap_release error=%d !!\r\n\r\n", ret);
 
 			return;
 		}
+		RAW_STAGE_RECORD(p_stream0, vcap_hold, vcap_hold_start);
 	}
 
+	RAW_STAGE_RECORD(p_stream0, staging, staging_start);
 	if (!g_proc_input_format_logged) {
 		printf("VideoProc input format: frame=0x%08X, configured=0x%08X\n",
 		       current_frame->pxlfmt, CAP_OUT_FMT);
@@ -3722,12 +3850,14 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 	}
 
 	/* N+1 is fully prepared in the other slot while N was in RAWALL. */
+	RAW_STAGE_BEGIN(rawall_wait_start);
 	pthread_mutex_lock(&g_manual_calibration_lock);
 	if (correction_epoch != __atomic_load_n(&g_correction_calibration_generation, __ATOMIC_RELAXED) ||
 	    raw_input_drain(p_stream0) != HD_OK || p_stream0->cap_exit) {
 		pthread_mutex_unlock(&g_manual_calibration_lock);
 		return;
 	}
+	RAW_STAGE_RECORD(p_stream0, rawall_wait, rawall_wait_start);
 	if (raw_input_begin(p_stream0, raw_slot_index, current_frame) != HD_OK) {
 		printf("RAWALL input cannot be tracked; dropping frame\n");
 		pthread_mutex_unlock(&g_manual_calibration_lock);
@@ -3744,6 +3874,7 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 			printf("cap_release error=%d !!\r\n\r\n", ret);
 			return;
 		}
+		RAW_STAGE_RECORD(p_stream0, vcap_hold, vcap_hold_start);
 	}
 
 	if (push_ret != HD_OK) {
@@ -3753,10 +3884,9 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 		return;
 	}
 
-	/* Do not delay the next calibration RAW request with runtime skipping. */
-	if (!raw_copy_handled && g_runtime_skip_frames > 0) {
-		guard->previous_pa = 0;
-		skip_vcap_frame(p_stream0, g_runtime_skip_frames);
+	RAW_STAGE_COUNT(p_stream0, submitted);
+	if (!bypass_skip) {
+		rate_limit->runtime_skip_remaining = runtime_skip_frames;
 	}
 	return;
 
@@ -3786,12 +3916,12 @@ static void *raw_pipeline_thread(void *arg)
 		liveview_set_ffc_test_worker_active(0);
 		return 0;
 	}
-	VCAP_GUARD guard = {
-		.enabled = p_stream0->video_output.mode == VIDEO_OUTPUT_MODE_UVC &&
-			p_stream0->video_output.backend.uvc.fps == 30,
-	};
-	if (guard.enabled)
-		printf("VCAP gap/address guard enabled (30 FPS UVC)\n");
+	VCAP_RATE_LIMIT rate_limit = {0};
+	if (g_sensor_fps > g_fps) {
+		rate_limit.period_us = 1000000U / g_fps;
+		printf("VCAP APP pacing enabled: source %u fps -> target %u fps\n",
+		       g_sensor_fps, g_fps);
+	}
 
 	// Skip unstable frames once when the liveview pipeline starts.
 	printf("startup skip %u frame ++\r\n", g_startup_skip_frames);
@@ -3813,14 +3943,13 @@ static void *raw_pipeline_thread(void *arg)
 
 		if (!shutter_calibration_paused && liveview_ffc_request_pending()) {
 			if (raw_recording_transfer_pending()) {
-				liveview_process_live_frame(p_stream0, 0, &guard);
+				liveview_process_live_frame(p_stream0, 0, &rate_limit);
 				continue;
 			}
 			LIVEVIEW_FFC_RAW_CAPTURE *ffc_capture;
 			ffc_operation = liveview_take_ffc_test_request(&ffc_capture);
 			if (!ffc_operation) continue;
 			if (raw_input_drain(p_stream0) != HD_OK || p_stream0->cap_exit) break;
-			guard.previous_pa = 0;
 			__atomic_store_n(&g_shutter_calibrating, 1, __ATOMIC_RELEASE);
 			shutter_calibration_result = ffc_operation == 2 ?
                 liveview_run_shading_calibration(p_stream0, &tdc_next_update_ms) :
@@ -3848,11 +3977,10 @@ static void *raw_pipeline_thread(void *arg)
 			/* Complete the current PC file before switching the shutter. Keep
 			 * serving preview frames without starting another RAW transfer. */
 			if (raw_recording_transfer_pending()) {
-				liveview_process_live_frame(p_stream0, 0, &guard);
+				liveview_process_live_frame(p_stream0, 0, &rate_limit);
 				continue;
 			}
 			if (raw_input_drain(p_stream0) != HD_OK || p_stream0->cap_exit) break;
-			guard.previous_pa = 0;
 			__atomic_store_n(&g_shutter_calibrating, 1, __ATOMIC_RELEASE);
 			printf("Automatic shutter calibration started\n");
 			shutter_calibration_result =
@@ -3879,7 +4007,10 @@ static void *raw_pipeline_thread(void *arg)
 			continue;
 		}
 
-		liveview_process_live_frame(p_stream0, 1, &guard);
+		liveview_process_live_frame(p_stream0, 1, &rate_limit);
+#ifdef RAW_STAGE_TIMING
+		raw_stage_report(p_stream0);
+#endif
 		usleep(100);
 	}
 
@@ -3887,8 +4018,6 @@ static void *raw_pipeline_thread(void *arg)
 	raw_recording_stop_locked("RAW pipeline stopped");
 	pthread_mutex_unlock(&g_snapshot_writer.lock);
 	liveview_set_ffc_test_worker_active(0);
-	if (guard.enabled)
-		printf("VCAP guard stopped: guard_drops=%" PRIu64 "\n", guard.dropped);
 	return 0;
 }
 
@@ -4722,6 +4851,16 @@ unsigned int liveview_get_fps(void)
 	return g_fps;
 }
 
+void liveview_set_sensor_fps(unsigned int fps)
+{
+	g_sensor_fps = fps;
+}
+
+unsigned int liveview_get_sensor_fps(void)
+{
+	return g_sensor_fps;
+}
+
 int liveview_set_output_mode(unsigned int mode)
 {
 	if (!video_output_mode_is_valid(mode)) {
@@ -4752,12 +4891,12 @@ unsigned int liveview_get_startup_skip_frames(void)
 
 void liveview_set_runtime_skip_frames(unsigned int frame_count)
 {
-	g_runtime_skip_frames = frame_count;
+	__atomic_store_n(&g_runtime_skip_frames, frame_count, __ATOMIC_RELAXED);
 }
 
 unsigned int liveview_get_runtime_skip_frames(void)
 {
-	return g_runtime_skip_frames;
+	return __atomic_load_n(&g_runtime_skip_frames, __ATOMIC_RELAXED);
 }
 
 void liveview_set_shutter_close_wait_ms(unsigned int wait_ms)
@@ -5003,10 +5142,10 @@ int liveview_remote_status(char *out,size_t capacity)
     GPIO_SHUTTER_STATE shutter_state = gpio_shutter_get_state();
     const char *shutter = shutter_state == GPIO_SHUTTER_OPEN ? "open" :
         shutter_state == GPIO_SHUTTER_CLOSED ? "closed" : "unknown";
-    int n=snprintf(out,capacity,"{\"ok\":true,\"liveview\":%s,\"fps\":%u,\"output_mode\":%u,\"liveview_mirror\":%d,\"pseudo_color_mode\":%d,\"agc\":\"%s\",\"gamma\":%s,\"ffc\":%s,\"ffc_ready\":%s,\"capture_busy\":%s,"
+    int n=snprintf(out,capacity,"{\"ok\":true,\"liveview\":%s,\"fps\":%u,\"sensor_fps\":%u,\"output_mode\":%u,\"liveview_mirror\":%d,\"pseudo_color_mode\":%d,\"agc\":\"%s\",\"gamma\":%s,\"ffc\":%s,\"ffc_ready\":%s,\"capture_busy\":%s,"
         "\"nuc_active\":%s,\"nuc_table_loaded\":%s,\"nuc_phase\":%d,"
         "\"recording\":%s,\"shutter\":\"%s\",\"shutter_calibrating\":%s,\"saved\":%llu,\"skipped\":%llu,\"target\":%llu,\"reason\":\"%s\"}",
-        g_liveview.running?"true":"false",g_fps,(unsigned)g_output_mode,g_liveview_mirror,pseudo_get_mode(),agc_mode_name(agc_mode_get()),gamma_is_enabled()?"true":"false",ffc_is_enabled()?"true":"false",
+        g_liveview.running?"true":"false",g_fps,g_sensor_fps,(unsigned)g_output_mode,g_liveview_mirror,pseudo_get_mode(),agc_mode_name(agc_mode_get()),gamma_is_enabled()?"true":"false",ffc_is_enabled()?"true":"false",
         ffc_table_is_ready()?"true":"false",(g_snapshot_writer.busy || g_ffc_raw_owner)?"true":"false",
         g_liveview.running && nuc_is_enabled() && !liveview_manual_calibration_busy()?"true":"false",
         g_liveview.running && nuc_table_is_loaded()?"true":"false",nuc_calibration_phase(),
@@ -5219,7 +5358,7 @@ int liveview_menu_run(void)
 			       video_output_mode_name(g_output_mode),
 			       liveview_get_result(),
 			       liveview_get_shutter_fault() ? "yes" : "no", g_fps,
-			       g_startup_skip_frames, g_runtime_skip_frames);
+			       g_startup_skip_frames, liveview_get_runtime_skip_frames());
 			break;
 
 		case 2:

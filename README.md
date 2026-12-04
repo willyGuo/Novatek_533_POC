@@ -176,7 +176,11 @@ Shutter control
 0. Back
 ```
 
-FPS、startup skip 與 runtime skip 都移到 `CFG Setting -> Liveview setting`。`runtime_skip_frames` 套用後，`raw_pipeline_thread` 每成功送出一張影像，就會丟棄指定數量的 VCAP frame；`0` 表示每張都處理。VCAP buffer 仍只由 RAW pipeline thread pull／release。
+FPS、Sensor FPS、startup skip 與 runtime skip 都可在 `CFG Setting -> Liveview setting` 設定。啟用 `runtime_skip_frames` 後，每成功送入一張影像到 VideoProc，APP 會在下一輪 FPS 取樣後略過指定張數。`0` 表示保留所有通過 FPS 取樣的影格，`1` 表示每兩張取一張。未啟用 FPS 取樣時，直接按可用 VCAP 影格計數。
+
+Sensor 已輸出 60 FPS 時，可設定 `sensor_fps=60`、`fps=30` 和 `runtime_skip_frames=0`，再重啟 Liveview。APP 沿用原本的 VCAP 設定，根據擷取時間戳在 NUC、降噪與 AGC 前留下符合 30 FPS 節奏的影格，其餘影格立即歸還 VCAP。UART 的 `VCAP APP pacing enabled` 顯示已啟用取樣。實際預覽幀率仍取決於擷取與後段處理速度。
+
+在 Sensor 60 FPS、APP 取樣 30 FPS 的模式下，設定 `runtime_skip_frames=1` 可將處理幀率降到約 15 FPS。若先前以 `3` 達到約 15 FPS，更新後請改成 `1`。在 CFG 選單或 Virtual COM 單獨寫入此項並成功存檔後，APP 從下一張影格採用新值，UVC 仍宣告 30 FPS。使用 `RAW_STAGE_TIMING=1` 時，UART 的 `pace_skip` 和 `runtime_skip` 分別顯示兩處略過的幀數。
 
 自動 FFC 校正期間，`Shutter open` 與 `Shutter close` 指令會立即被拒絕。
 
@@ -238,7 +242,7 @@ CFG Setting
 
 所有手動調整的持久化參數都集中在這裡。目前應用 CFG 路徑為 `/mnt/userdata/tiffany_thermal.cfg`。RAW 前降噪參數保存後於下一張 frame 套用；其他項目依各選單提示即時套用或需要 Liveview Restart。所有 on/off 項目都會再要求明確輸入 `0: off` 或 `1: on`，不會直接反轉目前設定。
 
-- `Liveview setting`：FPS、startup skip frames、runtime skip frames。
+- `Liveview setting` 提供 FPS、Sensor FPS、startup skip frames 和 runtime skip frames。
 - `BPR setting` 提供 BPR 開關與 Bright/Dark 校正門檻。
 - `Shutter / FFC setting` 提供 FFC 開關、週期性 FFC 間隔與關快門等待時間。
 - `NUC setting`：固定兩點 NUC enable；開關會立即套用。
@@ -268,6 +272,7 @@ Liveview 啟動時，若 `/mnt/userdata/` 缺少 CFG，會先從舊的 `/mnt/app
 ```ini
 # Tiffany thermal user settings
 fps=30
+sensor_fps=0
 output_mode=0
 startup_skip_frames=30
 runtime_skip_frames=0
@@ -286,9 +291,10 @@ agc_histogram_p1_p99_enable=0
 
 | Key | 說明 |
 |---|---|
-| `fps` | VCAP FPS，預設 `30` |
+| `fps` | APP 取樣目標與 UVC 宣告 FPS，預設 `30` |
+| `sensor_fps` | Sensor 來源 FPS，預設 `0` 停用取樣限速。高於 `fps` 時，APP 在 RAW 運算前依擷取時間戳取樣 |
 | `startup_skip_frames` | 每次 Liveview Start／Restart 後先跳過的 frame 數，預設 `30` |
-| `runtime_skip_frames` | 每成功送出一張影像後要跳過的 VCAP frame 數，預設 `0`；`0` 表示每張都處理 |
+| `runtime_skip_frames` | 每成功送出一張後，再略過幾張通過 FPS 取樣的影格，預設 `0`，單項寫入後於下一張影格套用 |
 | `nuc_correction` | NUC runtime on/off |
 | `bpr_correction` | ISP DPC/BPR runtime on/off |
 | `bpr_threshold` | BPR calibration threshold，單位為 RAW8 DN，預設 `15` |
@@ -385,7 +391,7 @@ TDC menu
 
 Toolkit 的 **Serial Terminal → Temperature** 提供 Sensor、Lens 各自的 **Read**，使用 `GET sensor temperature`、`GET lens temperature` 分別呼叫讀取函式，顯示 °C 小數四位。HELLO 回報 `command_api:2` 與各自的 `sensor_temperature`／`lens_temperature` 能力。各通道獨立回報成功、失敗與逾時；讀取不依賴 TDC enable。
 
-Virtual COM 的 Application 指令已統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear`、`spatial_mean`、`temporal_basic`、`temporal_motion` 等模組。完整指令與 40 項設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG key、FILE、ACK 與 Framing v1 維持既有格式。
+Virtual COM 的 Application 指令已統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear`、`spatial_mean`、`temporal_basic`、`temporal_motion` 等模組。完整指令與 41 項設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG key、FILE、ACK 與 Framing v1 維持既有格式。
 
 TDC 與 NUC 使用相同的 RAW layout：目前程式預期 VCAP 回傳 active-only `640x480`，active window 為 `(0,0,640,480)`。Sensor/Lens 校正的 Low 與 High 都擷取 4 張完整 RAW；CPU 對全張 `640x480` 做平均並計算 DCC/LC slope。
 
@@ -665,7 +671,7 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 - `Pipeline/liveview.c`：在 frame 仍有效時複製 RAW，背景傳送，等待 PC 存檔 ACK。
 - CDC 與 UVC 同時開啟，RTSP 沒有 CDC。Liveview Restart 會讓 COM 重新列舉，須在 PC 重新連線。
 
-Toolkit Serial Terminal 會自動 `HELLO`、`LIST`、`STATUS`。韌體回報 40 個 CFG 設定的群組、範圍、保存值與套用方式。Gamma 以 `GAMMA 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 校正可用 **Calibrate BPR**。UART 仍提供 Bright/Dark BPR 與 TDC 校正。
+Toolkit Serial Terminal 會自動 `HELLO`、`LIST`、`STATUS`。韌體回報 41 個 CFG 設定的群組、範圍、保存值與套用方式。Gamma 以 `GAMMA 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 校正可用 **Calibrate BPR**。UART 仍提供 Bright/Dark BPR 與 TDC 校正。
 
 Toolkit **File Transfer** 支援原樣上傳 Application CFG 與 ISP CFG，目的地對應上表。韌體校驗完整檔案後替換並保留上一版 `.bak`。收到 Saved 後執行 Liveview Restart 套用。
 

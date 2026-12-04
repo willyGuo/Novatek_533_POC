@@ -3,6 +3,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define LIVEVIEW_MAX_SENSOR_FPS 60
+#define LIVEVIEW_MAX_UVC_FPS 60U
+
 void liveview_control_lock(void);
 void liveview_control_unlock(void);
 /* Call under the control lock after the upload is committed.
@@ -62,6 +65,8 @@ void liveview_set_mirror(int enabled);
 int liveview_get_mirror(void);
 int liveview_set_fps(unsigned int fps);
 unsigned int liveview_get_fps(void);
+void liveview_set_sensor_fps(unsigned int fps);
+unsigned int liveview_get_sensor_fps(void);
 int liveview_set_output_mode(unsigned int mode);
 unsigned int liveview_get_output_mode(void);
 void liveview_set_startup_skip_frames(unsigned int frame_count);

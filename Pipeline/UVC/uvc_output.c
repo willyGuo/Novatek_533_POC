@@ -13,6 +13,7 @@
 #include "../../Driver/CDC/cdc.h"
 #include "../command/virtual_com.h"
 #include "../command/command.h"
+#include "../liveview.h"
 
 #define UVC_USB_VID                 0x0603U
 #define UVC_USB_PID                 0x8612U
@@ -623,7 +624,7 @@ HD_RESULT uvc_output_open(UVC_OUTPUT *output, UINT32 width, UINT32 height,
 	HD_RESULT ret;
 
 	if (output == NULL || width == 0 || height == 0 ||
-	    fps == 0 || fps > 30U) {
+	    fps == 0 || fps > LIVEVIEW_MAX_UVC_FPS) {
 		printf("Invalid UVC configuration: %ux%u %u fps\n",
 			width, height, fps);
 		return HD_ERR_NG;

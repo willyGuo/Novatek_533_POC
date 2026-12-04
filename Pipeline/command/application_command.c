@@ -5,6 +5,7 @@
 
 const VCOM_APP_SETTING vcom_app_settings[] = {
     {"liveview", "fps", "fps"},
+    {"liveview", "sensor_fps", "sensor_fps"},
     {"liveview", "output_mode", "output_mode"},
     {"liveview", "mirror", "liveview_mirror"},
     {"liveview", "pseudo_color_mode", "pseudo_color_mode"},

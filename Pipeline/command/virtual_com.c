@@ -785,7 +785,7 @@ static int app_status_json(const char *module,char *out,size_t capacity)
         int n=snprintf(out,capacity,"{\"firmware\":\"%s\",%s",app_get_version(),snapshot+1);
         return n<0 || (size_t)n>=capacity ? -1 : 0;
     }
-    const char *const liveview[]={"liveview","fps","output_mode","liveview_mirror","pseudo_color_mode",NULL};
+    const char *const liveview[]={"liveview","fps","sensor_fps","output_mode","liveview_mirror","pseudo_color_mode",NULL};
     const char *const nuc[]={"nuc_active","nuc_table_loaded","nuc_phase",NULL};
     const char *const ffc[]={"ffc","ffc_ready","shutter_calibrating",NULL};
     const char *const raw[]={"capture_busy","recording","saved","skipped","target","reason",NULL};
