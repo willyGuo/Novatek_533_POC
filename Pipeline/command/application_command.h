@@ -3,12 +3,21 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include "command.h"
 
 typedef struct { const char *module, *parameter, *key; } VCOM_APP_SETTING;
-typedef struct { const char *module, *operation, *legacy; unsigned minimum, maximum; } VCOM_APP_EXEC;
 typedef enum {
-    VCOM_APP_LEGACY, VCOM_APP_INVALID, VCOM_APP_CFG_GET, VCOM_APP_CFG_SET,
+    VCOM_OP_RAW_SNAPSHOT, VCOM_OP_RAW_RECORD, VCOM_OP_RAW_STOP,
+    VCOM_OP_NUC_START, VCOM_OP_NUC_CAPTURE, VCOM_OP_NUC_FINISH, VCOM_OP_NUC_CANCEL,
+    VCOM_OP_FFC_RUN_RAW, VCOM_OP_FFC_RUN, VCOM_OP_FFC_SHADING,
+    VCOM_OP_LIVEVIEW_RESTART, VCOM_OP_FIRMWARE_DFU
+} VCOM_APP_OPERATION;
+typedef struct {
+    const char *module, *operation;
+    VCOM_APP_OPERATION action;
+    unsigned minimum, maximum;
+} VCOM_APP_EXEC;
+typedef enum {
+    VCOM_APP_INVALID, VCOM_APP_HELLO, VCOM_APP_FILE, VCOM_APP_CFG_GET, VCOM_APP_CFG_SET,
     VCOM_APP_STATUS, VCOM_APP_GAMMA_GET, VCOM_APP_GAMMA_SET,
     VCOM_APP_SHUTTER_GET, VCOM_APP_SHUTTER_SET,
     VCOM_APP_SENSOR_TEMPERATURE, VCOM_APP_LENS_TEMPERATURE,
@@ -20,7 +29,9 @@ typedef struct {
     VCOM_APP_KIND kind;
     const VCOM_APP_SETTING *setting;
     const char *module, *parameter, *value, *error;
-    char legacy[COMMAND_LINE_MAX + 1U];
+    const VCOM_APP_EXEC *operation;
+    unsigned argument_count;
+    char *arguments[3];
 } VCOM_APP_COMMAND;
 
 extern const VCOM_APP_SETTING vcom_app_settings[];

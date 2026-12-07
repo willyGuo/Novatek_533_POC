@@ -1,7 +1,6 @@
 /* Application vocabulary. CFG keys and runtime entry points remain unchanged. */
 #include "application_command.h"
 #include "../../Driver/I2C/i2c.h"
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -69,18 +68,18 @@ const VCOM_APP_SETTING vcom_app_settings[] = {
 };
 const size_t vcom_app_setting_count = sizeof(vcom_app_settings)/sizeof(vcom_app_settings[0]);
 const VCOM_APP_EXEC vcom_app_operations[] = {
-    {"raw", "SNAPSHOT", "SNAPSHOT", 0, 1},
-    {"raw", "RECORD", "RECORD START", 2, 3},
-    {"raw", "STOP", "RECORD STOP", 0, 0},
-    {"nuc", "START", "NUC START", 0, 0},
-    {"nuc", "CAPTURE", "NUC CAPTURE", 1, 1},
-    {"nuc", "FINISH", "NUC FINISH", 1, 1},
-    {"nuc", "CANCEL", "NUC CANCEL", 0, 0},
-    {"ffc", "RUN RAW", "FFC RUN RAW", 0, 0},
-    {"ffc", "RUN", "FFC RUN", 0, 0},
-    {"ffc", "SHADING", "FFC SHADING", 0, 0},
-    {"liveview", "RESTART", "LIVEVIEW RESTART", 0, 0},
-    {"firmware", "ENTER DFU", "FIRMWARE ENTER_DFU", 0, 0},
+    {"raw", "SNAPSHOT", VCOM_OP_RAW_SNAPSHOT, 0, 1},
+    {"raw", "RECORD", VCOM_OP_RAW_RECORD, 2, 3},
+    {"raw", "STOP", VCOM_OP_RAW_STOP, 0, 0},
+    {"nuc", "START", VCOM_OP_NUC_START, 0, 0},
+    {"nuc", "CAPTURE", VCOM_OP_NUC_CAPTURE, 1, 1},
+    {"nuc", "FINISH", VCOM_OP_NUC_FINISH, 1, 1},
+    {"nuc", "CANCEL", VCOM_OP_NUC_CANCEL, 0, 0},
+    {"ffc", "RUN RAW", VCOM_OP_FFC_RUN_RAW, 0, 0},
+    {"ffc", "RUN", VCOM_OP_FFC_RUN, 0, 0},
+    {"ffc", "SHADING", VCOM_OP_FFC_SHADING, 0, 0},
+    {"liveview", "RESTART", VCOM_OP_LIVEVIEW_RESTART, 0, 0},
+    {"firmware", "ENTER DFU", VCOM_OP_FIRMWARE_DFU, 0, 0},
 };
 const size_t vcom_app_operation_count = sizeof(vcom_app_operations)/sizeof(vcom_app_operations[0]);
 const char *const vcom_app_modules[] = {
@@ -113,19 +112,24 @@ void vcom_app_parse(char *body,VCOM_APP_COMMAND *out)
     char *words[9],*save=NULL;
     unsigned count=0;
     memset(out,0,sizeof(*out));
-    out->kind=VCOM_APP_LEGACY;
-    for (char *p=strtok_r(body," \t",&save);p;p=strtok_r(NULL," \t",&save)) {
+    out->kind=VCOM_APP_INVALID;out->error="BAD_REQUEST";
+    char *action=strtok_r(body," \t",&save);
+    if (!action) return;
+    if (!strcmp(action,"HELLO")) {
+        if (!strtok_r(NULL," \t",&save)) out->kind=VCOM_APP_HELLO;
+        return;
+    }
+    if (!strcmp(action,"FILE")) {
+        out->kind=VCOM_APP_FILE;out->arguments[0]=save;return;
+    }
+    if (strcmp(action,"GET") && strcmp(action,"SET") && strcmp(action,"EXEC") && strcmp(action,"LIST")) {
+        out->error="UNKNOWN_COMMAND";return;
+    }
+    words[count++]=action;
+    for (char *p=strtok_r(NULL," \t",&save);p;p=strtok_r(NULL," \t",&save)) {
         if (count==9U) { out->kind=VCOM_APP_INVALID;out->error="BAD_REQUEST";return; }
         words[count++]=p;
     }
-    if (!count) { out->kind=VCOM_APP_INVALID;out->error="BAD_REQUEST";return; }
-    if (count==1U && !strcmp(words[0],"HELP")) {
-        out->kind=VCOM_APP_LIST_COMMANDS;out->module="system";return;
-    }
-    if (strcmp(words[0],"GET") && strcmp(words[0],"SET") && strcmp(words[0],"EXEC") && strcmp(words[0],"LIST")) return;
-    if ((!strcmp(words[0],"GET") && count==2U) || (!strcmp(words[0],"LIST") && count==1U) ||
-        (!strcmp(words[0],"SET") && count==3U && !vcom_app_module_exists(words[1]))) return;
-    out->kind=VCOM_APP_INVALID;out->error="BAD_REQUEST";
     if (count<2U) return;
     out->module=words[1];
     if (!vcom_app_module_exists(out->module)) { out->error="UNKNOWN_MODULE";return; }
@@ -135,14 +139,10 @@ void vcom_app_parse(char *body,VCOM_APP_COMMAND *out)
             if (strcmp(op->module,out->module)) continue;
             unsigned matched=prefix_tokens(op->operation,words+2,count-2U);
             if (!matched || count-2U-matched<op->minimum || count-2U-matched>op->maximum) continue;
-            int n=snprintf(out->legacy,sizeof(out->legacy),"%s",op->legacy);
-            if (n<0 || (size_t)n>=sizeof(out->legacy)) return;
-            size_t used=(size_t)n;
-            for (unsigned j=2U+matched;j<count;++j) {
-                n=snprintf(out->legacy+used,sizeof(out->legacy)-used," %s",words[j]);
-                if (n<0 || (size_t)n>=sizeof(out->legacy)-used) return;
-                used+=(size_t)n;
-            }
+            out->operation=op;
+            out->argument_count=count-2U-matched;
+            for (unsigned j=0;j<out->argument_count;++j)
+                out->arguments[j]=words[2U+matched+j];
             out->kind=VCOM_APP_EXECUTE;return;
         }
         return;

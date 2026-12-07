@@ -398,27 +398,8 @@ static const char *send_nuc_raw(uint32_t id, LIVEVIEW_NUC_ACTION action)
     return error;
 }
 
-static void execute_nuc(uint32_t id, char *arguments)
+static void execute_nuc(uint32_t id, LIVEVIEW_NUC_ACTION action)
 {
-    char *save = NULL;
-    const char *verb = strtok_r(arguments, " \t", &save);
-    const char *point = strtok_r(NULL, " \t", &save);
-    LIVEVIEW_NUC_ACTION action;
-
-    if (verb && !point && !strcmp(verb, "START"))
-        action = LIVEVIEW_NUC_START;
-    else if (verb && !point && !strcmp(verb, "CANCEL"))
-        action = LIVEVIEW_NUC_CANCEL;
-    else if (verb && point && !strcmp(verb, "CAPTURE") &&
-             (!strcmp(point, "LOW") || !strcmp(point, "HIGH")) && !strtok_r(NULL, " \t", &save))
-        action = !strcmp(point, "LOW") ? LIVEVIEW_NUC_LOW : LIVEVIEW_NUC_HIGH;
-    else if (verb && point && !strcmp(verb, "FINISH") &&
-             (!strcmp(point, "LOW") || !strcmp(point, "HIGH")) && !strtok_r(NULL, " \t", &save))
-        action = !strcmp(point, "LOW") ? LIVEVIEW_NUC_FINISH_LOW : LIVEVIEW_NUC_FINISH_HIGH;
-    else {
-        error_response(id, "BAD_NUC_REQUEST");
-        return;
-    }
     if (action == LIVEVIEW_NUC_START && nuc_epoch) {
         error_response(id, "NUC_BUSY");
         return;
@@ -516,127 +497,91 @@ done:
     liveview_release_ffc_raw(&capture);
 }
 
-static void execute_legacy(char *line)
+static void execute_hello(uint32_t id)
 {
-    char *save=NULL,*tag=strtok_r(line," \t",&save),*verb=strtok_r(NULL," \t",&save);
-    uint32_t id=0;
     char json[VCOM_PAYLOAD_MAX];
-    if (!tag || tag[0]!='@' || number(tag+1,&id) || !id || !verb) { error_response(id,"BAD_REQUEST"); return; }
-    if (dfu_reboot_requested) { error_response(id,"FW_UPDATE_BUSY");return; }
-    if (!strcmp(verb,"HELLO")) {
-        uint32_t epoch;
-        cancel_nuc();
-        liveview_remote_bpr_cancel();
-        cfg_upload_abort();set_upload_busy(0);
-        pthread_mutex_lock(&state_lock);
-        negotiated=1; epoch=++stream_epoch; ack_result=VCOM_RAW_LINK_LOST; pthread_cond_broadcast(&ack_cond);
-        pthread_mutex_unlock(&state_lock);
-        snprintf(json,sizeof(json),"{\"ok\":true,\"protocol\":1,\"device\":\"NT533\",\"firmware\":\"%s\","
-            "\"link_session\":%u,\"width\":640,\"height\":480,\"container_bits\":16,\"sensor_bits\":12,"
-            "\"raw_chunk\":%u,\"raw_ack\":true,\"record_crc_retry\":true,\"snapshot_crc_retry\":true,"
-            "\"firmware_dfu\":%s,\"nuc_raw_calibration\":true,\"ffc_raw_capture\":true,"
-            "\"bpr_capture\":true,\"table_upload\":true,\"command_api\":2,"
-            "\"bpr_crc_retry\":true,\"nuc_crc_retry\":true,\"calibration_file_retry\":true,"
-            "\"sensor_temperature\":true,\"lens_temperature\":true,"
-            "\"cfg_upload\":true,\"file_download\":true,\"cfg_chunk\":%u,\"cfg_max_bytes\":%u,"
-            "\"cfg_targets\":{\"app_cfg\":\"%s\",\"isp_cfg\":\"%s\"},"
-            "\"table_targets\":{\"dpc\":\"%s\",\"nuc_kb\":\"%s\",\"ffc_shading\":\"%s\"}}",
-            app_get_version(),epoch,VCOM_RAW_CHUNK,dfu_update_available()?"true":"false",
-            CFG_UPLOAD_CHUNK,CFG_UPLOAD_MAX,
-            app_config_path(),THERMAL_ISP_CONFIG_PATH,BPR_DPC_PATH,NUC_DIR,FFC_SHADING_PATH);
-        response(id,json); return;
-    }
-    if (!virtual_com_ready()) { error_response(id,"HELLO_REQUIRED"); return; }
-    if (nuc_epoch && strcmp(verb, "NUC") && strcmp(verb, "FILE") && strcmp(verb, "STATUS") &&
-        strcmp(verb, "GET") && strcmp(verb, "LIST") && strcmp(verb, "HELP")) {
-        error_response(id, "NUC_BUSY");
-        return;
-    }
-    if (cfg_upload_active() && strcmp(verb,"NUC") && strcmp(verb,"FILE") && strcmp(verb,"LIST") && strcmp(verb,"GET") && strcmp(verb,"STATUS") && strcmp(verb,"HELP")) {
+    uint32_t epoch;
+    cancel_nuc();
+    liveview_remote_bpr_cancel();
+    cfg_upload_abort();set_upload_busy(0);
+    pthread_mutex_lock(&state_lock);
+    negotiated=1; epoch=++stream_epoch; ack_result=VCOM_RAW_LINK_LOST; pthread_cond_broadcast(&ack_cond);
+    pthread_mutex_unlock(&state_lock);
+    snprintf(json,sizeof(json),"{\"ok\":true,\"protocol\":1,\"device\":\"NT533\",\"firmware\":\"%s\","
+        "\"link_session\":%u,\"width\":640,\"height\":480,\"container_bits\":16,\"sensor_bits\":12,"
+        "\"raw_chunk\":%u,\"raw_ack\":true,\"record_crc_retry\":true,\"snapshot_crc_retry\":true,"
+        "\"firmware_dfu\":%s,\"nuc_raw_calibration\":true,\"ffc_raw_capture\":true,"
+        "\"bpr_capture\":true,\"table_upload\":true,"
+        "\"bpr_crc_retry\":true,\"nuc_crc_retry\":true,\"calibration_file_retry\":true,"
+        "\"sensor_temperature\":true,\"lens_temperature\":true,"
+        "\"cfg_upload\":true,\"file_download\":true,\"cfg_chunk\":%u,\"cfg_max_bytes\":%u,"
+        "\"cfg_targets\":{\"app_cfg\":\"%s\",\"isp_cfg\":\"%s\"},"
+        "\"table_targets\":{\"dpc\":\"%s\",\"nuc_kb\":\"%s\",\"ffc_shading\":\"%s\"}}",
+        app_get_version(),epoch,VCOM_RAW_CHUNK,dfu_update_available()?"true":"false",
+        CFG_UPLOAD_CHUNK,CFG_UPLOAD_MAX,
+        app_config_path(),THERMAL_ISP_CONFIG_PATH,BPR_DPC_PATH,NUC_DIR,FFC_SHADING_PATH);
+    response(id,json);
+}
+
+static void execute_operation(uint32_t id, const VCOM_APP_COMMAND *cmd)
+{
+    VCOM_APP_OPERATION action = cmd->operation->action;
+    int nuc = action >= VCOM_OP_NUC_START && action <= VCOM_OP_NUC_CANCEL;
+    if (!nuc && nuc_epoch) { error_response(id,"NUC_BUSY");return; }
+    if (!nuc && cfg_upload_active()) {
         error_response(id,cfg_upload_info()->downloading ? "FILE_DOWNLOAD_BUSY" : "CFG_UPLOAD_BUSY");return;
     }
-    if (!strcmp(verb,"NUC")) {
-        execute_nuc(id, save);
-    } else if (!strcmp(verb,"FILE")) {
-        execute_file(id,save);
-        if (nuc_epoch)
-            touch_nuc();
-    } else if (!strcmp(verb,"LIST")) {
-        if (app_config_export_json(json,sizeof(json))) error_response(id,"SCHEMA_FAILED");
-        else response(id,json);
-    } else if (!strcmp(verb,"GET")) {
-        char value[48],*key=strtok_r(NULL," \t",&save);
-        if (!key || strtok_r(NULL," \t",&save) || app_config_get_text(key,value,sizeof(value))) error_response(id,"UNKNOWN_SETTING");
-        else { snprintf(json,sizeof(json),"{\"ok\":true,\"key\":\"%s\",\"value\":\"%s\"}",key,value); response(id,json); }
-    } else if (!strcmp(verb,"SET")) {
-        char value[48],*key=strtok_r(NULL," \t",&save),*text=strtok_r(NULL," \t",&save);
-        if (!key || !text || strtok_r(NULL," \t",&save) || app_config_set_remote(key,text)) error_response(id,"SETTING_REJECTED");
-        else {
-            const char *apply="restart";
-            for (size_t i=0;i<app_config_setting_count();++i)
-                if (!strcmp(key,app_config_setting(i)->key)) apply=app_config_setting(i)->apply;
-            app_config_get_text(key,value,sizeof(value));
-            snprintf(json,sizeof(json),"{\"ok\":true,\"key\":\"%s\",\"value\":\"%s\",\"apply\":\"%s\"}",key,value,apply);
-            response(id,json);
-        }
-    } else if (!strcmp(verb,"STATUS")) {
-        if (liveview_remote_status(json,sizeof(json))) error_response(id,"STATUS_FAILED");
-        else response(id,json);
-    } else if (!strcmp(verb,"SNAPSHOT")) {
-        char *name=strtok_r(NULL," \t",&save); int stage=stage_number(name);
-        int result = stage == -2 || strtok_r(NULL," \t",&save)
-            ? LIVEVIEW_RAW_START_INVALID : liveview_remote_snapshot(stage,id);
+    switch (action) {
+    case VCOM_OP_NUC_START:
+        execute_nuc(id,LIVEVIEW_NUC_START);break;
+    case VCOM_OP_NUC_CANCEL:
+        execute_nuc(id,LIVEVIEW_NUC_CANCEL);break;
+    case VCOM_OP_NUC_CAPTURE:
+    case VCOM_OP_NUC_FINISH: {
+        const char *point=cmd->arguments[0];
+        if (strcmp(point,"LOW") && strcmp(point,"HIGH")) { error_response(id,"BAD_NUC_REQUEST");return; }
+        int high=!strcmp(point,"HIGH");
+        execute_nuc(id,action == VCOM_OP_NUC_CAPTURE
+            ? (high ? LIVEVIEW_NUC_HIGH : LIVEVIEW_NUC_LOW)
+            : (high ? LIVEVIEW_NUC_FINISH_HIGH : LIVEVIEW_NUC_FINISH_LOW));
+        break;
+    }
+    case VCOM_OP_RAW_SNAPSHOT: {
+        int stage=stage_number(cmd->argument_count ? cmd->arguments[0] : NULL);
+        int result=stage == -2 ? LIVEVIEW_RAW_START_INVALID : liveview_remote_snapshot(stage,id);
         if (result == LIVEVIEW_RAW_START_OK) response(id,"{\"ok\":true,\"accepted\":\"snapshot\"}");
         else error_response(id,raw_start_error(result));
-    } else if (!strcmp(verb,"RECORD")) {
-        char *action=strtok_r(NULL," \t",&save);
-        if (action && !strcmp(action,"STOP") && !strtok_r(NULL," \t",&save)) {
-            liveview_remote_record_stop(); response(id,"{\"ok\":true,\"accepted\":\"record_stop\"}");
-        } else if (action && !strcmp(action,"START")) {
-            char *name=strtok_r(NULL," \t",&save),*text=strtok_r(NULL," \t",&save);
-            char *mode=strtok_r(NULL," \t",&save);
-            uint32_t frames; int stage=stage_number(name);
-            int result = LIVEVIEW_RAW_START_INVALID;
-            if (stage >= 0 && !number(text,&frames) && !strtok_r(NULL," \t",&save)) {
-                if (!mode) result = liveview_remote_record_start(stage,frames,id);
-                else if (stage == 0 && !strcmp(mode,"BPR")) result = liveview_remote_bpr_record_start(frames,id);
-            }
-            if (result == LIVEVIEW_RAW_START_OK) response(id,"{\"ok\":true,\"accepted\":\"recording\"}");
-            else error_response(id,result == LIVEVIEW_RAW_START_INVALID ? "BAD_RECORD_REQUEST" : raw_start_error(result));
-        } else error_response(id,"BAD_RECORD_REQUEST");
-    } else if (!strcmp(verb,"FFC")) {
-        char *action=strtok_r(NULL," \t",&save);
-        char *mode=strtok_r(NULL," \t",&save);
-        if (action && !strcmp(action,"RUN") && mode && !strcmp(mode,"RAW") &&
-            !strtok_r(NULL," \t",&save)) execute_ffc_raw(id);
-        else if (!action || mode || (strcmp(action,"RUN") && strcmp(action,"SHADING"))) error_response(id,"BAD_FFC_REQUEST");
-        else if (liveview_remote_ffc(!strcmp(action,"SHADING"))) error_response(id,"FFC_FAILED_OR_BUSY");
-        else response(id,"{\"ok\":true,\"completed\":\"ffc\"}");
-    } else if (!strcmp(verb,"SHUTTER")) {
-        char *action=strtok_r(NULL," \t",&save);
-        if (!action || (strcmp(action,"OPEN") && strcmp(action,"CLOSE")) || strtok_r(NULL," \t",&save) ||
-            liveview_remote_shutter(!strcmp(action,"OPEN"))) error_response(id,"SHUTTER_FAILED_OR_BUSY");
-        else response(id,"{\"ok\":true,\"completed\":\"shutter\"}");
-    } else if (!strcmp(verb,"GAMMA")) {
-        char *text=strtok_r(NULL," \t",&save);
-        uint32_t enabled;
-        if (number(text,&enabled) || enabled>1 || strtok_r(NULL," \t",&save) || liveview_remote_gamma((int)enabled))
-            error_response(id,"GAMMA_FAILED_OR_UNAVAILABLE");
-        else response(id,"{\"ok\":true,\"apply\":\"runtime_only\"}");
-    } else if (!strcmp(verb,"FIRMWARE")) {
-        char *action=strtok_r(NULL," \t",&save);
-        if (!action || strcmp(action,"ENTER_DFU") || strtok_r(NULL," \t",&save))
-            error_response(id,"BAD_FIRMWARE_REQUEST");
-        else
-            execute_firmware_dfu(id);
-    } else if (!strcmp(verb,"LIVEVIEW")) {
-        char *action=strtok_r(NULL," \t",&save);
-        if (!action || strcmp(action,"RESTART") || strtok_r(NULL," \t",&save) || liveview_remote_capture_busy()) error_response(id,"RESTART_BUSY_OR_UNSUPPORTED");
-        else {
-            /* A separate worker owns Restart; never join the CDC RX thread from itself. */
-            if (!response(id,"{\"ok\":true,\"accepted\":\"restart\",\"reconnect_required\":true}")) liveview_restart();
+        break;
+    }
+    case VCOM_OP_RAW_RECORD: {
+        uint32_t frames;
+        int stage=stage_number(cmd->arguments[0]),result=LIVEVIEW_RAW_START_INVALID;
+        if (stage >= 0 && !number(cmd->arguments[1],&frames)) {
+            if (cmd->argument_count == 2) result=liveview_remote_record_start(stage,frames,id);
+            else if (stage == 0 && !strcmp(cmd->arguments[2],"BPR")) result=liveview_remote_bpr_record_start(frames,id);
         }
-    } else error_response(id,"UNKNOWN_COMMAND");
+        if (result == LIVEVIEW_RAW_START_OK) response(id,"{\"ok\":true,\"accepted\":\"recording\"}");
+        else error_response(id,result == LIVEVIEW_RAW_START_INVALID ? "BAD_RECORD_REQUEST" : raw_start_error(result));
+        break;
+    }
+    case VCOM_OP_RAW_STOP:
+        liveview_remote_record_stop();
+        response(id,"{\"ok\":true,\"accepted\":\"record_stop\"}");break;
+    case VCOM_OP_FFC_RUN_RAW:
+        execute_ffc_raw(id);break;
+    case VCOM_OP_FFC_RUN:
+    case VCOM_OP_FFC_SHADING:
+        if (liveview_remote_ffc(action == VCOM_OP_FFC_SHADING)) error_response(id,"FFC_FAILED_OR_BUSY");
+        else response(id,"{\"ok\":true,\"completed\":\"ffc\"}");
+        break;
+    case VCOM_OP_LIVEVIEW_RESTART:
+        if (liveview_remote_capture_busy()) error_response(id,"RESTART_BUSY_OR_UNSUPPORTED");
+        /* A separate worker owns Restart; never join the CDC RX thread from itself. */
+        else if (!response(id,"{\"ok\":true,\"accepted\":\"restart\",\"reconnect_required\":true}")) liveview_restart();
+        break;
+    case VCOM_OP_FIRMWARE_DFU:
+        execute_firmware_dfu(id);break;
+    }
 }
 /* Append bounded JSON made only from registered names and existing scalar values. */
 static int app_append(char *out,size_t capacity,size_t *used,const char *format,...)
@@ -798,22 +743,21 @@ static int app_status_json(const char *module,char *out,size_t capacity)
 }
 static void execute(char *line)
 {
-    char parsed[COMMAND_LINE_MAX+1U],*save=NULL;
-    memcpy(parsed,line,strlen(line)+1U);
-    char *tag=strtok_r(parsed," \t",&save);uint32_t id;
+    char *save=NULL;
+    char *tag=strtok_r(line," \t",&save);uint32_t id;
     if (!tag || tag[0]!='@' || number(tag+1,&id) || !id || !save || !*save) { error_response(0,"BAD_REQUEST");return; }
     VCOM_APP_COMMAND cmd;
     vcom_app_parse(save,&cmd);
-    if (cmd.kind==VCOM_APP_LEGACY) { execute_legacy(line);return; }
     if (dfu_reboot_requested) { error_response(id,"FW_UPDATE_BUSY");return; }
+    if (cmd.kind==VCOM_APP_HELLO) { execute_hello(id);return; }
     if (!virtual_com_ready()) { error_response(id,"HELLO_REQUIRED");return; }
     if (cmd.kind==VCOM_APP_INVALID) { error_response(id,cmd.error);return; }
-    if (cmd.kind==VCOM_APP_EXECUTE) {
-        char legacy[COMMAND_LINE_MAX+1U];
-        int n=snprintf(legacy,sizeof(legacy),"@%u %s",id,cmd.legacy);
-        if (n<0 || (size_t)n>=sizeof(legacy)) { error_response(id,"BAD_REQUEST");return; }
-        execute_legacy(legacy);return;
+    if (cmd.kind==VCOM_APP_FILE) {
+        execute_file(id,cmd.arguments[0]);
+        if (nuc_epoch) touch_nuc();
+        return;
     }
+    if (cmd.kind==VCOM_APP_EXECUTE) { execute_operation(id,&cmd);return; }
     int readonly=cmd.kind==VCOM_APP_CFG_GET || cmd.kind==VCOM_APP_STATUS || cmd.kind==VCOM_APP_GAMMA_GET ||
         cmd.kind==VCOM_APP_SHUTTER_GET || cmd.kind==VCOM_APP_GSK_GET ||
         cmd.kind==VCOM_APP_LIST_MODULES || cmd.kind==VCOM_APP_LIST_COMMANDS || cmd.kind==VCOM_APP_LIST_SETTINGS;

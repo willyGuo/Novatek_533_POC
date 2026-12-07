@@ -1738,27 +1738,6 @@ static int cfg_get_text_locked(const char *key,char *out,size_t capacity)
 }
 int app_config_get_text(const char *key,char *out,size_t capacity)
 { int ret; cfg_lock(); ret=cfg_get_text_locked(key,out,capacity); cfg_unlock(); return ret; }
-int app_config_export_json(char *out,size_t capacity)
-{
-    size_t used=0;
-    int n,ret=-1;
-    cfg_lock();
-    n=snprintf(out,capacity,"{\"ok\":true,\"settings\":[");
-    if (n<0 || (size_t)n>=capacity) goto done;
-    used=(size_t)n;
-    for (size_t i=0;i<app_config_setting_count();++i) {
-        const APP_CONFIG_SETTING *d=&config_settings[i]; char value[48];
-        if (cfg_get_text_locked(d->key,value,sizeof(value))) goto done;
-        n=snprintf(out+used,capacity-used,"%s{\"key\":\"%s\",\"group\":\"%s\",\"value\":\"%s\",\"min\":%.1f,\"max\":%.1f,\"step\":%.1f,\"apply\":\"%s\"}",
-            i?",":"",d->key,d->group,value,d->minimum,d->maximum,d->step,d->apply);
-        if (n<0 || (size_t)n>=capacity-used) goto done;
-        used+=(size_t)n;
-    }
-    n=snprintf(out+used,capacity-used,"]}");
-    if (n>=0 && (size_t)n<capacity-used) ret=0;
-done:
-    cfg_unlock(); return ret;
-}
 int app_config_set_remote(const char *key,const char *text)
 {
     const APP_CONFIG_SETTING *setting=NULL;

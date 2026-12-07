@@ -9,7 +9,6 @@ typedef struct {
 size_t app_config_setting_count(void);
 const APP_CONFIG_SETTING *app_config_setting(size_t index);
 int app_config_get_text(const char *key,char *out,size_t capacity);
-int app_config_export_json(char *out,size_t capacity);
 int app_config_update_text(const char *key,const char *value);
 int app_config_set_remote(const char *key,const char *value);
 const char *app_config_path(void);
