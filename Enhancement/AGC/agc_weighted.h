@@ -11,8 +11,11 @@ typedef struct {
     uint32_t gain_limit_high_span_dn; /* 0 fixed High, else P99-P1 RAW12 DN */
     uint32_t fast_optimize_enable;
     uint32_t fast_optimize_strength_percent;
+    uint32_t band_weight_tenths; /* 10 off, 11..40: 1.1..4.0 multiplier */
+    uint32_t band_low_percentile;
+    uint32_t band_high_percentile;
 } AGC_WEIGHTED_PARAMS;
-#define AGC_WEIGHTED_DEFAULT_PARAMS {20,20,0,0,1,100}
+#define AGC_WEIGHTED_DEFAULT_PARAMS {20,20,0,0,1,100,10,90,99}
 typedef struct {
     uint32_t histogram[AGC_WEIGHTED_BINS], scratch[AGC_WEIGHTED_BINS];
     uint16_t lut[AGC_WEIGHTED_BINS];

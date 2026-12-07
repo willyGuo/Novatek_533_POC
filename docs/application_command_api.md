@@ -13,12 +13,11 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 
 ## 設定參數
 
-下表 41 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 41 項及 Gamma、快門兩項 runtime-only 設定，共 43 項。
+下表 44 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 44 項及 Gamma、快門兩項 runtime-only 設定，共 46 項。
 
 | Module | Parameter | CFG key | apply |
 |---|---|---|---|
 | `liveview` | `fps` | `fps` | `restart` |
-| `liveview` | `sensor_fps` | `sensor_fps` | `restart` |
 | `liveview` | `output_mode` | `output_mode` | `restart_disconnect` |
 | `liveview` | `mirror` | `liveview_mirror` | `restart` |
 | `liveview` | `pseudo_color_mode` | `pseudo_color_mode` | `frame` |
@@ -31,6 +30,9 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 | `weighted_mapping` | `gain_limit_high_span_dn` | `agc_weighted_gain_limit_high_span_dn` | `frame` |
 | `weighted_mapping` | `fast_optimize_enable` | `agc_weighted_fast_optimize_enable` | `frame` |
 | `weighted_mapping` | `fast_optimize_strength_percent` | `agc_weighted_fast_optimize_strength_percent` | `frame` |
+| `weighted_mapping` | `band_weight` | `agc_weighted_band_weight` | `frame` |
+| `weighted_mapping` | `band_low_percentile` | `agc_weighted_band_low_percentile` | `frame` |
+| `weighted_mapping` | `band_high_percentile` | `agc_weighted_band_high_percentile` | `frame` |
 | `percentile_linear` | `enable` | `agc_histogram_p1_p99_enable` | `frame` |
 | `percentile_linear` | `percentile_low` | `agc_histogram_p1_p99_percentile_low` | `frame` |
 | `percentile_linear` | `percentile_high` | `agc_histogram_p1_p99_percentile_high` | `frame` |
@@ -64,6 +66,8 @@ Weighted Mapping 與 Percentile Linear 維持互斥。三種降噪可依既有�
 ```text
 GET weighted_mapping clip_limit
 SET weighted_mapping clip_limit 2.3
+SET weighted_mapping band_weight 1.5
+GET weighted_mapping band_weight
 SET percentile_linear percentile_low 1
 SET percentile_linear percentile_high 99
 SET spatial_mean kernel_size 5
@@ -99,21 +103,36 @@ GET lens temperature
 
 失敗或非有限值回覆 `ok:false`，error 為 `SENSOR_TEMPERATURE_READ_FAILED` 或 `LENS_TEMPERATURE_READ_FAILED`。Toolkit 只更新該通道的數值或失敗狀態，顯示 °C 小數四位。沒有合併溫度指令；先前的 `TDC TEMPERATURE` 已移除。
 
+## ATTO640 GSK
+
+```text
+GET sensor gsk
+SET sensor gsk 0x016D
+```
+
+SET 接受 `0x0000` 到 `0x03FF`。GET 讀取感測器，SET 寫入後回讀驗證。成功時回傳四位十六進位值，僅即時生效。
+
+```json
+{"ok":true,"module":"sensor","parameter":"gsk","value":"0x016D","apply":"runtime_only","persistent":false}
+```
+
+輸入錯誤回覆 `INVALID_GSK_VALUE`。讀取失敗回覆 `SENSOR_GSK_READ_FAILED`，寫入或回讀驗證失敗回覆 `SENSOR_GSK_WRITE_FAILED`。UART 從主選單進入 **10. Lynred GSK**，按 `w` 後在 `0x` 提示後輸入 `016D`，按 `r` 讀取目前值。
+
 ## 狀態
 
 | 指令 | 內容 |
 |---|---|
 | `GET system status` | 整體狀態與 firmware，包含目前 AGC 模式 |
-| `GET liveview status` | liveview、fps、sensor_fps、output_mode、liveview_mirror、pseudo_color_mode |
+| `GET liveview status` | liveview、fps、output_mode、liveview_mirror、pseudo_color_mode |
 | `GET nuc status` | nuc_active、nuc_table_loaded、nuc_phase |
 | `GET ffc status` | ffc、ffc_ready、shutter_calibrating |
 | `GET raw status` | capture_busy、recording、saved、skipped、target、reason |
 
-`GET liveview fps` 與 `GET liveview sensor_fps` 讀取保存值。`GET liveview status` 回報目前 runtime 狀態。保存值在重啟後生效。`sensor_fps=0` 表示停用 APP 取樣限速。Sensor 已輸出 60 FPS 時，可設定 `sensor_fps=60`、`fps=30`，讓 APP 在 RAW 運算前依擷取時間戳以 30 FPS 為目標取樣。
+`GET liveview fps` 讀取保存值，`GET liveview status` 回報現在套用的 FPS。保存值在 Liveview 重啟後生效。VCAP 固定以 60 FPS 設定擷取，`fps=30` 時 APP 在 RAW 運算前依擷取時間戳取樣到約 30 FPS。
 
 `SET liveview runtime_skip_frames 1` 表示每處理一張，略過下一張通過 FPS 取樣的影格。指令成功儲存設定後，APP 從下一張影格套用。以 60→30 FPS 為例，設 `1` 後 RAWALL 輸入約為 15 FPS，UVC 仍宣告 30 FPS。舊版在此設定下以 `3` 達到約 15 FPS，更新後請改為 `1`。
 
-Sensor 已輸出 60 FPS 且 UVC 要求 60 FPS 時，設定 `sensor_fps=60`、`fps=60`、`runtime_skip_frames=0`，再執行 `EXEC liveview RESTART`。USB 重新列舉後，以 640×480 MJPEG 60 FPS 開啟預覽。實際幀率取決於擷取、影像處理與 USB 傳輸速度。
+要使用 60 FPS 預覽，設定 `fps=60` 和 `runtime_skip_frames=0`，再執行 `EXEC liveview RESTART`。USB 重新列舉後，以 640×480 MJPEG 60 FPS 開啟預覽。實際幀率取決於擷取、影像處理與 USB 傳輸速度。
 
 ## 功能操作
 
@@ -172,7 +191,7 @@ FILE 指令仍需一般的非零 request ID。type 為 app_cfg／isp_cfg／dpc�
 
 Toolkit 依 HELLO 的 `command_api` 選擇新格式；未回報 API 2 的舊韌體沿用舊格式，個別溫度與無相容形式的列舉指令停用或回報不支援。Pending request 保存正規化指令，工作流程以操作種類判斷，避免依實際 wire prefix 判斷校正與逾時。
 
-- `Pipeline/command/application_command.c/.h` 提供 41 項設定對照、模組與 EXEC 註冊表，以及 Action／Module 解析。
+- `Pipeline/command/application_command.c/.h` 提供 44 項設定對照、模組與 EXEC 註冊表，以及 Action／Module 解析。
 - `Pipeline/command/virtual_com.c`：CFG、runtime、狀態、溫度、列舉分派與既有控制入口。
 - Toolkit `features/serial_terminal/commands.py`：相同參數對照、指令識別、逾時、控制互斥與新舊 wire 格式。
 

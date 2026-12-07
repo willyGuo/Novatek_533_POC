@@ -28,7 +28,9 @@ void agc_weighted_default_params(AGC_WEIGHTED_PARAMS *p) {
 int agc_weighted_validate_params(const AGC_WEIGHTED_PARAMS *p) {
     return !p || p->clip_tenths > 1000 || p->gain_limit_tenths > 40 ||
         p->gain_limit_low_tenths > 40 || p->gain_limit_high_span_dn >= AGC_WEIGHTED_BINS ||
-        p->fast_optimize_enable > 1 || p->fast_optimize_strength_percent > 200 ? -1 : 0;
+        p->fast_optimize_enable > 1 || p->fast_optimize_strength_percent > 200 ||
+        p->band_weight_tenths < 10 || p->band_weight_tenths > 40 ||
+        p->band_high_percentile > 100 || p->band_low_percentile >= p->band_high_percentile ? -1 : 0;
 }
 void agc_weighted_get_params(AGC_WEIGHTED_PARAMS *p) {
     if (!p) return;
@@ -44,7 +46,10 @@ static int weighted_history_matches(const AGC_WEIGHTED_PARAMS *a, const AGC_WEIG
         a->gain_limit_low_tenths == b->gain_limit_low_tenths &&
         a->gain_limit_high_span_dn == b->gain_limit_high_span_dn &&
         a->fast_optimize_enable == b->fast_optimize_enable &&
-        a->fast_optimize_strength_percent == b->fast_optimize_strength_percent;
+        a->fast_optimize_strength_percent == b->fast_optimize_strength_percent &&
+        a->band_weight_tenths == b->band_weight_tenths &&
+        a->band_low_percentile == b->band_low_percentile &&
+        a->band_high_percentile == b->band_high_percentile;
 }
 void agc_weighted_state_reset(AGC_WEIGHTED_WORKSPACE *ws) {
     if (ws) { ws->temporal_valid = 0; ws->gain_offset_valid = 0; }
@@ -120,9 +125,24 @@ static FAST_LOCAL_STATS fast_optimize_stats(const uint32_t *native, const uint32
     return (FAST_LOCAL_STATS){0.5 * (p1 + p99), fmax(8.0, p99 - p1)};
 }
 
+/* Fixed-width histogram centers are 4 DN apart. Use doubled coordinates to
+ * preserve the half-DN midpoint and taper in over 8 RAW12 DN at each edge. */
+static uint32_t weighted_band_factor_q8(uint32_t bin, uint32_t low, uint32_t high, uint32_t boost_q8)
+{
+    uint32_t midpoint = 8U * bin + 7U, distance;
+    low *= 2U;
+    high *= 2U;
+    if (midpoint < low || midpoint > high) return 256U;
+    distance = midpoint - low;
+    if (high - midpoint < distance) distance = high - midpoint;
+    if (distance > 16U) distance = 16U;
+    return 256U + (boost_q8 * distance + 8U) / 16U;
+}
+
 static int weighted_build_lut(uint16_t *lut, uint32_t *scratch,
     const AGC_WEIGHTED_PARAMS *p, const uint32_t *histogram, uint64_t pixels,
-    uint32_t first, uint32_t last, uint32_t unique, uint32_t bins, uint32_t max_output)
+    uint32_t first, uint32_t last, uint32_t unique, uint32_t bins, uint32_t max_output,
+    uint32_t band_low_dn, uint32_t band_high_dn)
 {
     uint32_t i;
     uint64_t processed_pixels = pixels;
@@ -179,7 +199,21 @@ static int weighted_build_lut(uint16_t *lut, uint32_t *scratch,
     }
     if (!processed_pixels) return 0;
 
-        /* Endpoints occur once, interior counts twice. The common 100 cancels. */
+    if (band_high_dn > band_low_dn && p->band_weight_tenths > 10U) {
+        uint64_t total = 0, cumulative = 0;
+        uint32_t boost_q8 = (uint32_t)round_even((p->band_weight_tenths - 10U) * 256U, 10U);
+        /* Sum the actual, tapered interval weights before normalizing the CDF. */
+        for (i = first; i < last; i++) {
+            uint64_t weight = (uint64_t)counts[i] + counts[i + 1];
+            total += weight * weighted_band_factor_q8(i, band_low_dn, band_high_dn, boost_q8);
+        }
+        for (i = first; i < last; i++) {
+            uint64_t weight = (uint64_t)counts[i] + counts[i + 1];
+            cumulative += weight * weighted_band_factor_q8(i, band_low_dn, band_high_dn, boost_q8);
+            lut[i + 1] = weight ? (uint16_t)round_even(cumulative * max_output, total) : lut[i];
+        }
+    } else {
+        /* Endpoints occur once, interior counts twice. */
         uint64_t total = 2U * processed_pixels - counts[first] - counts[last], cumulative = 0;
         for (i = first; i < last; i++) {
             uint64_t weight = (uint64_t)counts[i] + counts[i + 1];
@@ -190,6 +224,7 @@ static int weighted_build_lut(uint16_t *lut, uint32_t *scratch,
                 round_even(cumulative * max_output, total));
         }
 
+    }
     for (i = last + 1; i < bins; i++) lut[i] = (uint16_t)max_output;
     return 0;
 }
@@ -258,8 +293,14 @@ static int weighted_build_grouped_lut(AGC_WEIGHTED_WORKSPACE *ws,
         for (i = first; i <= last; i++) unique += histogram[i] != 0;
         if (fast_stats)
             *fast_stats = fast_optimize_stats(ws->histogram, histogram, pixels, min_dn, max_dn);
+        uint32_t band_low_dn = 0, band_high_dn = 0;
+        if (p->band_weight_tenths > 10U) {
+            band_low_dn = (uint32_t)nearbyint(histogram_percentile(ws->histogram, pixels, p->band_low_percentile, 100));
+            band_high_dn = (uint32_t)nearbyint(histogram_percentile(ws->histogram, pixels, p->band_high_percentile, 100));
+        }
         if (weighted_build_lut(ws->lut, ws->scratch, p, histogram, pixels, first, last,
-                unique, AGC_WEIGHTED_GROUPED_BINS, AGC_WEIGHTED_BINS - 1U)) return -1;
+                unique, AGC_WEIGHTED_GROUPED_BINS, AGC_WEIGHTED_BINS - 1U,
+                band_low_dn, band_high_dn)) return -1;
 
         /* Expand in descending bin order, before native-DN writes can
          * overwrite the coarse knots still needed at smaller indices. */

@@ -727,7 +727,8 @@ static int app_list_settings(const char *module,char *out,size_t capacity)
 static const char *const app_read_commands[] = {
     "GET system status", "GET liveview status", "GET nuc status", "GET ffc status", "GET raw status",
     "GET gamma enable", "SET gamma enable <value>", "GET shutter state", "SET shutter state <value>",
-    "GET sensor temperature", "GET lens temperature"
+    "GET sensor temperature", "GET lens temperature",
+    "GET sensor gsk", "SET sensor gsk <0x0000-0x03FF>"
 };
 static const char *const app_file_commands[] = {
     "FILE BEGIN <type> <size> <crc32>", "FILE DATA <upload_id> <sequence> <hex>", "FILE END <upload_id>",
@@ -785,7 +786,7 @@ static int app_status_json(const char *module,char *out,size_t capacity)
         int n=snprintf(out,capacity,"{\"firmware\":\"%s\",%s",app_get_version(),snapshot+1);
         return n<0 || (size_t)n>=capacity ? -1 : 0;
     }
-    const char *const liveview[]={"liveview","fps","sensor_fps","output_mode","liveview_mirror","pseudo_color_mode",NULL};
+    const char *const liveview[]={"liveview","fps","output_mode","liveview_mirror","pseudo_color_mode",NULL};
     const char *const nuc[]={"nuc_active","nuc_table_loaded","nuc_phase",NULL};
     const char *const ffc[]={"ffc","ffc_ready","shutter_calibrating",NULL};
     const char *const raw[]={"capture_busy","recording","saved","skipped","target","reason",NULL};
@@ -814,7 +815,8 @@ static void execute(char *line)
         execute_legacy(legacy);return;
     }
     int readonly=cmd.kind==VCOM_APP_CFG_GET || cmd.kind==VCOM_APP_STATUS || cmd.kind==VCOM_APP_GAMMA_GET ||
-        cmd.kind==VCOM_APP_SHUTTER_GET || cmd.kind==VCOM_APP_LIST_MODULES || cmd.kind==VCOM_APP_LIST_COMMANDS || cmd.kind==VCOM_APP_LIST_SETTINGS;
+        cmd.kind==VCOM_APP_SHUTTER_GET || cmd.kind==VCOM_APP_GSK_GET ||
+        cmd.kind==VCOM_APP_LIST_MODULES || cmd.kind==VCOM_APP_LIST_COMMANDS || cmd.kind==VCOM_APP_LIST_SETTINGS;
     if (!readonly && nuc_epoch) { error_response(id,"NUC_BUSY");return; }
     if (!readonly && cfg_upload_active()) { error_response(id,cfg_upload_info()->downloading ? "FILE_DOWNLOAD_BUSY" : "CFG_UPLOAD_BUSY");return; }
     char json[VCOM_PAYLOAD_MAX],value[48];
@@ -840,6 +842,27 @@ static void execute(char *line)
         if (app_runtime_value(cmd.module,value,sizeof(value))) { error_response(id,"STATUS_FAILED");return; }
 runtime_reply:
         snprintf(json,sizeof(json),"{\"ok\":true,\"key\":\"%s\",\"module\":\"%s\",\"parameter\":\"%s\",\"value\":\"%s\",\"apply\":\"runtime_only\",\"persistent\":false}",cmd.module,cmd.module,cmd.parameter,value);break;
+    case VCOM_APP_GSK_GET:
+    case VCOM_APP_GSK_SET: {
+        uint16_t gsk;
+        if (cmd.kind == VCOM_APP_GSK_SET) {
+            if ((strncmp(cmd.value, "0x", 2) && strncmp(cmd.value, "0X", 2)) ||
+                parse_gsk_hex(cmd.value, &gsk)) {
+                error_response(id, "INVALID_GSK_VALUE");
+                return;
+            }
+            if (liveview_write_gsk(gsk)) {
+                error_response(id, "SENSOR_GSK_WRITE_FAILED");
+                return;
+            }
+        } else if (liveview_read_gsk(&gsk)) {
+            error_response(id, "SENSOR_GSK_READ_FAILED");
+            return;
+        }
+        snprintf(json, sizeof(json), "{\"ok\":true,\"module\":\"sensor\",\"parameter\":\"gsk\","
+                 "\"value\":\"0x%04X\",\"apply\":\"runtime_only\",\"persistent\":false}", (unsigned)gsk);
+        break;
+    }
     case VCOM_APP_SENSOR_TEMPERATURE:
     case VCOM_APP_LENS_TEMPERATURE: {
         float temperature=0.0f;

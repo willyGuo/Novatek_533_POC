@@ -176,9 +176,9 @@ Shutter control
 0. Back
 ```
 
-FPS、Sensor FPS、startup skip 與 runtime skip 都可在 `CFG Setting -> Liveview setting` 設定。啟用 `runtime_skip_frames` 後，每成功送入一張影像到 VideoProc，APP 會在下一輪 FPS 取樣後略過指定張數。`0` 表示保留所有通過 FPS 取樣的影格，`1` 表示每兩張取一張。未啟用 FPS 取樣時，直接按可用 VCAP 影格計數。
+FPS、startup skip 與 runtime skip 可在 `CFG Setting -> Liveview setting` 設定。啟用 `runtime_skip_frames` 後，每成功送入一張影像到 VideoProc，APP 會在下一輪略過指定張數的候選影格。`0` 表示保留所有通過 FPS 取樣的影格，`1` 表示再每兩張取一張。
 
-Sensor 已輸出 60 FPS 時，可設定 `sensor_fps=60`、`fps=30` 和 `runtime_skip_frames=0`，再重啟 Liveview。APP 沿用原本的 VCAP 設定，根據擷取時間戳在 NUC、降噪與 AGC 前留下符合 30 FPS 節奏的影格，其餘影格立即歸還 VCAP。UART 的 `VCAP APP pacing enabled` 顯示已啟用取樣。實際預覽幀率仍取決於擷取與後段處理速度。
+VCAP 固定以 60 FPS 設定擷取。設定 `fps=30` 並重啟 Liveview 後，APP 依擷取時間戳在 NUC、降噪與 AGC 前取樣到約 30 FPS，其餘影格立即歸還 VCAP。設定 `fps=60` 時全速處理，UVC 使用對應的幀率。實際預覽幀率取決於擷取與後段處理速度。
 
 在 Sensor 60 FPS、APP 取樣 30 FPS 的模式下，設定 `runtime_skip_frames=1` 可將處理幀率降到約 15 FPS。若先前以 `3` 達到約 15 FPS，更新後請改成 `1`。在 CFG 選單或 Virtual COM 單獨寫入此項並成功存檔後，APP 從下一張影格採用新值，UVC 仍宣告 30 FPS。使用 `RAW_STAGE_TIMING=1` 時，UART 的 `pace_skip` 和 `runtime_skip` 分別顯示兩處略過的幀數。
 
@@ -242,7 +242,7 @@ CFG Setting
 
 所有手動調整的持久化參數都集中在這裡。目前應用 CFG 路徑為 `/mnt/userdata/tiffany_thermal.cfg`。RAW 前降噪參數保存後於下一張 frame 套用；其他項目依各選單提示即時套用或需要 Liveview Restart。所有 on/off 項目都會再要求明確輸入 `0: off` 或 `1: on`，不會直接反轉目前設定。
 
-- `Liveview setting` 提供 FPS、Sensor FPS、startup skip frames 和 runtime skip frames。
+- `Liveview setting` 提供 FPS、startup skip frames 和 runtime skip frames。
 - `BPR setting` 提供 BPR 開關與 Bright/Dark 校正門檻。
 - `Shutter / FFC setting` 提供 FFC 開關、週期性 FFC 間隔與關快門等待時間。
 - `NUC setting`：固定兩點 NUC enable；開關會立即套用。
@@ -272,7 +272,6 @@ Liveview 啟動時，若 `/mnt/userdata/` 缺少 CFG，會先從舊的 `/mnt/app
 ```ini
 # Tiffany thermal user settings
 fps=30
-sensor_fps=0
 output_mode=0
 startup_skip_frames=30
 runtime_skip_frames=0
@@ -291,8 +290,7 @@ agc_histogram_p1_p99_enable=0
 
 | Key | 說明 |
 |---|---|
-| `fps` | APP 取樣目標與 UVC 宣告 FPS，預設 `30` |
-| `sensor_fps` | Sensor 來源 FPS，預設 `0` 停用取樣限速。高於 `fps` 時，APP 在 RAW 運算前依擷取時間戳取樣 |
+| `fps` | APP 取樣目標與 UVC 宣告 FPS，預設 `30`。VCAP 固定以 60 FPS 設定擷取 |
 | `startup_skip_frames` | 每次 Liveview Start／Restart 後先跳過的 frame 數，預設 `30` |
 | `runtime_skip_frames` | 每成功送出一張後，再略過幾張通過 FPS 取樣的影格，預設 `0`，單項寫入後於下一張影格套用 |
 | `nuc_correction` | NUC runtime on/off |
@@ -578,6 +576,9 @@ python tests/test_raw_denoise_pipeline.py
 5. Gain Limit High Span
 6. Fast Optimize on/off
 7. Fast Optimize Strength
+8. CDF Band Weight
+9. CDF Band Low Percentile
+10. CDF Band High Percentile
 0. Back
 ```
 
@@ -590,10 +591,15 @@ python tests/test_raw_denoise_pipeline.py
 | `agc_weighted_gain_limit_high_span_dn` | 0 | 0 固定使用 High；1～4095 為達到 High 的 P99-P1 span，單位 RAW12 DN |
 | `agc_weighted_fast_optimize_enable` | 1 | Local Contrast 僅提供 Fast Optimize，可選 0／1 |
 | `agc_weighted_fast_optimize_strength_percent` | 100 | Fast Optimize 強度，0～200%；在既有 ±32 Gray residual 限制之前調整 |
+| `agc_weighted_band_weight` | 1.0 | 1.0 關閉；1.1～4.0 為區間的最高倍率 |
+| `agc_weighted_band_low_percentile` | 90 | 下界百分位 0～99 |
+| `agc_weighted_band_high_percentile` | 99 | 上界百分位 1～100，須高於下界 |
 
 固定採用 **1024 bins、Redistribution on、Global mapping**，不提供相關切換選項。RAW12 每 bin 包含 4 DN；保留 native histogram 做 Gain Limit／percentile 計算，LUT 插值與輸出均維持 0～4095，不經中間 8-bit 量化。補值沿用參考版策略：只補回原有非空 bins，維持 Clip cap，無容量的剩餘 counts 丟棄。Bright Weight 固定 1、LUT／gain history previous weight 固定 90%，minimum-span 保護固定 64 RAW12 DN（依參考版 RAW14 的 255 DN 約縮至四分之一）。
 
 High Span 非零時，基礎 LUT 的 Gain Limit 隨目前 native P99-P1 span，由 Low 線性插值至 High，達到 High Span 後維持 High。Fast Optimize 在 Gain Limit 後加入局部 residual，並沿用參考版 brightness curve；Gain Limit 不限制這個額外 residual，Gamma 仍走獨立 ISP 路徑。Fast Optimize 關閉時只執行 Weighted 基礎映射，不套用該 brightness curve。
+
+CDF 區間加權以裁切前的 RAW12 直方圖算出上下界，對裁切及重分配後的 `H(i)+H(i+1)` 權重加倍率。區間兩端各在 8 RAW12 DN 內漸變。加權後重新正規化，沿用 Gain Limit 與 RAW12 LUT 查表，全畫面讀寫次數相同。要重現人像試算，選 P90／P99、`CDF Band Weight=1.5`，關閉 Fast Optimize。
 
 參數修改保存 CFG，下一個 Weighted frame 使用新值並重設歷史；Histogram／Weighted／Off 可於完成的 RAW frame 邊界即時切換，不需 Restart。切換會同步 ISP Tone Curve 並清除演算法歷史；ISP 更新失敗時保留原 runtime 模式。預設不自動改選 Weighted，需由選單或 CFG 啟用。輸出接入既有 `AGC output RAW` snapshot／recording，Corrected RAW 仍位於 AGC 之前。校正／快門操作會讓 Weighted 的 LUT／gain 歷史重新建立。每個 workspace 約 56 KiB；640×480 Fast Optimize 另懶配置四個 160×120 float planes，約 300 KiB，停止 worker 後釋放。
 

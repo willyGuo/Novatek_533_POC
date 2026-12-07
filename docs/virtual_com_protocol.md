@@ -36,7 +36,7 @@ RAW owner copies a valid frame → fixed RAM capture slot
 
 ## Application Command API 2
 
-完整新指令、41 項參數對照、個別溫度、runtime 控制與版本相容規則見 [Application Command API 2](application_command_api.md)。HELLO 回報 `command_api:2`，Sensor／Lens 各自回報溫度讀取能力。Binary Header 仍為版本 1。
+完整新指令、44 項參數對照、個別溫度、runtime 控制與版本相容規則見 [Application Command API 2](application_command_api.md)。HELLO 回報 `command_api:2`，Sensor／Lens 各自回報溫度讀取能力。Binary Header 仍為版本 1。
 
 ```text
 GET weighted_mapping clip_limit
@@ -62,7 +62,7 @@ request_id 為非零 UINT32，由 PC 遞增；同時等待的要求最多 8 個�
 | 指令 | 行為 |
 |---|---|
 | `HELLO` | 協商 protocol=1、RAW 尺寸／位元格式、chunk、link_session 與能力。每次重新連線必做；重新握手使舊 RAW session 失效。 |
-| `LIST` | 回傳全部 41 個 CFG 的 key、group、保存值、min、max、step、apply。 |
+| `LIST` | 回傳全部 44 個 CFG 的 key、group、保存值、min、max、step、apply。 |
 | `GET key` | 讀取一個保存的 CFG 值。 |
 | `SET key value` | 驗證、原子保存 CFG，再呼叫既有 runtime 控制入口；回覆正規化 value 與 apply。 |
 | `STATUS` | Liveview、FPS／output／mirror／pseudo／AGC／Gamma／FFC、NUC、`shutter`、擷取狀態與錄影計數。快門欄位回傳最後成功設定的 GPIO 輸出，值為 `open`、`closed` 或 `unknown`。 |
@@ -230,7 +230,6 @@ Histogram 與 Weighted enable 互斥；SET 後重新 LIST 取得連動的新值�
 | `liveview_mirror` | Display | 0..1 / 1 | restart |
 | `pseudo_color_mode` | Display | 0..3 / 1 | frame |
 | `fps` | Liveview | 1..60 / 1 | restart |
-| `sensor_fps` | Liveview | 0..60 / 1 | restart |
 | `startup_skip_frames` | Liveview | 0..2147483647 / 1 | restart |
 | `runtime_skip_frames` | Liveview | 0..2147483647 / 1 | frame |
 | `nuc_correction` | NUC | 0..1 / 1 | immediate |
@@ -255,6 +254,9 @@ Histogram 與 Weighted enable 互斥；SET 後重新 LIST 取得連動的新值�
 | `agc_weighted_gain_limit_high_span_dn` | Weighted | 0..4095 / 1 | frame |
 | `agc_weighted_fast_optimize_enable` | Weighted | 0..1 / 1 | frame |
 | `agc_weighted_fast_optimize_strength_percent` | Weighted | 0..200 / 1 | frame |
+| `agc_weighted_band_weight` | Weighted | 1..4 / 0.1 | frame |
+| `agc_weighted_band_low_percentile` | Weighted | 0..99 / 1 | frame |
+| `agc_weighted_band_high_percentile` | Weighted | 1..100 / 1 | frame |
 | `raw_temporal_denoise_spatial_enable` | Denoise | 0..1 / 1 | frame |
 | `raw_temporal_denoise_spatial_kernel_size` | Denoise | 3..9 / 1 | frame |
 | `raw_temporal_denoise_legacy_enable` | Denoise | 0..1 / 1 | frame |
@@ -272,7 +274,7 @@ Histogram 與 Weighted enable 互斥；SET 後重新 LIST 取得連動的新值�
 
 - `python tests/test_virtual_com.py`：實際 C service 的指令分流、CRC/chunk、PC ACK、早期 NACK、提前／缺少 ACK、斷線、舊 session、停止取消；另用 Python struct/zlib 驗證完整 614400-byte RAW。
 - `python tests/test_virtual_com_capture.py`：實際背景 writer thread、copy buffer、busy 跳幀、Stop 完成當前張、PC failure 不計數、四種階段。
-- `python tests/test_raw_denoise_config.py` 驗證 41 項 schema、CFG 保存與回復、數值和跨欄位限制。
+- `python tests/test_raw_denoise_config.py` 驗證 44 項 schema、CFG 保存與回復、數值和跨欄位限制。
 - `python tests/test_cfg_upload.py`：上傳位元組一致性、上一版備份、CRC／序號與暫存清理。Toolkit 有同名測試，涵蓋兩種 CFG、進度、取消與逾時。
 - Toolkit：`python -m unittest discover -s tests -p test_virtual_com.py -v` 與 `test_serial_terminal.py`，涵蓋 Qt fake COM、自動握手、設定、RAW 存檔與結果路徑、CRC、磁碟錯誤、重連 ACK 隔離。
 

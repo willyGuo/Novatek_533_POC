@@ -37,6 +37,7 @@
 #include "../Config/config_file.h"
 #include "../Config/hardware_config.h"
 #include "../Device/FOS/fos.h"
+#include "../Driver/I2C/i2c.h"
 #include "vendor_isp.h"
 #include "../Correction/BPR/bpr.h"
 #include "../Correction/FFC/ffc.h"
@@ -83,6 +84,7 @@
 
 #define SEN_OUT_FMT     HD_VIDEO_PXLFMT_RAW16
 #define CAP_OUT_FMT     (HD_VIDEO_PXLFMT_RAW16 | HD_VIDEO_PIX_PACK_LSB)
+#define VCAP_SOURCE_FPS 60U
 #define CA_WIN_NUM_W    32
 #define CA_WIN_NUM_H    32
 #define LA_WIN_NUM_W    32
@@ -151,7 +153,6 @@
 #define VIDEOCAP_ALG_FUNC 0//HD_VIDEOCAP_FUNC_AE | HD_VIDEOCAP_FUNC_AWB
 
 static UINT32 g_fps = 30;
-static UINT32 g_sensor_fps;
 static VIDEO_OUTPUT_MODE g_output_mode = VIDEO_OUTPUT_MODE_UVC;
 static int g_liveview_mirror = 1;
 
@@ -476,7 +477,7 @@ static HD_RESULT set_cap_param(HD_PATH_ID video_cap_path, HD_DIM *p_dim)
 		HD_VIDEOCAP_IN video_in_param = {0};
 
 		video_in_param.sen_mode = HD_VIDEOCAP_SEN_MODE_AUTO; //auto select sensor mode by the parameter of HD_VIDEOCAP_PARAM_OUT
-		video_in_param.frc = HD_VIDEO_FRC_RATIO(g_fps,1);
+		video_in_param.frc = HD_VIDEO_FRC_RATIO(VCAP_SOURCE_FPS, 1);
 		video_in_param.dim.w = p_dim->w;
 		video_in_param.dim.h = p_dim->h;
 		video_in_param.pxlfmt = SEN_OUT_FMT;
@@ -3668,11 +3669,9 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 
 	const int weighted_enabled = agc_weighted_is_enabled();
 	/* Weighted can read the independent corrected/denoised RAW after the
-	 * capture lease is returned in paced or high-FPS preview.
-	 * Keep the original for pending RAW jobs. */
+	 * capture lease is returned. Keep the original for pending RAW jobs. */
 	if (weighted_enabled && !current_frame_is_vcap &&
-	    p_stream0->video_output.mode == VIDEO_OUTPUT_MODE_UVC &&
-	    (rate_limit->period_us || g_fps > 30U)) {
+	    p_stream0->video_output.mode == VIDEO_OUTPUT_MODE_UVC) {
 		pthread_mutex_lock(&g_snapshot_writer.lock);
 		int keep_original = __atomic_load_n(&p_stream0->cap_snap, __ATOMIC_ACQUIRE) ||
 			(record_frame && g_raw_recording.active);
@@ -3917,10 +3916,10 @@ static void *raw_pipeline_thread(void *arg)
 		return 0;
 	}
 	VCAP_RATE_LIMIT rate_limit = {0};
-	if (g_sensor_fps > g_fps) {
+	if (g_fps < VCAP_SOURCE_FPS) {
 		rate_limit.period_us = 1000000U / g_fps;
 		printf("VCAP APP pacing enabled: source %u fps -> target %u fps\n",
-		       g_sensor_fps, g_fps);
+		       VCAP_SOURCE_FPS, g_fps);
 	}
 
 	// Skip unstable frames once when the liveview pipeline starts.
@@ -4851,16 +4850,6 @@ unsigned int liveview_get_fps(void)
 	return g_fps;
 }
 
-void liveview_set_sensor_fps(unsigned int fps)
-{
-	g_sensor_fps = fps;
-}
-
-unsigned int liveview_get_sensor_fps(void)
-{
-	return g_sensor_fps;
-}
-
 int liveview_set_output_mode(unsigned int mode)
 {
 	if (!video_output_mode_is_valid(mode)) {
@@ -5142,10 +5131,10 @@ int liveview_remote_status(char *out,size_t capacity)
     GPIO_SHUTTER_STATE shutter_state = gpio_shutter_get_state();
     const char *shutter = shutter_state == GPIO_SHUTTER_OPEN ? "open" :
         shutter_state == GPIO_SHUTTER_CLOSED ? "closed" : "unknown";
-    int n=snprintf(out,capacity,"{\"ok\":true,\"liveview\":%s,\"fps\":%u,\"sensor_fps\":%u,\"output_mode\":%u,\"liveview_mirror\":%d,\"pseudo_color_mode\":%d,\"agc\":\"%s\",\"gamma\":%s,\"ffc\":%s,\"ffc_ready\":%s,\"capture_busy\":%s,"
+    int n=snprintf(out,capacity,"{\"ok\":true,\"liveview\":%s,\"fps\":%u,\"output_mode\":%u,\"liveview_mirror\":%d,\"pseudo_color_mode\":%d,\"agc\":\"%s\",\"gamma\":%s,\"ffc\":%s,\"ffc_ready\":%s,\"capture_busy\":%s,"
         "\"nuc_active\":%s,\"nuc_table_loaded\":%s,\"nuc_phase\":%d,"
         "\"recording\":%s,\"shutter\":\"%s\",\"shutter_calibrating\":%s,\"saved\":%llu,\"skipped\":%llu,\"target\":%llu,\"reason\":\"%s\"}",
-        g_liveview.running?"true":"false",g_fps,g_sensor_fps,(unsigned)g_output_mode,g_liveview_mirror,pseudo_get_mode(),agc_mode_name(agc_mode_get()),gamma_is_enabled()?"true":"false",ffc_is_enabled()?"true":"false",
+        g_liveview.running?"true":"false",g_fps,(unsigned)g_output_mode,g_liveview_mirror,pseudo_get_mode(),agc_mode_name(agc_mode_get()),gamma_is_enabled()?"true":"false",ffc_is_enabled()?"true":"false",
         ffc_table_is_ready()?"true":"false",(g_snapshot_writer.busy || g_ffc_raw_owner)?"true":"false",
         g_liveview.running && nuc_is_enabled() && !liveview_manual_calibration_busy()?"true":"false",
         g_liveview.running && nuc_table_is_loaded()?"true":"false",nuc_calibration_phase(),
@@ -5228,6 +5217,28 @@ int liveview_remote_gamma(int enabled)
     liveview_control_lock();
     ret=g_liveview.running ? gamma_set_enabled(enabled) : -1;
     liveview_control_unlock(); return ret;
+}
+
+int liveview_read_gsk(uint16_t *value)
+{
+    int result = -1;
+
+    liveview_control_lock();
+    if (RESOLUTION_SET == ATTO_640)
+        result = atto_gsk_read(value);
+    liveview_control_unlock();
+    return result;
+}
+
+int liveview_write_gsk(uint16_t value)
+{
+    int result = -1;
+
+    liveview_control_lock();
+    if (RESOLUTION_SET == ATTO_640 && !liveview_manual_calibration_busy())
+        result = atto_gsk_write(value);
+    liveview_control_unlock();
+    return result;
 }
 static void raw_recording_toggle(int type,int frames)
 {

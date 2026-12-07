@@ -42,7 +42,6 @@
 typedef struct {
 	int initialized;
 	unsigned int fps;
-	unsigned int sensor_fps;
 	unsigned int output_mode;
 	int liveview_mirror;
 	int pseudo_color_mode;
@@ -221,7 +220,6 @@ static void cfg_initialize_from_runtime(void)
 
 	memset(&g_app_config, 0, sizeof(g_app_config));
 	g_app_config.fps = liveview_get_fps();
-	g_app_config.sensor_fps = liveview_get_sensor_fps();
 	g_app_config.output_mode = liveview_get_output_mode();
 	g_app_config.liveview_mirror = liveview_get_mirror();
 	g_app_config.pseudo_color_mode = pseudo_get_mode();
@@ -336,8 +334,17 @@ static int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char
         } else if (strcmp(key, "agc_weighted_fast_optimize_strength_percent") == 0) {
             if (cfg_parse_long(value, &int_value) || int_value < 0 || int_value > 200) return -1;
             params.fast_optimize_strength_percent = (uint32_t)int_value;
+        } else if (!strcmp(key, "agc_weighted_band_weight")) {
+            if (cfg_weighted_tenths(value, 40, &params.band_weight_tenths) ||
+                params.band_weight_tenths < 10) return -1;
+        } else if (!strcmp(key, "agc_weighted_band_low_percentile")) {
+            if (cfg_parse_long(value, &int_value) || int_value < 0 || int_value > 99) return -1;
+            params.band_low_percentile = (uint32_t)int_value;
+        } else if (!strcmp(key, "agc_weighted_band_high_percentile")) {
+            if (cfg_parse_long(value, &int_value) || int_value < 1 || int_value > 100) return -1;
+            params.band_high_percentile = (uint32_t)int_value;
         } else return 1;
-        if (agc_weighted_validate_params(&params)) return -1;
+        /* Validate the percentile pair after reading the whole file or before live save. */
         config->weighted = params;
         return 0;
     }
@@ -345,10 +352,6 @@ static int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char
     if (strcmp(key, "fps") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0 || int_value <= 0) return -1;
 		config->fps = (unsigned int)int_value;
-	} else if (strcmp(key, "sensor_fps") == 0) {
-		if (cfg_parse_long(value, &int_value) != 0 ||
-		    int_value < 0 || int_value > LIVEVIEW_MAX_SENSOR_FPS) return -1;
-		config->sensor_fps = (unsigned int)int_value;
 	} else if (strcmp(key, "output_mode") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0 ||
 		    (int_value != 0 && int_value != 1)) return -1;
@@ -433,7 +436,6 @@ static int cfg_apply_runtime(const APP_CONFIG_VALUES *config)
 	if (liveview_set_fps(config->fps) != 0) {
 		apply_result = -1;
 	}
-	liveview_set_sensor_fps(config->sensor_fps);
 	if (liveview_set_output_mode(config->output_mode) != 0) {
 		apply_result = -1;
 	}
@@ -471,7 +473,6 @@ static int app_config_load_impl(void)
 
 	cfg_initialize_from_runtime();
 	loaded_config = g_app_config;
-	loaded_config.sensor_fps = 0;
 
 	int copied = config_file_copy_if_missing(APP_CONFIG_LEGACY_PATH, APP_CONFIG_PATH);
 	if (copied < 0) {
@@ -553,6 +554,11 @@ static int app_config_load_impl(void)
         printf("Invalid Histogram percentile combination; keeping previous Histogram parameters\n");
         loaded_config.histogram_p1_p99 = g_app_config.histogram_p1_p99;
     }
+    if (agc_weighted_validate_params(&loaded_config.weighted) != 0) {
+        printf("Invalid Weighted band percentile combination; keeping previous band bounds\n");
+        loaded_config.weighted.band_low_percentile = g_app_config.weighted.band_low_percentile;
+        loaded_config.weighted.band_high_percentile = g_app_config.weighted.band_high_percentile;
+    }
     /* Validate related fields together, independent of CFG key order. */
     if (raw_temporal_denoise_validate(&loaded_config.raw_temporal) != 0) {
         printf("Invalid RAW denoise parameter combination; keeping previous RAW settings\n");
@@ -600,10 +606,14 @@ static int app_config_get_int_impl(const char *key, int *value)
     if (strcmp(key, "agc_weighted_fast_optimize_strength_percent") == 0) {
         *value = (int)g_app_config.weighted.fast_optimize_strength_percent; return 0;
     }
+    if (!strcmp(key, "agc_weighted_band_low_percentile")) {
+        *value = (int)g_app_config.weighted.band_low_percentile; return 0;
+    }
+    if (!strcmp(key, "agc_weighted_band_high_percentile")) {
+        *value = (int)g_app_config.weighted.band_high_percentile; return 0;
+    }
     if (strcmp(key, "fps") == 0) {
 		*value = (int)g_app_config.fps;
-	} else if (strcmp(key, "sensor_fps") == 0) {
-		*value = (int)g_app_config.sensor_fps;
 	} else if (strcmp(key, "output_mode") == 0) {
 		*value = (int)g_app_config.output_mode;
 	} else if (strcmp(key, "liveview_mirror") == 0) {
@@ -671,6 +681,12 @@ static int app_config_update_text_impl(const char *key, const char *value_text)
     if (cfg_histogram_index(key) >= 0 &&
         agc_histogram_p1_p99_validate_params(&g_app_config.histogram_p1_p99) != 0) {
         printf("Histogram requires low percentile < high percentile\n");
+        g_app_config = old_config;
+        return -1;
+    }
+    if (strncmp(key, "agc_weighted_", 13) == 0 &&
+        agc_weighted_validate_params(&g_app_config.weighted) != 0) {
+        printf("Weighted band requires low percentile < high percentile\n");
         g_app_config = old_config;
         return -1;
     }
@@ -787,7 +803,6 @@ static int app_config_show_file(void)
 
 	printf("6. %-31s = %d (%s)\n", "pseudo_color_mode",
 	       view.pseudo_color_mode, pseudo_mode_name(view.pseudo_color_mode));
-	printf("7. %-31s = %u fps (0 = pacing off)\n", "sensor_fps", view.sensor_fps);
 	printf("\n[BPR]\n");
 	printf("1. %-31s = %d (%s)\n", "bpr_correction",
 	       view.bpr_correction,
@@ -933,16 +948,15 @@ static int app_config_liveview_menu_run(void)
 		printf("2. Startup skip frames\n");
 		printf("3. Runtime skip frames (after FPS selection)\n");
 		printf("4. Output mode (UVC / RTSP)\n");
-		printf("5. Sensor source FPS (0 = pacing off)\n");
 		printf("0. Back\n");
 		printf("----------------------------------------\n");
-		printf("runtime: output=%s, fps=%u, sensor_fps=%u, startup skip=%u, runtime skip=%u\n",
+		printf("runtime: output=%s, fps=%u, startup skip=%u, runtime skip=%u\n",
 		       app_config_output_mode_name(liveview_get_output_mode()),
-		       liveview_get_fps(), liveview_get_sensor_fps(), liveview_get_startup_skip_frames(),
+		       liveview_get_fps(), liveview_get_startup_skip_frames(),
 		       liveview_get_runtime_skip_frames());
-		printf("pending CFG: output=%s, fps=%u, sensor_fps=%u, startup skip=%u, runtime skip=%u\n",
+		printf("pending CFG: output=%s, fps=%u, startup skip=%u, runtime skip=%u\n",
 		       app_config_output_mode_name(view.output_mode),
-		       view.fps, view.sensor_fps, view.startup_skip_frames,
+		       view.fps, view.startup_skip_frames,
 		       view.runtime_skip_frames);
 		option = app_config_read_option();
 		switch (option) {
@@ -964,10 +978,6 @@ static int app_config_liveview_menu_run(void)
 			break;
 		case 4:
 			ret = app_config_prompt_output_mode();
-			break;
-		case 5:
-			ret = app_config_prompt_int("Sensor source FPS", "sensor_fps",
-				(int)view.sensor_fps, 0, LIVEVIEW_MAX_SENSOR_FPS, "");
 			break;
 		case 0:
 		case -1:
@@ -1252,7 +1262,9 @@ static int app_config_weighted_menu_run(void)
 {
     static const char *keys[] = {"agc_weighted_enable", "agc_weighted_clip_limit",
         "agc_weighted_gain_limit", "agc_weighted_gain_limit_low", "agc_weighted_gain_limit_high_span_dn",
-        "agc_weighted_fast_optimize_enable", "agc_weighted_fast_optimize_strength_percent"};
+        "agc_weighted_fast_optimize_enable", "agc_weighted_fast_optimize_strength_percent",
+        "agc_weighted_band_weight", "agc_weighted_band_low_percentile",
+        "agc_weighted_band_high_percentile"};
     int option, ret = 0;
     for (;;) {
         APP_CONFIG_VALUES view=cfg_snapshot();
@@ -1271,11 +1283,14 @@ static int app_config_weighted_menu_run(void)
         printf("5. Gain Limit High Span (0 fixed High, 1..4095 RAW12 DN)\n");
         printf("6. Fast Optimize on/off\n");
         printf("7. Fast Optimize Strength (0..200%%)\n");
+        printf("8. CDF Band Weight (%.1f; 1.0 off, 1.1..4.0)\n", view.weighted.band_weight_tenths / 10.0);
+        printf("9. CDF Band Low Percentile (P%u)\n", view.weighted.band_low_percentile);
+        printf("10. CDF Band High Percentile (P%u)\n", view.weighted.band_high_percentile);
         printf("0. Back\nFixed: 1024 bins, redistribution on; LUT/Gain Smooth previous=90%%.\n");
         option = app_config_read_option();
         if (option == 0 || option == -1) return ret;
         if (option == MENU_OPTION_REFRESH) continue;
-        if (option < 1 || option > 7) { printf("Invalid option\n"); continue; }
+        if (option < 1 || (unsigned)option > sizeof(keys)/sizeof(keys[0])) { printf("Invalid option\n"); continue; }
         if (option == 1 || option == 6) {
             ret = app_config_prompt_bool(option == 1 ? "Weighted Mapping" : "Fast Optimize",
                 keys[option - 1], option == 1 ? view.agc_weighted_enable :
@@ -1538,7 +1553,6 @@ static int app_config_save_impl(void)
 	fprintf(fp, "# Tiffany thermal user settings\n");
 
 	fprintf(fp, "fps=%u\n", g_app_config.fps);
-	fprintf(fp, "sensor_fps=%u\n", g_app_config.sensor_fps);
 	fprintf(fp, "output_mode=%u\n", g_app_config.output_mode);
 	fprintf(fp, "liveview_mirror=%d\n", g_app_config.liveview_mirror);
 	fprintf(fp, "pseudo_color_mode=%d\n", g_app_config.pseudo_color_mode);
@@ -1576,6 +1590,9 @@ static int app_config_save_impl(void)
     fprintf(fp, "agc_weighted_gain_limit_high_span_dn=%u\n", g_app_config.weighted.gain_limit_high_span_dn);
     fprintf(fp, "agc_weighted_fast_optimize_enable=%u\n", g_app_config.weighted.fast_optimize_enable);
     fprintf(fp, "agc_weighted_fast_optimize_strength_percent=%u\n", g_app_config.weighted.fast_optimize_strength_percent);
+    fprintf(fp, "agc_weighted_band_weight=%.1f\n", g_app_config.weighted.band_weight_tenths / 10.0);
+    fprintf(fp, "agc_weighted_band_low_percentile=%u\n", g_app_config.weighted.band_low_percentile);
+    fprintf(fp, "agc_weighted_band_high_percentile=%u\n", g_app_config.weighted.band_high_percentile);
     for (unsigned int i = 0; i < RAW_CFG_COUNT; ++i) {
         fprintf(fp, "%s=%u\n", raw_items[i].key,
             *cfg_raw_value(&g_app_config.raw_temporal, i));
@@ -1664,7 +1681,6 @@ static const APP_CONFIG_SETTING config_settings[] = {
     {"liveview_mirror","Display","restart",0,1,1},
     {"pseudo_color_mode","Display","frame",0,3,1},
     {"fps","Liveview","restart",1,LIVEVIEW_MAX_UVC_FPS,1},
-    {"sensor_fps","Liveview","restart",0,LIVEVIEW_MAX_SENSOR_FPS,1},
     {"startup_skip_frames","Liveview","restart",0,2147483647,1},
     {"runtime_skip_frames","Liveview","frame",0,2147483647,1},
     {"nuc_correction","NUC","immediate",0,1,1},
@@ -1689,6 +1705,9 @@ static const APP_CONFIG_SETTING config_settings[] = {
     {"agc_weighted_gain_limit_high_span_dn","Weighted","frame",0,4095,1},
     {"agc_weighted_fast_optimize_enable","Weighted","frame",0,1,1},
     {"agc_weighted_fast_optimize_strength_percent","Weighted","frame",0,200,1},
+    {"agc_weighted_band_weight","Weighted","frame",1,4,0.1},
+    {"agc_weighted_band_low_percentile","Weighted","frame",0,99,1},
+    {"agc_weighted_band_high_percentile","Weighted","frame",1,100,1},
     {"raw_temporal_denoise_spatial_enable","Denoise","frame",0,1,1},
     {"raw_temporal_denoise_spatial_kernel_size","Denoise","frame",3,9,1},
     {RAW_LEGACY_ENABLE_KEY,"Denoise","frame",0,1,1},
@@ -1713,6 +1732,7 @@ static int cfg_get_text_locked(const char *key,char *out,size_t capacity)
     if (!strcmp(key,"agc_weighted_clip_limit")) snprintf(out,capacity,"%.1f",g_app_config.weighted.clip_tenths/10.0);
     else if (!strcmp(key,"agc_weighted_gain_limit")) snprintf(out,capacity,"%.1f",g_app_config.weighted.gain_limit_tenths/10.0);
     else if (!strcmp(key,"agc_weighted_gain_limit_low")) snprintf(out,capacity,"%.1f",g_app_config.weighted.gain_limit_low_tenths/10.0);
+    else if (!strcmp(key,"agc_weighted_band_weight")) snprintf(out,capacity,"%.1f",g_app_config.weighted.band_weight_tenths/10.0);
     else { if (app_config_get_int_impl(key,&value)) return -1; snprintf(out,capacity,"%d",value); }
     return 0;
 }

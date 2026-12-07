@@ -1,11 +1,29 @@
 /* Application vocabulary. CFG keys and runtime entry points remain unchanged. */
 #include "application_command.h"
+#include "../../Driver/I2C/i2c.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+int parse_gsk_hex(const char *text, uint16_t *value)
+{
+    if (text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
+        text += 2;
+
+    size_t digits = strspn(text, "0123456789abcdefABCDEF");
+    if (!digits || digits > 4 || text[digits])
+        return -1;
+
+    unsigned long parsed = strtoul(text, NULL, 16);
+    if (parsed > ATTO_GSK_MAX)
+        return -1;
+
+    *value = (uint16_t)parsed;
+    return 0;
+}
 
 const VCOM_APP_SETTING vcom_app_settings[] = {
     {"liveview", "fps", "fps"},
-    {"liveview", "sensor_fps", "sensor_fps"},
     {"liveview", "output_mode", "output_mode"},
     {"liveview", "mirror", "liveview_mirror"},
     {"liveview", "pseudo_color_mode", "pseudo_color_mode"},
@@ -18,6 +36,9 @@ const VCOM_APP_SETTING vcom_app_settings[] = {
     {"weighted_mapping", "gain_limit_high_span_dn", "agc_weighted_gain_limit_high_span_dn"},
     {"weighted_mapping", "fast_optimize_enable", "agc_weighted_fast_optimize_enable"},
     {"weighted_mapping", "fast_optimize_strength_percent", "agc_weighted_fast_optimize_strength_percent"},
+    {"weighted_mapping", "band_weight", "agc_weighted_band_weight"},
+    {"weighted_mapping", "band_low_percentile", "agc_weighted_band_low_percentile"},
+    {"weighted_mapping", "band_high_percentile", "agc_weighted_band_high_percentile"},
     {"percentile_linear", "enable", "agc_histogram_p1_p99_enable"},
     {"percentile_linear", "percentile_low", "agc_histogram_p1_p99_percentile_low"},
     {"percentile_linear", "percentile_high", "agc_histogram_p1_p99_percentile_high"},
@@ -154,5 +175,7 @@ void vcom_app_parse(char *body,VCOM_APP_COMMAND *out)
          !strcmp(out->module,"ffc") || !strcmp(out->module,"raw"))) out->kind=VCOM_APP_STATUS;
     else if (!writing && !strcmp(out->parameter,"temperature") && !strcmp(out->module,"sensor")) out->kind=VCOM_APP_SENSOR_TEMPERATURE;
     else if (!writing && !strcmp(out->parameter,"temperature") && !strcmp(out->module,"lens")) out->kind=VCOM_APP_LENS_TEMPERATURE;
+    else if (!strcmp(out->parameter,"gsk") && !strcmp(out->module,"sensor"))
+        out->kind=writing ? VCOM_APP_GSK_SET : VCOM_APP_GSK_GET;
     else out->error="UNKNOWN_PARAMETER";
 }
