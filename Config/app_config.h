@@ -16,6 +16,8 @@ const char *app_config_path(void);
 int app_config_install_file(const char *temporary);
 int app_config_load(void);
 int app_config_save(void);
+/* Returns -1 when the CFG does not request a startup GSK override. */
+int app_config_startup_gsk(void);
 int app_config_menu_run(void);
 int app_config_update_int(const char *key, int value);
 int app_config_get_int(const char *key, int *value);

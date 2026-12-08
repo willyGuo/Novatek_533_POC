@@ -121,6 +121,8 @@ SET 接受 `0x0000` 到 `0x03FF`。GET 讀取感測器，SET 寫入後回讀驗�
 
 輸入錯誤回覆 `INVALID_GSK_VALUE`。讀取失敗回覆 `SENSOR_GSK_READ_FAILED`，寫入或回讀驗證失敗回覆 `SENSOR_GSK_WRITE_FAILED`。UART 從主選單進入 **9. Lynred GSK**，按 `w` 後在 `0x` 提示後輸入 `016D`，按 `r` 讀取目前值。
 
+要在開機時套用固定值，在 `/mnt/userdata/tiffany_thermal.cfg` 填入 `sensor_gsk=0x016D`。支援 `0x0000`～`0x03FF`，預設 `off`，缺少欄位時也會略過寫入。可用 Toolkit 的 **Application CFG** 上傳，於下次開機或 **Restart Liveview** 時生效。SoC 在 Sensor 初始化後寫入並回讀，失敗會記錄結果並繼續啟動影像。Toolkit 和 UART 的即時 GSK Write 仍只調整目前的硬體值。
+
 ## 狀態
 
 | 指令 | 內容 |

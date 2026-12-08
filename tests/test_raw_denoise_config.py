@@ -77,6 +77,7 @@ int main(void) {
     RAW_TEMPORAL_DENOISE_PARAMS defaults = RAW_TEMPORAL_DENOISE_DEFAULTS, current;
     cfg_initialize_from_runtime();
     assert(app_config_load()==0);
+    assert(app_config_startup_gsk()==-1);
     assert(!memcmp(&g_app_config.raw_temporal, &defaults, sizeof(defaults)));
     assert(remove(APP_CONFIG_PATH)==0);
     const char legacy_profile[]="\xef\xbb\xbf" "fps=27\r\nsensor_fps=60\r\n";
@@ -89,8 +90,24 @@ int main(void) {
     assert(fread(migrated_profile,1,sizeof(migrated_profile),migrated)==sizeof(legacy_profile)-1);
     fclose(migrated);
     assert(!memcmp(migrated_profile,legacy_profile,sizeof(legacy_profile)-1));
+    assert(app_config_startup_gsk()==-1);
+    load_denoise_profile("fps=27\nsensor_gsk=0x016d\n");
+    assert(app_config_startup_gsk()==0x016D);
+    assert(app_config_set_remote("fps","28")==0);
+    assert(app_config_load()==0 && app_config_startup_gsk()==0x016D);
+    load_denoise_profile("sensor_gsk=0x0000\n");
+    assert(app_config_startup_gsk()==0);
+    load_denoise_profile("sensor_gsk=0x03FF\n");
+    assert(app_config_startup_gsk()==0x03FF);
+    load_denoise_profile("sensor_gsk=0x0400\n");
+    assert(app_config_startup_gsk()==-1);
+    load_denoise_profile("sensor_gsk=0x\n");
+    assert(app_config_startup_gsk()==-1);
+    load_denoise_profile("sensor_gsk=0x016D\n");
+    assert(app_config_startup_gsk()==0x016D);
     assert(host_tdc_sensor_enable && host_tdc_lens_enable);
     load_denoise_profile("fps=27\ntdc_correction=0\n");
+    assert(app_config_startup_gsk()==-1);
     assert(!host_tdc_sensor_enable && !host_tdc_lens_enable);
     load_denoise_profile("fps=27\ntdc_sensor_enable=1\ntdc_correction=0\n");
     assert(host_tdc_sensor_enable && !host_tdc_lens_enable);
@@ -375,7 +392,7 @@ def main():
         # Use the host filesystem without Linux-only directory/fsync operations.
         source = source.replace('#if defined(__LINUX)', '#if 0')
         a = source.index('static void cfg_initialize_from_runtime(void)')
-        b = source.index('static int cfg_parse_long', a)
+        b = source.index('static APP_CONFIG_VALUES cfg_snapshot(', a)
         source = source[:a] + '''static void cfg_initialize_from_runtime(void) {
             if (g_app_config.initialized) return;
             raw_temporal_denoise_get_params(&g_app_config.raw_temporal);

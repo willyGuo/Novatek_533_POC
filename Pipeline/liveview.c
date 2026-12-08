@@ -4082,6 +4082,33 @@ static void *yuv_statistics_thread(void *arg)
 	return 0;
 }
 
+static void liveview_apply_startup_gsk(void)
+{
+	uint16_t previous, actual;
+	int requested = app_config_startup_gsk();
+
+	if (RESOLUTION_SET != ATTO_640 || requested < 0)
+		return;
+	if (atto_gsk_read(&previous) != 0) {
+		printf("Startup GSK 0x%04X skipped: current value could not be read\n", (unsigned int)requested);
+		return;
+	}
+	if (atto_gsk_write((uint16_t)requested) == 0) {
+		printf("Startup GSK applied: 0x%04X\n", (unsigned int)requested);
+		return;
+	}
+	if (atto_gsk_write(previous) == 0) {
+		printf("Startup GSK 0x%04X failed; restored 0x%04X\n",
+		       (unsigned int)requested, (unsigned int)previous);
+	} else if (atto_gsk_read(&actual) == 0) {
+		printf("Startup GSK 0x%04X failed; restore of 0x%04X failed, readback 0x%04X\n",
+		       (unsigned int)requested, (unsigned int)previous, (unsigned int)actual);
+	} else {
+		printf("Startup GSK 0x%04X failed; restore of 0x%04X could not be verified\n",
+		       (unsigned int)requested, (unsigned int)previous);
+	}
+}
+
 static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 {
 	HD_RESULT ret = HD_OK;
@@ -4339,6 +4366,9 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 		goto exit;
 	}
 	ctx->cap_started = 1;
+
+	/* Sensor mode initialization sets GSK. Override it before RAW processing and startup FFC. */
+	liveview_apply_startup_gsk();
 
 	ret = hd_videoproc_start(stream[0].proc_path);
 	if (ret != HD_OK) {

@@ -24,6 +24,7 @@
 #include "../Correction/FFC/ffc.h"
 #include "../Correction/NUC/nuc.h"
 #include "../Correction/TDC/tdc.h"
+#include "../Driver/I2C/i2c.h"
 #include "../Enhancement/AGC/agc_histogram_p1_p99.h"
 #include "../Enhancement/AGC/agc_mode.h"
 #include "../Enhancement/AGC/agc_weighted.h"
@@ -38,6 +39,7 @@
 #define APP_CONFIG_PATH APP_CONFIG_DIR "/tiffany_thermal.cfg"
 #define APP_CONFIG_TEMP_PATH APP_CONFIG_PATH ".new"
 #define MENU_OPTION_REFRESH (-2)
+#define SENSOR_GSK_OFF (-1)
 
 typedef struct {
 	int initialized;
@@ -47,6 +49,7 @@ typedef struct {
 	int pseudo_color_mode;
 	unsigned int startup_skip_frames;
 	unsigned int runtime_skip_frames;
+	int sensor_gsk;
 	int nuc_correction;
 	int bpr_correction;
 	unsigned int bpr_threshold;
@@ -222,6 +225,7 @@ static void cfg_initialize_from_runtime(void)
 	}
 
 	memset(&g_app_config, 0, sizeof(g_app_config));
+	g_app_config.sensor_gsk = SENSOR_GSK_OFF;
 	g_app_config.fps = liveview_get_fps();
 	g_app_config.output_mode = liveview_get_output_mode();
 	g_app_config.liveview_mirror = liveview_get_mirror();
@@ -370,7 +374,15 @@ static int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char
         return 0;
     }
 
-    if (strcmp(key, "fps") == 0) {
+    if (strcmp(key, "sensor_gsk") == 0) {
+		config->sensor_gsk = SENSOR_GSK_OFF;
+		if (strcmp(value, "off") == 0)
+			return 0;
+		if (value[0] != '0' || (value[1] != 'x' && value[1] != 'X') ||
+		    cfg_parse_long(value, &int_value) != 0 || int_value < 0 || int_value > (long)ATTO_GSK_MAX)
+			return -1;
+		config->sensor_gsk = (int)int_value;
+	} else if (strcmp(key, "fps") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0 || int_value <= 0) return -1;
 		config->fps = (unsigned int)int_value;
 	} else if (strcmp(key, "output_mode") == 0) {
@@ -513,6 +525,7 @@ static int app_config_load_impl(void)
 	int lens_enable_loaded = 0;
 
 	cfg_initialize_from_runtime();
+	g_app_config.sensor_gsk = SENSOR_GSK_OFF;
 	loaded_config = g_app_config;
 
 	int copied = config_file_copy_if_missing(APP_CONFIG_LEGACY_PATH, APP_CONFIG_PATH);
@@ -589,8 +602,7 @@ static int app_config_load_impl(void)
 			}
 		}
 		if (store_ret < 0) {
-			printf("invalid cfg %s=%s, keep pending value\n",
-			       key, value);
+			printf("invalid cfg %s=%s\n", key, value);
 		}
 	}
 	fclose(fp);
@@ -1668,6 +1680,10 @@ static int app_config_save_impl(void)
 		g_app_config.startup_skip_frames);
 	fprintf(fp, "runtime_skip_frames=%u\n",
 		g_app_config.runtime_skip_frames);
+	if (g_app_config.sensor_gsk == SENSOR_GSK_OFF)
+		fprintf(fp, "sensor_gsk=off\n");
+	else
+		fprintf(fp, "sensor_gsk=0x%04X\n", (unsigned int)g_app_config.sensor_gsk);
 	fprintf(fp, "nuc_correction=%d\n", g_app_config.nuc_correction);
 	fprintf(fp, "bpr_correction=%d\n", g_app_config.bpr_correction);
 	fprintf(fp, "bpr_threshold=%u\n", g_app_config.bpr_threshold);
@@ -1775,6 +1791,7 @@ save_fail:
 
 int app_config_load(void) { int ret; cfg_lock(); ret=app_config_load_impl(); cfg_unlock(); return ret; }
 int app_config_save(void) { int ret; cfg_lock(); ret=app_config_save_impl(); cfg_unlock(); return ret; }
+int app_config_startup_gsk(void) { return cfg_snapshot().sensor_gsk; }
 int app_config_get_int(const char *key,int *value) { int ret; cfg_lock(); ret=app_config_get_int_impl(key,value); cfg_unlock(); return ret; }
 int app_config_update_text(const char *key,const char *value)
 {
