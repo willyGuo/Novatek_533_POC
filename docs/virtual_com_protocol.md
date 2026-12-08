@@ -4,8 +4,8 @@
 
 1. 使用 UVC output 模式啟動韌體；CDC 與 UVC 一起列舉，不需要先在 PC 開啟 UVC 視窗。
 2. 開啟 Toolkit 的 **Serial Terminal**，選擇 USB CDC COM，按 **Connect**。
-3. Toolkit 自動送 `HELLO` → `LIST system settings`／`GET system status`。Device Settings 依韌體回報的 schema 建立控制項；舊韌體使用相容格式。
-4. 選擇設定後按 **Write**。`GET`／`LIST` 是保存的 CFG 值；介面會提示立即、下一張 frame 或重啟才套用。`STATUS` 回傳部分目前 runtime 狀態。
+3. Toolkit 自動送 `HELLO` → `LIST system settings`／`GET system status`。Device Settings 依韌體回報的 schema 建立控制項。
+4. 選擇設定後按 **Write**。`GET`／`LIST` 是保存的 CFG 值；介面會提示立即、下一張 frame 或重啟才套用。`GET system status` 回傳部分目前 runtime 狀態。
 5. **RAW Capture to PC** 可選 Snapshot 階段，或選 Recording 階段與張數後開始。接收成功後使用既有 **Open Last Result Folder**。
 
 預設輸出：`Thermal_RAW_Results/virtual_com/<timestamp>/`。沿用 Toolkit 全域 output root，不另設 Serial Terminal 專用資料夾欄位。每次 snapshot／recording session 各用一個資料夾，同一次 snapshot 的多個階段放在一起。
@@ -32,11 +32,11 @@ RAW owner copies a valid frame → fixed RAM capture slot
 
 `Driver/CDC` 負責 USB、DMA/cache、接收執行緒與同步傳送。`Pipeline/command` 負責指令、封包與服務生命週期。RAW owner 不執行 USB 或磁碟寫入；只有來源仍有效時的 copy，最多一個 RAW job。單一快照預留四個 UINT16 RAM buffer，錄影共用 input copy buffer。
 
-命令 worker 不屬於 CDC RX thread，所以 `LIVEVIEW RESTART` 不會從 RX thread join 自己。PC 存檔 ACK 直接由 RX handler 處理，不排在 FFC 等較慢控制命令後面。TX frame 鎖保證 header／payload 不會被其他回覆插入；不同 frame 之間可以交錯傳送控制回覆。
+命令 worker 不屬於 CDC RX thread，所以 `EXEC liveview RESTART` 不會從 RX thread join 自己。PC 存檔 ACK 直接由 RX handler 處理，不排在 FFC 等較慢控制命令後面。TX frame 鎖保證 header／payload 不會被其他回覆插入；不同 frame 之間可以交錯傳送控制回覆。
 
 ## Application Command API 2
 
-完整新指令、44 項參數對照、個別溫度、runtime 控制與版本相容規則見 [Application Command API 2](application_command_api.md)。HELLO 回報 `command_api:2`，Sensor／Lens 各自回報溫度讀取能力。Binary Header 仍為版本 1。
+韌體使用 Application Command API 2，HELLO 回報 Sensor／Lens 各自的溫度讀取能力，封包使用 Framing v1。完整指令、46 項參數對照和操作說明見 [Application Command API 2](application_command_api.md)。
 
 ```text
 GET weighted_mapping clip_limit
@@ -49,7 +49,7 @@ EXEC firmware ENTER DFU
 LIST system modules
 ```
 
-## 相容層：既有 Application 指令
+## 指令格式
 
 Toolkit 傳送的一般 UTF-8 文字與協定指令都以 CRLF（`\r\n`）結束。SoC 收到完整 CRLF 才處理一行，即使 CR 和 LF 分在兩個 USB 接收區塊也能辨識。每行內容最多 1024 bytes。含單獨 CR、單獨 LF、NUL 或超長的資料會丟棄到下一個 CRLF。
 
@@ -57,32 +57,20 @@ Toolkit 傳送的一般 UTF-8 文字與協定指令都以 CRLF（`\r\n`）結束
 @<request_id> <COMMAND> [arguments]\r\n
 ```
 
-request_id 為非零 UINT32，由 PC 遞增；同時等待的要求最多 8 個。回覆的 header 帶相同 request_id。動作逾時不自動重送，先查 `STATUS` 確認，避免重複校正或擷取。
+request_id 為非零 UINT32，由 PC 遞增；同時等待的要求最多 8 個。回覆的 header 帶相同 request_id。動作逾時不自動重送，先查 `GET system status` 確認，避免重複校正或擷取。
 
 | 指令 | 行為 |
 |---|---|
-| `HELLO` | 協商 protocol=1、RAW 尺寸／位元格式、chunk、link_session 與能力。每次重新連線必做；重新握手使舊 RAW session 失效。 |
-| `LIST` | 回傳全部 44 個 CFG 的 key、group、保存值、min、max、step、apply。 |
-| `GET key` | 讀取一個保存的 CFG 值。 |
-| `SET key value` | 驗證、原子保存 CFG，再呼叫既有 runtime 控制入口；回覆正規化 value 與 apply。 |
-| `STATUS` | Liveview、FPS／output／mirror／pseudo／AGC／Gamma／FFC、NUC、`shutter`、擷取狀態與錄影計數。快門欄位回傳最後成功設定的 GPIO 輸出，值為 `open`、`closed` 或 `unknown`。 |
-| `NUC START` | 驗證並載入 DPC 表、暫停 FFC、開啟快門。 |
-| `NUC CAPTURE LOW\|HIGH` | 擷取並傳回一張未平均的 RAW。Toolkit 確認收到完整影像後回 ACK，533 隨後回覆本次要求已完成。 |
-| `NUC FINISH LOW\|HIGH` | Toolkit 收齊該溫點設定張數後送出。533 確認該溫點至少成功傳過一張 RAW，再切換到下一階段。 |
-| `NUC CANCEL` | 丟棄本次取樣，保留目前的 K/B 並恢復 FFC 排程。 |
-| `SNAPSHOT [all\|original\|corrected\|dns\|agc]` | 下一張正常處理 frame 擷取。省略階段等於 all，只傳所有可用階段。單獨指定不可用階段會拒絕。 |
-| `RECORD START original\|corrected\|dns\|agc count` | 單一階段、目標 1～1,000,000 張 PC 已確認的檔案。 |
-| `RECORD START original count BPR` | PC BPR 校正取樣。擷取期間暫時停用 ISP DPC，並於結束時恢復先前狀態。 |
-| `RECORD STOP` | 不再排入新 frame，完成正在傳送的一張。停止回覆是 accepted；最終 EVENT 顯示最後計數。 |
-| `FFC RUN` | 使用既有安全取樣流程執行一次 FFC。完成才回覆。 |
-| `FFC RUN RAW` | 執行 FFC 並保留用於平均的四組 Original 與 FFC 輸入 RAW。快門重新打開後傳回八個檔案。 |
-| `FFC SHADING` | 使用既有黑體／快門流程重做 shading correction；先對準充滿畫面的均勻黑體。完成才回覆。 |
-| `SHUTTER OPEN` / `SHUTTER CLOSE` | 手動快門；shutter calibration 進行中會拒絕。 |
-| `GAMMA 0` / `GAMMA 1` | 修改目前 ISP Gamma enable，runtime-only；重啟後重新採用 ISP CFG。 |
-| `LIVEVIEW RESTART` | 先回 accepted + reconnect_required，再重啟；USB 會中斷並重新列舉，須重連 COM。擷取中拒絕。 |
-| `FIRMWARE ENTER_DFU` | 回覆 accepted 後，要求 533 重啟進入 USB DFU。 |
-| `HELP` | 列出可用指令。 |
-| `@0 ACK transfer_id OK` / `ERROR` | PC RAW 完成／拒收通知，保留 request_id=0；不是一般命令回覆。 |
+| `HELLO` | 回報 `protocol:1`、RAW 尺寸與位元格式、`chunk`、`link_session` 及裝置能力。每次重新連線時重新握手，結束舊 RAW session。 |
+| `LIST system settings` | 回傳全部 46 個 CFG 及 Gamma／快門兩個 runtime 設定，共 48 項。 |
+| `GET <module> <parameter>` | 讀取設定或狀態。 |
+| `SET <module> <parameter> <value>` | 驗證、保存 CFG 或套用 runtime 控制，回覆 value、apply 與 persistent。 |
+| `EXEC <module> <operation> [arguments...]` | 直接執行 RAW 擷取、NUC、TDC、FFC、Liveview restart 或 DFU。完整名稱與參數見 [API 2 指令表](application_command_api.md)。 |
+| `LIST <module> commands` / `LIST <module> settings` | 列出該模組的指令或設定；system 代表全部模組。 |
+| `FILE ...` | CFG／校正表上下載，見下節檔案傳輸格式。 |
+| `@0 ACK transfer_id OK` / `ERROR` / `RETRY` | PC RAW 完成／拒收／重傳通知，保留 request_id=0；不是一般命令回覆。 |
+
+韌體沒有舊版 Application 指令入口，也不將 API 2 轉換成舊指令。舊版指令會回覆 `ok:false`。
 
 Snapshot 與 Recording 開始前共用 RAW 階段檢查。指定 `agc` 時需要 Histogram 或 Weighted Mapping 正在生效，否則回 `RAW_AGC_DISABLED`。指定 `dns` 時需要啟用 RAW denoise，否則回 `RAW_DENOISE_DISABLED`。Original 與 Corrected 可在 AGC／降噪關閉時擷取。
 
@@ -90,20 +78,34 @@ Snapshot 與 Recording 開始前共用 RAW 階段檢查。指定 `agc` 時需要
 
 ```text
 @1 HELLO
-@2 LIST
-@3 SET agc_weighted_enable 1
-@4 SET agc_weighted_clip_limit 2.3
-@5 SET raw_temporal_denoise_spatial_enable 1
-@6 SNAPSHOT all
-@7 RECORD START corrected 30
-@8 RECORD STOP
+@2 LIST system settings
+@3 SET weighted_mapping enable 1
+@4 SET weighted_mapping clip_limit 2.3
+@5 SET spatial_mean enable 1
+@6 EXEC raw SNAPSHOT all
+@7 EXEC raw RECORD corrected 30
+@8 EXEC raw STOP
 ```
 
 一般文字，例如 `hello`，維持 `[CDC Echo] hello` 測試用途。正式回覆、事件及 RAW 全部使用以下 binary frame，不能用純文字終端直接解碼 RAW。
 
-UART 提供 Bright/Dark BPR 和 TDC 校正。切換 output_mode=RTSP 並重啟後需要 UART 切回 UVC，才能重新使用 CDC。
+UART 提供 Bright/Dark BPR，以及 TDC 校正指引、重載和讀溫。切換 output_mode=RTSP 並重啟後需要 UART 切回 UVC，才能重新使用 CDC。
 
 ## NUC 兩點校正
+
+以下範例每個溫點取一張；每條指令以 CRLF 結尾。要平均 N 張時，重複送出該溫點的 CAPTURE 共 N 次，每次使用新的 request_id，並完成 RAW ACK 與成功回覆後才繼續。
+
+```text
+@1 HELLO
+@2 EXEC nuc START
+@3 EXEC nuc CAPTURE LOW
+@4 EXEC nuc FINISH LOW
+@5 EXEC nuc CAPTURE HIGH
+@6 EXEC nuc FINISH HIGH
+@7 GET nuc status
+```
+
+START／CANCEL 不帶參數；CAPTURE／FINISH 只接受 LOW 或 HIGH，不帶溫度或張數。`EXEC nuc CANCEL` 可取消未完成的校正。FINISH HIGH 後仍需由 PC 計算 K/B，再執行 FILE BEGIN nuc_kb／DATA／END，成功載入後才完成整次校正。
 
 韌體在 `HELLO` 回傳 `nuc_raw_calibration:true`。Toolkit 的 **Calibrate NUC** 子視窗提供 **Average Frames per Point**，範圍 1～64，預設 4。按 **Start Calibration** 後，Toolkit 保存畫面上的張數供本次低溫和高溫擷取使用，533 驗證並載入 DPC 表。無法載入時回覆 `NUC_DPC_REQUIRED`，請先執行 **Calibrate BPR** 或上傳有效 DPC 表。
 
@@ -118,6 +120,13 @@ UART 提供 Bright/Dark BPR 和 TDC 校正。切換 output_mode=RTSP 並重啟�
 BPR 擷取開始前會暫停 ISP DPC，並丟棄管線內尚未更新的影像。擷取期間會暫緩 FFC，避免在 DPC 停用時更新補償表。每組擷取完成、停止或失敗時，恢復先前 ISP DPC 狀態。若快門關閉或 ISP DPC 無法停用，裝置分別回覆 `BPR_SHUTTER_CLOSED` 或 `BPR_DPC_BYPASS_FAILED`。
 
 Toolkit 取 Low 第一張作為 Temperature A、High 第一張作為 Temperature B、Low 全部 12 張供 NETD，執行現有 Bad pixel calibration。成功輸出的 `dpc_table.bin` 會由既有 File Transfer 上傳。存檔後會重新載入 DPC 並保留 BPR 開關狀態。
+
+### TDC 兩點校正
+
+Toolkit 在每個溫點重複 `EXEC tdc CAPTURE` 取 4 張 Original RAW。封包標示 `kind:"tdc"`、`stage:"original"`，
+RAW 校驗後回 ACK，成功指令回覆帶有該張的 `sensor_c` 和 `lens_c`。Toolkit 平均影像及對應溫度，
+以 Sensor 或 Lens 實測溫差計算每個像素的 DN/°C。使用 `tdc_sensor` 或 `tdc_lens` 分開上傳係數。
+SoC 驗證 CRC、長度和係數後保存。Liveview 運行中，有一張有效表就立即套用該元件的補償，兩張表齊全時則合併補償。
 
 ## 韌體更新
 
@@ -137,6 +146,8 @@ Toolkit 等原本的 COM 消失且偵測到單一 USB DFU 裝置（`VID:PID 07b4
 | `isp_cfg` | `/mnt/userdata/isp_atto640_0.cfg` |
 | `dpc` | `/mnt/userdata/thermal_op/dpc_table.bin` |
 | `nuc_kb` | `/mnt/userdata/thermal_op/K.bin` 與 `/mnt/userdata/thermal_op/B.bin` |
+| `tdc_sensor` | `/mnt/userdata/thermal_op/DCC_value.bin` |
+| `tdc_lens` | `/mnt/userdata/thermal_op/LC_value.bin` |
 | `ffc_shading` | `/mnt/userdata/thermal_op/ffc_shading.bin` |
 
 CFG 最多 2 MiB。DPC 必須是 16,384 bytes 的 Novatek SIE 表，韌體會檢查列標記、座標順序與結尾。兩種檔案都會驗證長度與 CRC32，再以同目錄暫存檔原樣替換，原檔保留為 `.bak`。PC 收到完成回覆後顯示 **Saved**。
@@ -151,7 +162,7 @@ FFC Shading 檔共 614,432 bytes。Toolkit 與 533 會驗證 32-byte header、NT
 |---|---|
 | `FILE BEGIN type size crc32` | 指定表中的檔案類型、位元組數及十進位 IEEE CRC32。回傳 `upload_id`、`chunk` 與目的 `path`。K/B 的 `path` 為保存目錄。 |
 | `FILE DATA upload_id sequence hex` | 每段最多 256 原始位元組，以十六進位編碼。序號從 0 開始，逐段等待 `received`、`next_sequence`。 |
-| `FILE END upload_id` | 校驗並存檔後回傳 `completed`、路徑、`bytes`、`crc32` 與 `apply`。CFG 回傳 `cfg_upload` 與 `restart`。校正表回傳 `dpc_upload`、`nuc_kb_upload` 或 `ffc_shading_upload`，`apply` 為 `loaded`（已載入）、`next_liveview`（下次啟動載入）或 `reload_failed`（已存檔，載入時發生錯誤）。 |
+| `FILE END upload_id` | 校驗並存檔後回傳 `completed`、路徑、`bytes`、`crc32` 與 `apply`。CFG 回傳 `cfg_upload` 與 `restart`。校正表回傳 `dpc_upload`、`nuc_kb_upload`、`ffc_shading_upload` 或 `tdc_table_upload`，`apply` 為 `loaded`（已載入）、`next_liveview`（下次啟動載入）或 `reload_failed`（已存檔，載入時發生錯誤）。 |
 | `FILE ABORT upload_id` | 放棄本次暫存檔。 |
 
 上傳與 RAW 擷取互斥。擷取中會拒絕 `FILE BEGIN`。上傳建立後，停止、連線世代變更或閒置 30 秒會清理暫存檔。若 `FILE END` 已送出但 PC 未收到確認，重連後先確認狀態再重送。
@@ -210,9 +221,9 @@ SoC 只在收到 RAW_END 之後的有效 ACK OK 才計數。提前 OK 會被忽�
 
 HELLO 回覆包含 `record_crc_retry:true` 時，由 Toolkit 啟動的一般錄影可在目前影格的 RAW_DATA 或 RAW_END payload CRC 錯誤時回覆 `@0 ACK <transfer_id> RETRY`。Toolkit 會先清除該張的 `.raw.part`。533 中止該 transfer，使用新的 `transfer_id` 重送同一張 RAW，保留原本的 capture session、影格編號與檔名。每張最多重送一次。其他錯誤使用 ACK ERROR。收到停止指令、斷線或重送失敗時，結束本次擷取。
 
-HELLO 回覆包含 `snapshot_crc_retry:true` 時，由 Toolkit 啟動的 `SNAPSHOT` 也可使用同一套 ACK RETRY。每個 RAW 階段最多重送一次，已成功寫入的階段會保留。
+HELLO 回覆包含 `snapshot_crc_retry:true` 時，由 Toolkit 啟動的 `EXEC raw SNAPSHOT` 也可使用同一套 ACK RETRY。每個 RAW 階段最多重送一次，已成功寫入的階段會保留。
 
-FFC 到期時會先完成正在傳送的錄影 RAW，再執行快門校正。校正期間保留同一筆錄影的計數，校正完成後繼續擷取。Toolkit 在收到 `STATUS` 的 `shutter_calibrating:true` 且目前沒有 RAW 傳輸時顯示暫停狀態。USB 寫入失敗、PC 拒收、存檔 ACK 逾時與校正失敗會記錄各自的停止原因，未完成的 RAW 會從 PC 暫存清除。
+FFC 到期時會先完成正在傳送的錄影 RAW，再執行快門校正。校正期間保留同一筆錄影的計數，校正完成後繼續擷取。Toolkit 在收到 `GET system status` 的 `shutter_calibrating:true` 且目前沒有 RAW 傳輸時顯示暫停狀態。USB 寫入失敗、PC 拒收、存檔 ACK 逾時與校正失敗會記錄各自的停止原因，未完成的 RAW 會從 PC 暫存清除。
 
 ## CFG 套用方式
 
@@ -240,8 +251,11 @@ Histogram 與 Weighted enable 互斥；SET 後重新 LIST 取得連動的新值�
 | `ffc_correction` | FFC | 0..1 / 1 | immediate |
 | `ffc_startup_enable` | FFC | 0..1 / 1 | next_start |
 | `ffc_shading_enable` | FFC | 0..1 / 1 | frame |
-| `tdc_correction` | TDC | 0..1 / 1 | restart |
+| `tdc_sensor_enable` | TDC | 0..1 / 1 | immediate |
+| `tdc_lens_enable` | TDC | 0..1 / 1 | immediate |
 | `tdc_interval_sec` | TDC | 1..2147483647 / 1 | restart |
+| `tdc_sensor_reference_temperature_c` | TDC | −40.0..125.0 °C / 0.1 | immediate |
+| `tdc_lens_reference_temperature_c` | TDC | −40.0..125.0 °C / 0.1 | immediate |
 | `agc_histogram_p1_p99_enable` | AGC | 0..1 / 1 | frame |
 | `agc_histogram_p1_p99_temporal_previous_percent` | Histogram | 0..99 / 1 | frame |
 | `agc_histogram_p1_p99_percentile_low` | Histogram | 0..99 / 1 | frame |
@@ -274,7 +288,7 @@ Histogram 與 Weighted enable 互斥；SET 後重新 LIST 取得連動的新值�
 
 - `python tests/test_virtual_com.py`：實際 C service 的指令分流、CRC/chunk、PC ACK、早期 NACK、提前／缺少 ACK、斷線、舊 session、停止取消；另用 Python struct/zlib 驗證完整 614400-byte RAW。
 - `python tests/test_virtual_com_capture.py`：實際背景 writer thread、copy buffer、busy 跳幀、Stop 完成當前張、PC failure 不計數、四種階段。
-- `python tests/test_raw_denoise_config.py` 驗證 44 項 schema、CFG 保存與回復、數值和跨欄位限制。
+- `python tests/test_raw_denoise_config.py` 驗證 46 項 CFG 設定、保存與回復、數值和跨欄位限制。
 - `python tests/test_cfg_upload.py`：上傳位元組一致性、上一版備份、CRC／序號與暫存清理。Toolkit 有同名測試，涵蓋兩種 CFG、進度、取消與逾時。
 - Toolkit：`python -m unittest discover -s tests -p test_virtual_com.py -v` 與 `test_serial_terminal.py`，涵蓋 Qt fake COM、自動握手、設定、RAW 存檔與結果路徑、CRC、磁碟錯誤、重連 ACK 隔離。
 

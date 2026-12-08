@@ -1,66 +1,79 @@
 #include <limits.h>
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#if defined(__LINUX)
-#include <fcntl.h>
+#include <pthread.h>
+#ifdef __linux__
+#include <unistd.h>
 #endif
 #include "tdc.h"
-#include <inttypes.h>
+#include "tdc_diagnostic.h"
+#include "tdc_files.h"
+#include "../../Config/config_file.h"
+#include "../../Pipeline/liveview.h"
 #include "../../Device/SensorTemp/sensor_temp.h"
 #include "vendor_gfx.h"
 
-#define TDC_DIR "/mnt/userdata/thermal_op"
-#define TDC_FILE_DCC "/mnt/userdata/thermal_op/DCC_value.bin"
-#define TDC_FILE_LC "/mnt/userdata/thermal_op/LC_value.bin"
 
-#define TDC_REFERENCE_TEMPERATURE_C 25.0f
-#define TDC_CALIBRATION_FRAME_COUNT 4U
-#define TDC_MIN_TEMPERATURE_DELTA_C 0.1f
 #define TDC_DEFAULT_INTERVAL_SEC 60U
+#define TDC_CORRECTION_BANK_BYTES (2U * TDC_RAW_BYTES)
 #define MENU_OPTION_REFRESH (-2)
 
-typedef int (*TDC_READ_TEMPERATURE_CB)(float *temp_c);
+_Static_assert(sizeof(float) == 4, "TDC coefficient files contain float32 values");
 
 typedef struct {
-	HD_COMMON_MEM_VB_BLK DCC_K_blk;
-	UINTPTR DCC_K_pa;
-	UINTPTR DCC_K_va;
+	HD_COMMON_MEM_VB_BLK blk;
+	UINTPTR pa;
+	void *va;
+} TDC_BUFFER;
 
-	HD_COMMON_MEM_VB_BLK LC_K_blk;
-	UINTPTR LC_K_pa;
-	UINTPTR LC_K_va;
+static struct {
+	TDC_BUFFER sensor;
+	TDC_BUFFER lens;
+	TDC_BUFFER correction[2];
+	TDC_BUFFER scratch;
+} g_tdc;
 
-	HD_COMMON_MEM_VB_BLK TDC_PLUS_blk;
-	UINTPTR TDC_PLUS_pa;
-	UINTPTR TDC_PLUS_va;
+static const struct {
+	TDC_BUFFER *buffer;
+	UINT32 size;
+	int cpu_mapped;
+} tdc_allocations[] = {
+	{&g_tdc.sensor, TDC_TABLE_BYTES, 1},
+	{&g_tdc.lens, TDC_TABLE_BYTES, 1},
+	{&g_tdc.correction[0], TDC_CORRECTION_BANK_BYTES, 1},
+	{&g_tdc.correction[1], TDC_CORRECTION_BANK_BYTES, 1},
+	{&g_tdc.scratch, TDC_RAW_BYTES, 0},
+};
 
-	HD_COMMON_MEM_VB_BLK TDC_MINUS_blk;
-	UINTPTR TDC_MINUS_pa;
-	UINTPTR TDC_MINUS_va;
-
-	HD_COMMON_MEM_VB_BLK TDC_interval_blk;
-	UINTPTR TDC_interval_pa;
-	UINTPTR TDC_interval_va;
-
-} TDC_MEM;
-
-static TDC_MEM tdc_buffer[1];
-static TDC_IMAGE_LAYOUT g_tdc_layout;
-static TDC_CAPTURE_RAW_CB g_tdc_capture_raw;
-static int g_tdc_enabled;
+static unsigned g_tdc_active_components;
+static unsigned g_tdc_active_bank;
+static pthread_mutex_t g_tdc_update_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_tdc_update_cond = PTHREAD_COND_INITIALIZER;
+typedef struct {
+	int sensor_tenths;
+	int lens_tenths;
+	unsigned components;
+} TDC_SETTINGS;
+static TDC_SETTINGS g_tdc_requested_settings = {
+	TDC_DEFAULT_REFERENCE_TEMPERATURE_TENTHS, TDC_DEFAULT_REFERENCE_TEMPERATURE_TENTHS,
+	TDC_COMPONENT_SENSOR | TDC_COMPONENT_LENS
+};
+static TDC_SETTINGS g_tdc_applied_settings;
+static struct {
+	pthread_t thread;
+	enum { TDC_IDLE, TDC_QUEUED, TDC_BUILDING, TDC_READY } state;
+	int started;
+	int paused;
+	int stopping;
+	int settings_pending;
+	int ready_changes_dn;
+	unsigned ready_components;
+} g_tdc_update;
+static void *tdc_update_worker(void *unused);
 static UINT32 g_tdc_generation;
-static int (*g_tdc_calibration_state)(const char *, int);
-void tdc_bind_calibration_state_callback(int (*callback)(const char *, int))
-{
-    g_tdc_calibration_state = callback;
-}
 UINT32 tdc_correction_generation(void)
 {
     return __atomic_load_n(&g_tdc_generation, __ATOMIC_RELAXED);
@@ -68,97 +81,39 @@ UINT32 tdc_correction_generation(void)
 static int g_tdc_sensor_table_loaded;
 static int g_tdc_lens_table_loaded;
 static UINT32 g_tdc_interval_sec = TDC_DEFAULT_INTERVAL_SEC;
+static void tdc_print_diagnostic(void);
 
-static int tdc_sensor_calibrate(void);
-static int tdc_lens_calibrate(void);
-static int tdc_reload_table(void);
-
-static int tdc_validate_image_layout(void)
+static unsigned tdc_component_mask(int sensor, int lens)
 {
-	if (g_tdc_layout.raw_width == 0 || g_tdc_layout.raw_height == 0 ||
-	    g_tdc_layout.active_width == 0 ||
-	    g_tdc_layout.active_height == 0 ||
-	    g_tdc_layout.active_x >= g_tdc_layout.raw_width ||
-	    g_tdc_layout.active_y >= g_tdc_layout.raw_height ||
-	    g_tdc_layout.active_width >
-		g_tdc_layout.raw_width - g_tdc_layout.active_x ||
-	    g_tdc_layout.active_height >
-		g_tdc_layout.raw_height - g_tdc_layout.active_y ||
-	    (UINT64)g_tdc_layout.raw_width * g_tdc_layout.raw_height >
-		(UINT32_MAX / sizeof(float))) {
-		printf("TDC image layout is invalid\n");
+	return (sensor ? TDC_COMPONENT_SENSOR : 0U) | (lens ? TDC_COMPONENT_LENS : 0U);
+}
+
+static unsigned tdc_loaded_components(void)
+{
+	return tdc_component_mask(g_tdc_sensor_table_loaded, g_tdc_lens_table_loaded);
+}
+
+static int tdc_read_table_file(const char *path, float *table)
+{
+	FILE *fp = fopen(path, "rb");
+	if (!fp) {
+		printf("Open TDC table failed: %s\n", path);
+		return -1;
+	}
+	int exact = fread(table, 1, TDC_TABLE_BYTES, fp) == TDC_TABLE_BYTES &&
+	            fgetc(fp) == EOF && !ferror(fp);
+	if (fclose(fp) != 0 || !exact) {
+		printf("TDC table must contain exactly %u bytes: %s\n", TDC_TABLE_BYTES, path);
 		return -1;
 	}
 
-	return 0;
-}
-
-static UINT32 tdc_raw_pixel_count(void)
-{
-	return g_tdc_layout.raw_width * g_tdc_layout.raw_height;
-}
-
-static UINT32 tdc_slope_table_size(void)
-{
-	return tdc_raw_pixel_count() * sizeof(float);
-}
-
-static UINT32 tdc_correction_table_size(void)
-{
-	return tdc_raw_pixel_count() * sizeof(int16_t);
-}
-
-static int tdc_table_is_loaded(void)
-{
-	return g_tdc_sensor_table_loaded && g_tdc_lens_table_loaded;
-}
-
-static void tdc_disable_for_missing_table(void)
-{
-	g_tdc_enabled = 0;
-	printf("TDC table is incomplete, keep TDC off\n");
-}
-
-static int tdc_make_output_dir(void)
-{
-	if (mkdir(TDC_DIR, 0755) != 0 && access(TDC_DIR, F_OK) != 0) {
-		printf("create TDC table dir (%s) fail\n", TDC_DIR);
-		return -1;
+	/* A uint16 DN difference divided by the calibration minimum of 0.1 C. */
+	for (UINT32 i = 0; i < TDC_RAW_PIXELS; ++i) {
+		if (!isfinite(table[i]) || fabsf(table[i]) > 655350.0f) {
+			printf("Invalid TDC slope in %s at pixel %u\n", path, i);
+			return -1;
+		}
 	}
-
-	return 0;
-}
-
-static int tdc_read_table_file(const char *path, void *table, UINT32 size)
-{
-	FILE *fp;
-	struct stat file_stat;
-	UINT32 read_size;
-
-	if (stat(path, &file_stat) != 0) {
-		printf("TDC table file missing: %s\n", path);
-		return -1;
-	}
-	if ((UINT64)file_stat.st_size != size) {
-		printf("TDC table (%s) size error, size=%lld expect=%u\n",
-		       path, (long long)file_stat.st_size, size);
-		return -1;
-	}
-
-	fp = fopen(path, "rb");
-	if (fp == NULL) {
-		printf("open TDC table (%s) fail\n", path);
-		return -1;
-	}
-
-	read_size = (UINT32)fread(table, 1, size, fp);
-	fclose(fp);
-	if (read_size != size) {
-		printf("read TDC table (%s) size error, read=%u expect=%u\n",
-		       path, read_size, size);
-		return -1;
-	}
-
 	return 0;
 }
 
@@ -223,102 +178,49 @@ static int tdc_show_lens_temperature(void)
 
 int tdc_menu_run(void)
 {
-	int option;
-	int running = 1;
-	int ret = 0;
-
-	while (running) {
+	for (;;) {
 		printf("----------------------------------------\n");
 		printf("TDC menu\n");
-		printf("1. Sensor TDC Calibration\n");
-		printf("2. Lens TDC Calibration\n");
-		printf("3. Reload\n");
-		printf("4. Show Current Sensor Temperature\n");
-		printf("5. Show Current Lens Temperature\n");
+		printf("1. Calibrate TDC (Toolkit)\n");
+		printf("2. Reload TDC tables\n");
+		printf("3. Show Current Sensor Temperature\n");
+		printf("4. Show Current Lens Temperature\n");
+		printf("5. Run TDC GFX Diagnostic\n");
 		printf("0. Back\n");
-		printf("----------------------------------------\n");
+		liveview_control_lock();
 		printf("runtime: %s, Sensor table=%s, Lens table=%s, interval=%u sec\n",
-		       g_tdc_enabled ? "on" : "off",
+		       liveview_tdc_can_load_tables() && tdc_is_active() ? "on" : "off",
 		       g_tdc_sensor_table_loaded ? "loaded" : "not loaded",
 		       g_tdc_lens_table_loaded ? "loaded" : "not loaded",
 		       g_tdc_interval_sec);
-		printf("Settings: CFG Setting -> TDC setting\n");
+		liveview_control_unlock();
 
-		option = tdc_menu_read_option();
-        if (option >= 1 && option <= 3 && g_tdc_calibration_state &&
-            g_tdc_calibration_state("TDC", 1) != 0)
-            continue;
-		switch (option) {
+		switch (tdc_menu_read_option()) {
 		case 1:
-			ret = tdc_sensor_calibrate();
+			printf("Use Toolkit -> Serial Terminal -> Calibrate TDC\n");
 			break;
-
 		case 2:
-			ret = tdc_lens_calibrate();
+			printf("Reload TDC: %s\n", liveview_reload_tdc_tables() ? "failed" : "applied");
 			break;
-
-		case 3:
-			ret = tdc_reload_table();
-			break;
-
-		case 4:
-			ret = tdc_show_sensor_temperature();
-			break;
-
-		case 5:
-			ret = tdc_show_lens_temperature();
-			break;
-
+		case 3: tdc_show_sensor_temperature(); break;
+		case 4: tdc_show_lens_temperature(); break;
+		case 5: tdc_print_diagnostic(); break;
 		case 0:
-		case -1:
-			running = 0;
-			break;
-
-		case MENU_OPTION_REFRESH:
-			break;
-
-		default:
-			printf("Invalid option\n");
-			break;
+		case -1: return 0;
+		case MENU_OPTION_REFRESH: break;
+		default: printf("Invalid option\n"); break;
 		}
-        if (option >= 1 && option <= 3 && ret == 0 && tdc_table_is_loaded())
-            ret = tdc_update_correction_table();
-        if (option >= 1 && option <= 3 && g_tdc_calibration_state)
-            g_tdc_calibration_state("TDC", 0);
-
-	}
-
-	return ret;
-}
-
-void tdc_bind_runtime(const TDC_IMAGE_LAYOUT *layout)
-{
-	if (layout != NULL) {
-		g_tdc_layout = *layout;
-	} else {
-		memset(&g_tdc_layout, 0, sizeof(g_tdc_layout));
 	}
 }
 
-void tdc_bind_capture_callback(TDC_CAPTURE_RAW_CB capture_raw)
+static unsigned tdc_active_components(void)
 {
-	g_tdc_capture_raw = capture_raw;
+	return __atomic_load_n(&g_tdc_active_components, __ATOMIC_RELAXED);
 }
 
-void tdc_set_enabled(int enable)
+int tdc_is_active(void)
 {
-	if (enable && !tdc_table_is_loaded()) {
-		tdc_disable_for_missing_table();
-		return;
-	}
-
-	g_tdc_enabled = enable ? 1 : 0;
-	printf("TDC %s\n", g_tdc_enabled ? "on" : "off");
-}
-
-int tdc_is_enabled(void)
-{
-	return g_tdc_enabled && tdc_table_is_loaded();
+	return tdc_active_components() != 0;
 }
 
 void tdc_set_interval_sec(UINT32 interval_sec)
@@ -337,559 +239,110 @@ UINT32 tdc_get_interval_sec(void)
 	return g_tdc_interval_sec;
 }
 
-static int tdc_wait_for_temperature_point(const char *calibration_name,
-					   const char *point_name)
+static int tdc_same_reference(TDC_SETTINGS a, TDC_SETTINGS b)
 {
-	char buf[16];
-
-	printf("\n%s TDC %s point.\n", calibration_name, point_name);
-	printf("Keep the blackbody temperature fixed.\n");
-	printf("Keep the non-target temperature source stable.\n");
-	printf("Wait for the %s temperature to stabilize, then press Enter.\n",
-	       calibration_name);
-	printf(">> ");
-
-	return fgets(buf, sizeof(buf), stdin) == NULL ? -1 : 0;
+	return a.sensor_tenths == b.sensor_tenths && a.lens_tenths == b.lens_tenths;
 }
 
-static int tdc_capture_temperature_point(
-	const char *calibration_name,
-	const char *point_name,
-	TDC_READ_TEMPERATURE_CB read_temperature,
-	UINT16 *average_raw,
-	UINT16 *frame_raw,
-	UINT32 *raw_sum,
-	float *average_temp_c)
+static int tdc_same_settings(TDC_SETTINGS a, TDC_SETTINGS b)
 {
-	float temperature_sum = 0.0f;
-	UINT32 raw_pixel_count;
-	UINT32 frame;
-	UINT32 x;
-	UINT32 y;
-
-	if (tdc_validate_image_layout() != 0 ||
-	    tdc_wait_for_temperature_point(calibration_name, point_name) != 0) {
-		return -1;
-	}
-
-	raw_pixel_count = tdc_raw_pixel_count();
-	memset(raw_sum, 0, raw_pixel_count * sizeof(*raw_sum));
-
-	for (frame = 0; frame < TDC_CALIBRATION_FRAME_COUNT; frame++) {
-		float temp_c;
-
-		if (read_temperature(&temp_c) != 0) {
-			printf("read %s temperature fail at %s frame %u\n",
-			       calibration_name, point_name, frame + 1);
-			return -1;
-		}
-		if (g_tdc_capture_raw((UINTPTR)frame_raw, raw_pixel_count * sizeof(*frame_raw)) != 0) {
-			printf("capture %s TDC %s frame %u fail\n",
-			       calibration_name, point_name, frame + 1);
-			return -1;
-		}
-
-		temperature_sum += temp_c;
-		for (y = 0; y < g_tdc_layout.active_height; y++) {
-			UINT32 row = (g_tdc_layout.active_y + y) * g_tdc_layout.raw_width + g_tdc_layout.active_x;
-
-			for (x = 0; x < g_tdc_layout.active_width; x++) {
-				raw_sum[row + x] += frame_raw[row + x];
-			}
-		}
-
-		printf("%s TDC %s frame %u/%u, temperature=%.4f C\n",
-		       calibration_name, point_name, frame + 1,
-		       TDC_CALIBRATION_FRAME_COUNT, temp_c);
-	}
-
-	memset(average_raw, 0, raw_pixel_count * sizeof(*average_raw));
-	for (y = 0; y < g_tdc_layout.active_height; y++) {
-		UINT32 row = (g_tdc_layout.active_y + y) *
-			g_tdc_layout.raw_width + g_tdc_layout.active_x;
-
-		for (x = 0; x < g_tdc_layout.active_width; x++) {
-			average_raw[row + x] = (UINT16)(
-				(raw_sum[row + x] +
-				 TDC_CALIBRATION_FRAME_COUNT / 2U) /
-				TDC_CALIBRATION_FRAME_COUNT);
-		}
-	}
-	*average_temp_c =
-		temperature_sum / (float)TDC_CALIBRATION_FRAME_COUNT;
-
-	printf("%s TDC %s average temperature = %.4f C\n",
-	       calibration_name, point_name, *average_temp_c);
-	return 0;
+	return a.components == b.components && tdc_same_reference(a, b);
 }
 
-static int tdc_save_temperature_table(const char *calibration_name,
-				      const char *table_path,
-				      const float *temperature_k)
+void tdc_set_parameters(int sensor_enabled, int lens_enabled, int sensor_tenths, int lens_tenths)
 {
-	char temporary_path[128];
-	FILE *fp = NULL;
-	UINT32 slope_table_size = tdc_slope_table_size();
-	UINT32 write_size;
-	int saved_errno;
-
-	if (snprintf(temporary_path, sizeof(temporary_path), "%s.tmp",
-		     table_path) >= (int)sizeof(temporary_path)) {
-		printf("%s TDC table path is too long\n", calibration_name);
-		return -1;
+	TDC_SETTINGS settings = {sensor_tenths, lens_tenths, tdc_component_mask(sensor_enabled, lens_enabled)};
+	pthread_mutex_lock(&g_tdc_update_lock);
+	if (!tdc_same_settings(settings, g_tdc_requested_settings)) {
+		g_tdc_requested_settings = settings;
+		g_tdc_update.settings_pending = 1;
+		if (g_tdc_update.state == TDC_READY)
+			g_tdc_update.state = TDC_IDLE;
 	}
-	if (tdc_make_output_dir() != 0) {
-		return -1;
-	}
-
-	fp = fopen(temporary_path, "wb");
-	if (fp == NULL) {
-		printf("open %s TDC table (%s) fail\n",
-		       calibration_name, temporary_path);
-		return -1;
-	}
-
-	write_size = (UINT32)fwrite(temperature_k, 1,
-				    slope_table_size, fp);
-	if (write_size != slope_table_size || ferror(fp)) {
-		printf("write %s TDC table size error, write=%u expect=%u\n",
-		       calibration_name, write_size,
-		       slope_table_size);
-		goto fail;
-	}
-	if (fflush(fp) != 0) {
-		printf("flush %s TDC table fail: %s\n",
-		       calibration_name, strerror(errno));
-		goto fail;
-	}
-#if defined(__LINUX)
-	if (fsync(fileno(fp)) != 0) {
-		printf("sync %s TDC table fail: %s\n",
-		       calibration_name, strerror(errno));
-		goto fail;
-	}
-#endif
-	if (fclose(fp) != 0) {
-		fp = NULL;
-		printf("close %s TDC table fail: %s\n",
-		       calibration_name, strerror(errno));
-		goto fail;
-	}
-	fp = NULL;
-	if (rename(temporary_path, table_path) != 0) {
-		printf("replace %s TDC table (%s) fail: %s\n",
-		       calibration_name, table_path, strerror(errno));
-		goto fail;
-	}
-
-#if defined(__LINUX)
-	{
-		int dir_fd = open(TDC_DIR, O_RDONLY);
-
-		if (dir_fd < 0) {
-			printf("warning: open TDC table directory fail: %s\n",
-			       strerror(errno));
-		} else {
-			if (fsync(dir_fd) != 0) {
-				printf("warning: sync TDC table directory fail: %s\n",
-				       strerror(errno));
-			}
-			close(dir_fd);
-		}
-	}
-#endif
-
-	return 0;
-
-fail:
-	saved_errno = errno;
-	if (fp != NULL) {
-		fclose(fp);
-	}
-	if (remove(temporary_path) != 0 && errno != ENOENT) {
-		printf("remove incomplete %s TDC table fail: %s\n",
-		       calibration_name, strerror(errno));
-	}
-	errno = saved_errno;
-	return -1;
+	pthread_mutex_unlock(&g_tdc_update_lock);
 }
 
-static int tdc_temperature_calibrate(
-	const char *calibration_name,
-	TDC_READ_TEMPERATURE_CB read_temperature,
-	const char *table_path,
-	UINTPTR table_va,
-	int *table_loaded)
+int tdc_get_correction_status(float *sensor, float *lens, unsigned *active_components)
 {
-	UINT16 *low_average = NULL;
-	UINT16 *high_average = NULL;
-	UINT16 *frame_raw = NULL;
-	UINT32 *raw_sum = NULL;
-	float *temperature_k;
-	float low_temp_c;
-	float high_temp_c;
-	float temperature_delta_c;
-	UINT32 raw_pixel_count;
-	UINT32 slope_table_size;
-	UINT32 x;
-	UINT32 y;
-	int ret = -1;
-
-	if (tdc_validate_image_layout() != 0) {
-		return -1;
-	}
-	if (table_va == 0) {
-		printf("%s TDC buffer is not ready; start liveview first\n",
-		       calibration_name);
-		return -1;
-	}
-	if (g_tdc_capture_raw == NULL) {
-		printf("%s TDC capture is not ready; start liveview first\n",
-		       calibration_name);
-		return -1;
-	}
-
-	raw_pixel_count = tdc_raw_pixel_count();
-	slope_table_size = tdc_slope_table_size();
-	low_average = (UINT16 *)malloc(raw_pixel_count * sizeof(*low_average));
-	high_average = (UINT16 *)malloc(raw_pixel_count * sizeof(*high_average));
-	frame_raw = (UINT16 *)malloc(raw_pixel_count * sizeof(*frame_raw));
-	raw_sum = (UINT32 *)malloc(raw_pixel_count * sizeof(*raw_sum));
-	if (low_average == NULL || high_average == NULL ||
-	    frame_raw == NULL || raw_sum == NULL) {
-		printf("%s TDC calibration malloc fail\n", calibration_name);
-		goto exit;
-	}
-
-	if (tdc_capture_temperature_point(
-		    calibration_name, "low", read_temperature,
-		    low_average, frame_raw, raw_sum, &low_temp_c) != 0) {
-		goto exit;
-	}
-	if (tdc_capture_temperature_point(
-		    calibration_name, "high", read_temperature,
-		    high_average, frame_raw, raw_sum, &high_temp_c) != 0) {
-		goto exit;
-	}
-
-	temperature_delta_c = high_temp_c - low_temp_c;
-	if (fabsf(temperature_delta_c) < TDC_MIN_TEMPERATURE_DELTA_C) {
-		printf("%s TDC temperature delta is too small: %.4f C\n",
-		       calibration_name, temperature_delta_c);
-		goto exit;
-	}
-
-	/*
-	 * raw_sum is no longer needed as an integer accumulator. Reuse its
-	 * storage for the per-pixel TDC slope in ADC/degree C.
-	 */
-	temperature_k = (float *)raw_sum;
-	memset(temperature_k, 0, slope_table_size);
-	for (y = 0; y < g_tdc_layout.active_height; y++) {
-		UINT32 row = (g_tdc_layout.active_y + y) *
-			g_tdc_layout.raw_width + g_tdc_layout.active_x;
-
-		for (x = 0; x < g_tdc_layout.active_width; x++) {
-			UINT32 pixel = row + x;
-
-			temperature_k[pixel] =
-				((float)high_average[pixel] -
-				 (float)low_average[pixel]) /
-				temperature_delta_c;
-		}
-	}
-
-	if (tdc_save_temperature_table(calibration_name, table_path,
-				       temperature_k) != 0) {
-		goto exit;
-	}
-
-	memcpy((void *)table_va, temperature_k, slope_table_size);
-	hd_common_mem_flush_cache((void *)table_va, slope_table_size);
-	*table_loaded = 1;
-
-	printf("%s TDC calibration done: low=%.4f C, high=%.4f C, "
-	       "delta=%.4f C\n",
-	       calibration_name, low_temp_c, high_temp_c, temperature_delta_c);
-	printf("%s TDC table saved: %s\n", calibration_name, table_path);
-	if (tdc_table_is_loaded()) {
-		g_tdc_enabled = 1;
-		printf("Sensor/Lens TDC tables are ready, TDC on\n");
-	} else {
-		tdc_disable_for_missing_table();
-	}
-	ret = 0;
-
-exit:
-	free(low_average);
-	free(high_average);
-	free(frame_raw);
-	free(raw_sum);
-	return ret;
+	pthread_mutex_lock(&g_tdc_update_lock);
+	unsigned active = tdc_active_components();
+	TDC_SETTINGS settings = active ? g_tdc_applied_settings : g_tdc_requested_settings;
+	int pending = active && !tdc_same_reference(settings, g_tdc_requested_settings);
+	pthread_mutex_unlock(&g_tdc_update_lock);
+	*sensor = settings.sensor_tenths / 10.0f;
+	*lens = settings.lens_tenths / 10.0f;
+	*active_components = active;
+	return pending;
 }
-
-static int tdc_reload_table(void)
-{
-	float *sensor_table = NULL;
-	float *lens_table = NULL;
-	UINT32 slope_table_size;
-	int ret = -1;
-
-	if (tdc_validate_image_layout() != 0) {
-		return -1;
-	}
-	if (tdc_buffer->DCC_K_va == 0 || tdc_buffer->LC_K_va == 0) {
-		printf("TDC table buffer is not ready; start liveview first\n");
-		return -1;
-	}
-
-	slope_table_size = tdc_slope_table_size();
-	sensor_table = (float *)malloc(slope_table_size);
-	lens_table = (float *)malloc(slope_table_size);
-	if (sensor_table == NULL || lens_table == NULL) {
-		printf("TDC reload table malloc fail\n");
-		goto exit;
-	}
-
-	if (tdc_read_table_file(TDC_FILE_DCC, sensor_table,
-				slope_table_size) != 0 ||
-	    tdc_read_table_file(TDC_FILE_LC, lens_table,
-				slope_table_size) != 0) {
-		printf("TDC reload failed; keep current tables\n");
-		goto exit;
-	}
-
-	memcpy((void *)tdc_buffer->DCC_K_va, sensor_table, slope_table_size);
-	memcpy((void *)tdc_buffer->LC_K_va, lens_table, slope_table_size);
-	hd_common_mem_flush_cache((void *)tdc_buffer->DCC_K_va, slope_table_size);
-	hd_common_mem_flush_cache((void *)tdc_buffer->LC_K_va,  slope_table_size);
-
-	g_tdc_sensor_table_loaded = 1;
-	g_tdc_lens_table_loaded = 1;
-	g_tdc_enabled = 1;
-	printf("Reload Sensor/Lens TDC tables ok, TDC on\n");
-	ret = 0;
-
-exit:
-	free(sensor_table);
-	free(lens_table);
-	return ret;
-}
-
-static int tdc_sensor_calibrate(void)
-{
-	return tdc_temperature_calibrate(
-		"Sensor", sensor_temp_read, TDC_FILE_DCC,
-		tdc_buffer->DCC_K_va, &g_tdc_sensor_table_loaded);
-}
-
-static int tdc_lens_calibrate(void)
-{
-	return tdc_temperature_calibrate(
-		"Lens", lens_temp_read, TDC_FILE_LC,
-		tdc_buffer->LC_K_va, &g_tdc_lens_table_loaded);
-}
-
 
 HD_RESULT init_thermal_TDC_mem(void)
 {
-	UINT32 slope_table_size;
-	UINT32 correction_table_size;
-
-	if (tdc_validate_image_layout() != 0) {
-		return HD_ERR_NG;
-	}
-	slope_table_size = tdc_slope_table_size();
-	correction_table_size = tdc_correction_table_size();
-
-	g_tdc_enabled = 0;
 	g_tdc_sensor_table_loaded = 0;
 	g_tdc_lens_table_loaded = 0;
+	__atomic_store_n(&g_tdc_active_components, 0, __ATOMIC_RELAXED);
 
-	printf("TDC slope table size=%u, correction table size=%u\n",
-	       slope_table_size, correction_table_size);
-	
-	// DCC mem init
-	tdc_buffer->DCC_K_blk = hd_common_mem_get_block(HD_COMMON_MEM_COMMON_POOL, slope_table_size, DDR_ID0);
-	if (tdc_buffer->DCC_K_blk == 0) {
-		printf("get block fail (0x%" PRIu64 ")\r\n", (uint64_t)tdc_buffer->DCC_K_blk);
+	for (unsigned i = 0; i < sizeof(tdc_allocations) / sizeof(tdc_allocations[0]); ++i) {
+		TDC_BUFFER *buffer = tdc_allocations[i].buffer;
+		UINT32 size = tdc_allocations[i].size;
+		HD_COMMON_MEM_VB_BLK blk = hd_common_mem_get_block(HD_COMMON_MEM_COMMON_POOL, size, DDR_ID0);
+		if (!blk || blk == HD_COMMON_MEM_VB_INVALID_BLK)
+			return HD_ERR_NG;
+		buffer->blk = blk;
+		buffer->pa = hd_common_mem_blk2pa(blk);
+		if (!buffer->pa)
+			return HD_ERR_NG;
+		if (tdc_allocations[i].cpu_mapped) {
+			void *va = hd_common_mem_mmap(HD_COMMON_MEM_MEM_TYPE_CACHE, buffer->pa, size);
+			if (!va || va == (void *)-1)
+				return HD_ERR_NG;
+			buffer->va = va;
+		}
+	}
+
+	/* The slopes are CPU-only; the GFX correction planes are built on the first update. */
+	g_tdc_sensor_table_loaded = tdc_read_table_file(TDC_FILE_DCC, g_tdc.sensor.va) == 0;
+	g_tdc_lens_table_loaded = tdc_read_table_file(TDC_FILE_LC, g_tdc.lens.va) == 0;
+	int error = pthread_create(&g_tdc_update.thread, NULL, tdc_update_worker, NULL);
+	if (error != 0) {
+		printf("TDC update worker start failed: %d\n", error);
 		return HD_ERR_NG;
 	}
-	tdc_buffer->DCC_K_pa = hd_common_mem_blk2pa(tdc_buffer->DCC_K_blk);
-	if (tdc_buffer->DCC_K_pa == 0) {
-		printf("blk2pa fail, DCC_K_blk = 0x%" PRIu64 "\r\n",  (uint64_t)tdc_buffer->DCC_K_pa);
-		return HD_ERR_NG;
-	}
-	tdc_buffer->DCC_K_va = (UINTPTR)hd_common_mem_mmap(HD_COMMON_MEM_MEM_TYPE_CACHE, tdc_buffer->DCC_K_pa, slope_table_size);
-	if (tdc_buffer->DCC_K_va == 0) {
-		printf("Error: mmap pa fail !\r\n");
-		return HD_ERR_NG;
-	}
-	memset((void *)tdc_buffer->DCC_K_va, 0, slope_table_size);
-
-	// LC mem init
-	tdc_buffer->LC_K_blk = hd_common_mem_get_block(HD_COMMON_MEM_COMMON_POOL, slope_table_size, DDR_ID0);
-	if (tdc_buffer->LC_K_blk == 0) {
-		printf("get block fail (0x%" PRIu64 ")\r\n", (uint64_t)tdc_buffer->LC_K_blk);
-		return HD_ERR_NG;
-	}
-
-	tdc_buffer->LC_K_pa = hd_common_mem_blk2pa(tdc_buffer->LC_K_blk);
-	if (tdc_buffer->LC_K_pa == 0) {
-		printf("blk2pa fail, LC_K_blk = 0x%" PRIu64 "\r\n",  (uint64_t)tdc_buffer->LC_K_pa);
-		return HD_ERR_NG;
-	}
-
-	tdc_buffer->LC_K_va = (UINTPTR)hd_common_mem_mmap(HD_COMMON_MEM_MEM_TYPE_CACHE, tdc_buffer->LC_K_pa, slope_table_size);
-	if (tdc_buffer->LC_K_va == 0) {
-		printf("Error: mmap pa fail !\r\n");
-		return HD_ERR_NG;
-	}
-	memset((void *)tdc_buffer->LC_K_va, 0, slope_table_size);
-
-	// TDC PLUS mem init
-	tdc_buffer->TDC_PLUS_blk = hd_common_mem_get_block(HD_COMMON_MEM_COMMON_POOL, correction_table_size, DDR_ID0);
-	if (tdc_buffer->TDC_PLUS_blk == 0) {
-		printf("get block fail (0x%" PRIu64 ")\r\n", (uint64_t)tdc_buffer->TDC_PLUS_blk);
-		return HD_ERR_NG;
-	}
-
-	tdc_buffer->TDC_PLUS_pa = hd_common_mem_blk2pa(tdc_buffer->TDC_PLUS_blk);
-	if (tdc_buffer->TDC_PLUS_pa == 0) {
-		printf("blk2pa fail, TDC_PLUS_blk = 0x%" PRIu64 "\r\n",  (uint64_t)tdc_buffer->TDC_PLUS_pa);
-		return HD_ERR_NG;
-	}
-
-	tdc_buffer->TDC_PLUS_va = (UINTPTR)hd_common_mem_mmap( HD_COMMON_MEM_MEM_TYPE_CACHE, tdc_buffer->TDC_PLUS_pa,correction_table_size);
-	if (tdc_buffer->TDC_PLUS_va == 0) {
-		printf("Error: mmap pa fail !\r\n");
-		return HD_ERR_NG;
-	}
-	memset((void *)tdc_buffer->TDC_PLUS_va, 0, correction_table_size);
-	hd_common_mem_flush_cache((void *)tdc_buffer->TDC_PLUS_va, correction_table_size);
-
-	// TDC MINUS mem init
-	tdc_buffer->TDC_MINUS_blk = hd_common_mem_get_block(HD_COMMON_MEM_COMMON_POOL, correction_table_size, DDR_ID0);
-	if (tdc_buffer->TDC_MINUS_blk == 0) {
-		printf("get block fail (0x%" PRIu64 ")\r\n", (uint64_t)tdc_buffer->TDC_MINUS_blk);
-		return HD_ERR_NG;
-	}
-
-	tdc_buffer->TDC_MINUS_pa = hd_common_mem_blk2pa(tdc_buffer->TDC_MINUS_blk);
-	if (tdc_buffer->TDC_MINUS_pa == 0) {
-		printf("blk2pa fail, TDC_MINUS_blk = 0x%" PRIu64 "\r\n",  (uint64_t)tdc_buffer->TDC_MINUS_pa);
-		return HD_ERR_NG;
-	}
-
-	tdc_buffer->TDC_MINUS_va = (UINTPTR)hd_common_mem_mmap(HD_COMMON_MEM_MEM_TYPE_CACHE, tdc_buffer->TDC_MINUS_pa,correction_table_size);
-	if (tdc_buffer->TDC_MINUS_va == 0) {
-		printf("Error: mmap pa fail !\r\n");
-		return HD_ERR_NG;
-	}
-	memset((void *)tdc_buffer->TDC_MINUS_va, 0, correction_table_size);
-	hd_common_mem_flush_cache((void *)tdc_buffer->TDC_MINUS_va, correction_table_size);
-
-
-	// TDC interval mem init
-	tdc_buffer->TDC_interval_blk = hd_common_mem_get_block(HD_COMMON_MEM_COMMON_POOL, correction_table_size, DDR_ID0);
-	if (tdc_buffer->TDC_interval_blk == 0) {
-		printf("get block fail (0x%" PRIu64 ")\r\n", (uint64_t)tdc_buffer->TDC_interval_blk);
-		return HD_ERR_NG;
-	}
-
-	tdc_buffer->TDC_interval_pa = hd_common_mem_blk2pa(tdc_buffer->TDC_interval_blk);
-	if (tdc_buffer->TDC_interval_pa == 0) {
-		printf("blk2pa fail, TDC_interval_blk = 0x%" PRIu64 "\r\n",  (uint64_t)tdc_buffer->TDC_interval_pa);
-		return HD_ERR_NG;
-	}
-
-	tdc_buffer->TDC_interval_va = (UINTPTR)hd_common_mem_mmap( HD_COMMON_MEM_MEM_TYPE_CACHE, tdc_buffer->TDC_interval_pa,correction_table_size);
-	if (tdc_buffer->TDC_interval_va == 0) {
-		printf("Error: mmap pa fail !\r\n");
-		return HD_ERR_NG;
-	}
-	memset((void *)tdc_buffer->TDC_interval_va, 0, correction_table_size);
-	hd_common_mem_flush_cache((void *)tdc_buffer->TDC_interval_va, correction_table_size);
-
-	// read TDC (DCC) table from file(DCC_value.bin)
-	if (tdc_read_table_file(TDC_FILE_DCC, (void *)tdc_buffer->DCC_K_va, slope_table_size) == 0) {
-		hd_common_mem_flush_cache((void *)tdc_buffer->DCC_K_va, slope_table_size);
-		g_tdc_sensor_table_loaded = 1;
-		printf("Sensor TDC table loaded: %s\n", TDC_FILE_DCC);
-	} else {
-		memset((void *)tdc_buffer->DCC_K_va, 0, slope_table_size);
-		hd_common_mem_flush_cache((void *)tdc_buffer->DCC_K_va, slope_table_size);
-		printf("Use zero Sensor TDC table until calibration\n");
-	}
-	// read TDC (LC) table from file(LC_value.bin)
-	if (tdc_read_table_file(TDC_FILE_LC, (void *)tdc_buffer->LC_K_va, slope_table_size) == 0) {
-		hd_common_mem_flush_cache((void *)tdc_buffer->LC_K_va, slope_table_size);
-		g_tdc_lens_table_loaded = 1;
-		printf("Lens TDC table loaded: %s\n", TDC_FILE_LC);
-	} else {
-		memset((void *)tdc_buffer->LC_K_va, 0, slope_table_size);
-		hd_common_mem_flush_cache((void *)tdc_buffer->LC_K_va, slope_table_size);
-		printf("Use zero Lens TDC table until calibration\n");
-	}
-
-	if (tdc_table_is_loaded()) {
-		g_tdc_enabled = 1;
-		printf("Sensor/Lens TDC tables are ready, TDC on\n");
-	} else {
-		tdc_disable_for_missing_table();
-	}
+	g_tdc_update.started = 1;
 	return HD_OK;
 }
 
-
 HD_RESULT exit_TDC_mem(void)
 {
-	UINT32 slope_table_size = tdc_slope_table_size();
-	UINT32 correction_table_size = tdc_correction_table_size();
-
-	printf("Cleaning up TDC resources...\n");
-
-	if (tdc_buffer->DCC_K_va && tdc_buffer->DCC_K_va != (UINTPTR)-1) {
-		hd_common_mem_munmap((void *)tdc_buffer->DCC_K_va,
-				    slope_table_size);
-	}
-	if (tdc_buffer->LC_K_va && tdc_buffer->LC_K_va != (UINTPTR)-1) {
-		hd_common_mem_munmap((void *)tdc_buffer->LC_K_va,
-				    slope_table_size);
-	}
-	if (tdc_buffer->TDC_PLUS_va && tdc_buffer->TDC_PLUS_va != (UINTPTR)-1) {
-		hd_common_mem_munmap((void *)tdc_buffer->TDC_PLUS_va,
-				    correction_table_size);
-	}
-	if (tdc_buffer->TDC_MINUS_va && tdc_buffer->TDC_MINUS_va != (UINTPTR)-1) {
-		hd_common_mem_munmap((void *)tdc_buffer->TDC_MINUS_va,
-				    correction_table_size);
-	}
-	if (tdc_buffer->TDC_interval_va && tdc_buffer->TDC_interval_va != (UINTPTR)-1) {
-		hd_common_mem_munmap((void *)tdc_buffer->TDC_interval_va,
-				    correction_table_size);
-	}
-	if (tdc_buffer->DCC_K_blk) {
-		hd_common_mem_release_block(tdc_buffer->DCC_K_blk);
-	}
-	if (tdc_buffer->LC_K_blk) {
-		hd_common_mem_release_block(tdc_buffer->LC_K_blk);
-	}
-	if (tdc_buffer->TDC_PLUS_blk) {
-		hd_common_mem_release_block(tdc_buffer->TDC_PLUS_blk);
-	}
-	if (tdc_buffer->TDC_MINUS_blk) {
-		hd_common_mem_release_block(tdc_buffer->TDC_MINUS_blk);
-	}
-	if (tdc_buffer->TDC_interval_blk) {
-		hd_common_mem_release_block(tdc_buffer->TDC_interval_blk);
+	if (g_tdc_update.started) {
+		pthread_mutex_lock(&g_tdc_update_lock);
+		g_tdc_update.stopping = 1;
+		pthread_cond_signal(&g_tdc_update_cond);
+		pthread_mutex_unlock(&g_tdc_update_lock);
+		if (pthread_join(g_tdc_update.thread, NULL) != 0)
+			return HD_ERR_NG;
+		memset(&g_tdc_update, 0, sizeof(g_tdc_update));
 	}
 
-	memset(tdc_buffer, 0, sizeof(*tdc_buffer));
+	for (unsigned i = 0; i < sizeof(tdc_allocations) / sizeof(tdc_allocations[0]); ++i) {
+		TDC_BUFFER *buffer = tdc_allocations[i].buffer;
+		if (buffer->va) {
+			HD_RESULT ret = hd_common_mem_munmap(buffer->va, tdc_allocations[i].size);
+			if (ret != HD_OK)
+				return ret;
+			buffer->va = NULL;
+		}
+		if (buffer->blk) {
+			HD_RESULT ret = hd_common_mem_release_block(buffer->blk);
+			if (ret != HD_OK)
+				return ret;
+			buffer->blk = 0;
+		}
+	}
+	memset(&g_tdc, 0, sizeof(g_tdc));
+	g_tdc_active_bank = 0;
 	g_tdc_sensor_table_loaded = 0;
 	g_tdc_lens_table_loaded = 0;
-	g_tdc_enabled = 0;
-
+	__atomic_store_n(&g_tdc_active_components, 0, __ATOMIC_RELAXED);
 	return HD_OK;
 }
 
@@ -905,104 +358,377 @@ static int16_t tdc_clip_correction(float correction)
 	return (int16_t)lroundf(correction);
 }
 
+static inline float tdc_drift_dn(const float *sensor_k, const float *lens_k, UINT32 pixel,
+                                 float sensor_delta, float lens_delta)
+{
+	float drift = sensor_k ? sensor_k[pixel] * sensor_delta : 0.0f;
+	if (lens_k)
+		drift += lens_k[pixel] * lens_delta;
+	return drift;
+}
+
+static void tdc_prepare_diagnostic(TDC_DIAGNOSTIC *result)
+{
+	*result = (TDC_DIAGNOSTIC){
+		.reference_c = TDC_DEFAULT_REFERENCE_TEMPERATURE_TENTHS / 10.0f,
+		.sensor_c = 30.0f,
+		.lens_c = 21.0f,
+		.raw_in_dn = 2000,
+		.points = {
+			{.sensor_k = 2.0f, .expected_drift_dn = 10, .expected_dn = 10},
+			{.sensor_k = -2.0f, .expected_drift_dn = -10, .expected_dn = -10},
+			{.lens_k = 1.5f, .expected_drift_dn = -6, .expected_dn = -6},
+			{.lens_k = -1.5f, .expected_drift_dn = 6, .expected_dn = 6},
+			{.sensor_k = 2.0f, .lens_k = 2.5f, .expected_dn = 0},
+			{.sensor_k = 1.5f, .lens_k = 0.75f, .expected_drift_dn = 4.5f, .expected_dn = 5},
+			{.sensor_k = -1.5f, .lens_k = -0.75f, .expected_drift_dn = -4.5f, .expected_dn = -5},
+			{.sensor_k = 0.5f, .lens_k = 0.25f, .expected_drift_dn = 1.5f, .expected_dn = 2},
+			{.expected_dn = 0},
+			{.sensor_k = -1.0f, .lens_k = 0.625f, .expected_drift_dn = -7.5f, .expected_dn = -8},
+		},
+	};
+	float sensor_delta = result->sensor_c - result->reference_c;
+	float lens_delta = result->lens_c - result->reference_c;
+	for (unsigned i = 0; i < TDC_DIAGNOSTIC_POINTS; ++i) {
+		TDC_DIAGNOSTIC_POINT *point = &result->points[i];
+		point->drift_dn = tdc_drift_dn(&point->sensor_k, &point->lens_k, 0U, sensor_delta, lens_delta);
+		point->correction_dn = tdc_clip_correction(point->drift_dn);
+		/* The synthetic inputs and expected drifts are exactly representable. */
+		point->passed = point->drift_dn == point->expected_drift_dn &&
+		                point->correction_dn == point->expected_dn;
+	}
+}
+
+static void tdc_print_diagnostic(void)
+{
+	TDC_DIAGNOSTIC result;
+	const char *error = liveview_run_tdc_diagnostic(&result);
+	if (error) {
+		printf("TDC GFX diagnostic failed: %s\n", error);
+		return;
+	}
+	printf("TDC GFX diagnostic (synthetic data)\n");
+	printf("Reference %.1f C  Sensor %.1f C  Lens %.1f C  Input %d DN\n",
+	       result.reference_c, result.sensor_c, result.lens_c, result.raw_in_dn);
+	printf("Pt  Sensor K   Lens K    Drift   Exp Drift  Corr  Exp Corr  Pred RAW  GFX RAW  Result\n");
+	for (unsigned i = 0; i < TDC_DIAGNOSTIC_POINTS; ++i) {
+		const TDC_DIAGNOSTIC_POINT *point = &result.points[i];
+		printf("%2u  %8.3f  %7.3f  %7.3f  %9.3f  %4d  %8d  %8d  %7d  %s\n",
+		       i + 1, point->sensor_k, point->lens_k, point->drift_dn,
+		       point->expected_drift_dn, point->correction_dn, point->expected_dn,
+		       result.raw_in_dn - point->correction_dn, point->gfx_raw_dn,
+		       point->passed ? "PASS" : "FAIL");
+	}
+	printf("%u/%u passed. K in DN/C; predicted RAW = input - correction.\n",
+	       result.passed, TDC_DIAGNOSTIC_POINTS);
+}
+
+static int tdc_read_correction_temperatures(int use_sensor, int use_lens, float *sensor, float *lens)
+{
+	if (use_sensor && (sensor_temp_read(sensor) != 0 || !isfinite(*sensor)))
+		return -1;
+	if (use_lens && (lens_temp_read(lens) != 0 || !isfinite(*lens)))
+		return -1;
+	return 0;
+}
+
+int tdc_read_temperatures(float *sensor, float *lens)
+{
+	return tdc_read_correction_temperatures(1, 1, sensor, lens);
+}
+
+static int tdc_read_correction_deltas(unsigned components, TDC_SETTINGS settings,
+                                      float *sensor_delta, float *lens_delta)
+{
+	const float sensor_reference = settings.sensor_tenths / 10.0f;
+	const float lens_reference = settings.lens_tenths / 10.0f;
+	*sensor_delta = sensor_reference;
+	*lens_delta = lens_reference;
+	if (tdc_read_correction_temperatures(components & TDC_COMPONENT_SENSOR,
+	                                     components & TDC_COMPONENT_LENS, sensor_delta, lens_delta) != 0)
+		return -1;
+	*sensor_delta -= sensor_reference;
+	*lens_delta -= lens_reference;
+	return 0;
+}
+
+static inline void tdc_split_correction(int16_t correction, UINT16 *positive, UINT16 *negative)
+{
+	*positive = correction > 0 ? (UINT16)correction : 0;
+	*negative = correction < 0 ? (UINT16)(-(INT32)correction) : 0;
+}
+
+/* The inactive bank contains the positive plane followed by the negative plane. */
+static int tdc_build_correction(unsigned components, float sensor_delta, float lens_delta,
+                                const float *sensor_k, const float *lens_k)
+{
+	if (!components)
+		return 0;
+	if (!(components & TDC_COMPONENT_SENSOR))
+		sensor_k = NULL;
+	if (!(components & TDC_COMPONENT_LENS))
+		lens_k = NULL;
+	const UINT16 *front = g_tdc.correction[g_tdc_active_bank].va;
+	UINT16 *back = g_tdc.correction[1U - g_tdc_active_bank].va;
+	int changed = !tdc_is_active();
+
+	for (UINT32 i = 0; i < TDC_RAW_PIXELS; ++i) {
+		float drift = tdc_drift_dn(sensor_k, lens_k, i, sensor_delta, lens_delta);
+		tdc_split_correction(tdc_clip_correction(drift), &back[i], &back[TDC_RAW_PIXELS + i]);
+		if (!changed && (front[i] != back[i] || front[TDC_RAW_PIXELS + i] != back[TDC_RAW_PIXELS + i]))
+			changed = 1;
+	}
+
+	if (changed && hd_common_mem_flush_cache(back, TDC_CORRECTION_BANK_BYTES) != HD_OK)
+		return -1;
+	return changed;
+}
+
+/* Called with the update lock held, between frames or with RAW corrections excluded. */
+static void tdc_publish_correction(TDC_SETTINGS settings, unsigned components, int changed)
+{
+	if (changed) {
+		g_tdc_active_bank = 1U - g_tdc_active_bank;
+		__atomic_add_fetch(&g_tdc_generation, 1U, __ATOMIC_RELAXED);
+	}
+	g_tdc_applied_settings = settings;
+	g_tdc_update.settings_pending = 0;
+	__atomic_store_n(&g_tdc_active_components, components, __ATOMIC_RELAXED);
+}
+
+static TDC_SETTINGS tdc_settings_snapshot(void)
+{
+	pthread_mutex_lock(&g_tdc_update_lock);
+	TDC_SETTINGS settings = g_tdc_requested_settings;
+	pthread_mutex_unlock(&g_tdc_update_lock);
+	return settings;
+}
+
+static HD_RESULT tdc_publish_if_current(TDC_SETTINGS settings, unsigned components, int changed)
+{
+	pthread_mutex_lock(&g_tdc_update_lock);
+	int current = tdc_same_settings(settings, g_tdc_requested_settings);
+	if (current)
+		tdc_publish_correction(settings, components, changed);
+	pthread_mutex_unlock(&g_tdc_update_lock);
+	return current ? HD_OK : HD_ERR_NG;
+}
+
+static int tdc_runtime_ready(void)
+{
+	return g_tdc.sensor.va && g_tdc.lens.va && g_tdc.correction[0].va &&
+	       g_tdc.correction[1].va && g_tdc.scratch.pa;
+}
+
+static int tdc_build_from_temperature(TDC_SETTINGS settings, unsigned components)
+{
+	float sensor_delta, lens_delta;
+	if (tdc_read_correction_deltas(components, settings, &sensor_delta, &lens_delta) != 0)
+		return -1;
+	return tdc_build_correction(components, sensor_delta, lens_delta, g_tdc.sensor.va, g_tdc.lens.va);
+}
+
 HD_RESULT tdc_update_correction_table(void)
 {
-	float Temp_LC;
-	float Temp_DCC;
-	float diff_Temp_LC;
-	float diff_Temp_DCC;
-	UINT32 pixel_count;
-	UINT32 correction_table_size;
-	const float *dcc_k_ptr;
-	const float *lc_k_ptr;
-	UINT16 *out_plus_ptr;
-	UINT16 *out_minus_ptr;
-	float correction;
-	int16_t TDC_value;
-	UINT32 i;
-    int changed = 0;
-
-	if (tdc_validate_image_layout() != 0) {
+	if (!tdc_runtime_ready())
 		return HD_ERR_NG;
-	}
-	if (tdc_buffer->DCC_K_va == 0 || tdc_buffer->LC_K_va == 0 || tdc_buffer->TDC_PLUS_va == 0 || tdc_buffer->TDC_MINUS_va == 0 || tdc_buffer->TDC_interval_va == 0) {
-		printf("TDC update buffer is not ready\n");
+
+	TDC_SETTINGS settings = tdc_settings_snapshot();
+	unsigned components = settings.components & tdc_loaded_components();
+	int updated = tdc_build_from_temperature(settings, components);
+	if (updated < 0)
 		return HD_ERR_NG;
+	return tdc_publish_if_current(settings, components, updated);
+}
+
+static void *tdc_update_worker(void *unused)
+{
+	(void)unused;
+#ifdef __linux__
+	(void)nice(5);
+#endif
+	pthread_mutex_lock(&g_tdc_update_lock);
+	for (;;) {
+		while (!g_tdc_update.stopping && g_tdc_update.state != TDC_QUEUED)
+			pthread_cond_wait(&g_tdc_update_cond, &g_tdc_update_lock);
+		if (g_tdc_update.stopping)
+			break;
+
+		/* Active bank and coefficients remain fixed until this job finishes. */
+		TDC_SETTINGS settings = g_tdc_requested_settings;
+		unsigned components = settings.components & tdc_loaded_components();
+		g_tdc_update.state = TDC_BUILDING;
+		pthread_mutex_unlock(&g_tdc_update_lock);
+		int updated = tdc_build_from_temperature(settings, components);
+		if (updated < 0)
+			printf("TDC background update failed; keeping the current table\n");
+		pthread_mutex_lock(&g_tdc_update_lock);
+		g_tdc_update.state = TDC_IDLE;
+		if (!g_tdc_update.paused && !g_tdc_update.stopping &&
+		    tdc_same_settings(settings, g_tdc_requested_settings)) {
+			if (updated >= 0 && (updated || !tdc_same_settings(settings, g_tdc_applied_settings))) {
+				g_tdc_update.ready_changes_dn = updated;
+				g_tdc_update.ready_components = components;
+				g_tdc_update.state = TDC_READY;
+			} else {
+				/* The periodic update will retry failed reads and cache syncs. */
+				g_tdc_update.settings_pending = 0;
+			}
+		}
+		pthread_cond_broadcast(&g_tdc_update_cond);
 	}
-	pixel_count = tdc_raw_pixel_count();
-	correction_table_size = tdc_correction_table_size();
-	
-	if (sensor_temp_read(&Temp_DCC) != 0) {
-		printf("TDC read sensor temperature fail\n");
-		return HD_ERR_NG;
+	pthread_mutex_unlock(&g_tdc_update_lock);
+	return NULL;
+}
+
+static int tdc_settings_change_correction(TDC_SETTINGS settings, unsigned components)
+{
+	return components != tdc_active_components() ||
+	       ((components & TDC_COMPONENT_SENSOR) && settings.sensor_tenths != g_tdc_applied_settings.sensor_tenths) ||
+	       ((components & TDC_COMPONENT_LENS) && settings.lens_tenths != g_tdc_applied_settings.lens_tenths);
+}
+
+int tdc_poll_update(int request)
+{
+	if (pthread_mutex_trylock(&g_tdc_update_lock) != 0)
+		return 0;
+
+	int queued = 0;
+	if (g_tdc_update.started && !g_tdc_update.paused && !g_tdc_update.stopping) {
+		if (g_tdc_update.state == TDC_READY) {
+			tdc_publish_correction(g_tdc_requested_settings, g_tdc_update.ready_components,
+			                       g_tdc_update.ready_changes_dn);
+			g_tdc_update.state = TDC_IDLE;
+		}
+		if ((request || g_tdc_update.settings_pending) && g_tdc_update.state == TDC_IDLE) {
+			TDC_SETTINGS settings = g_tdc_requested_settings;
+			unsigned components = settings.components & tdc_loaded_components();
+			if (g_tdc_update.settings_pending &&
+			    (!components || (!request && !tdc_settings_change_correction(settings, components)))) {
+				/* Bypass or accept metadata-only edits without rebuilding a table. */
+				tdc_publish_correction(settings, components, 0);
+			} else if (components) {
+				g_tdc_update.state = TDC_QUEUED;
+				pthread_cond_signal(&g_tdc_update_cond);
+				queued = 1;
+			}
+		}
 	}
-	diff_Temp_DCC = Temp_DCC - TDC_REFERENCE_TEMPERATURE_C;
+	pthread_mutex_unlock(&g_tdc_update_lock);
+	return queued;
+}
 
-	if (lens_temp_read(&Temp_LC) != 0) {
-		printf("TDC read lens temperature fail\n");
-		return HD_ERR_NG;
+void tdc_pause_updates(void)
+{
+	pthread_mutex_lock(&g_tdc_update_lock);
+	g_tdc_update.paused = 1;
+	while (g_tdc_update.state == TDC_BUILDING)
+		pthread_cond_wait(&g_tdc_update_cond, &g_tdc_update_lock);
+	g_tdc_update.state = TDC_IDLE;
+	pthread_mutex_unlock(&g_tdc_update_lock);
+}
+
+void tdc_resume_updates(void)
+{
+	pthread_mutex_lock(&g_tdc_update_lock);
+	g_tdc_update.paused = 0;
+	pthread_mutex_unlock(&g_tdc_update_lock);
+}
+
+int tdc_table_loaded(int sensor)
+{
+	return sensor ? g_tdc_sensor_table_loaded : g_tdc_lens_table_loaded;
+}
+
+int tdc_reload_tables(void)
+{
+	float sensor_delta, lens_delta;
+	if (!tdc_runtime_ready())
+		return -1;
+
+	float *tables = malloc(2U * TDC_TABLE_BYTES);
+	if (!tables)
+		return -1;
+
+	float *lens_table = tables + TDC_TABLE_BYTES / sizeof(*tables);
+	int sensor_loaded = tdc_read_table_file(TDC_FILE_DCC, tables) == 0;
+	int lens_loaded = tdc_read_table_file(TDC_FILE_LC, lens_table) == 0;
+	TDC_SETTINGS settings = tdc_settings_snapshot();
+	unsigned components = settings.components & tdc_component_mask(sensor_loaded, lens_loaded);
+	int ret = -1;
+	/* A failed reload must retain any table that is already in use. */
+	if ((sensor_loaded || lens_loaded) &&
+	    (sensor_loaded || !g_tdc_sensor_table_loaded) && (lens_loaded || !g_tdc_lens_table_loaded) &&
+	    tdc_read_correction_deltas(components, settings, &sensor_delta, &lens_delta) == 0) {
+		int updated = tdc_build_correction(components, sensor_delta, lens_delta,
+		                                  sensor_loaded ? tables : g_tdc.sensor.va,
+		                                  lens_loaded ? lens_table : g_tdc.lens.va);
+		if (updated < 0) {
+			free(tables);
+			return -1;
+		}
+		if (sensor_loaded)
+			memcpy(g_tdc.sensor.va, tables, TDC_TABLE_BYTES);
+		if (lens_loaded)
+			memcpy(g_tdc.lens.va, lens_table, TDC_TABLE_BYTES);
+		g_tdc_sensor_table_loaded = sensor_loaded;
+		g_tdc_lens_table_loaded = lens_loaded;
+		tdc_publish_if_current(settings, components, updated);
+		ret = 0;
 	}
-	diff_Temp_LC = Temp_LC - TDC_REFERENCE_TEMPERATURE_C;
+	free(tables);
+	return ret;
+}
 
+const char *tdc_install_table(const char *temporary, int sensor_table, int running)
+{
+	float sensor_delta, lens_delta;
+	const char *target = sensor_table ? TDC_FILE_DCC : TDC_FILE_LC;
 
-	dcc_k_ptr = (const float *)tdc_buffer->DCC_K_va;
-	lc_k_ptr = (const float *)tdc_buffer->LC_K_va;
-	out_plus_ptr = (UINT16 *)tdc_buffer->TDC_PLUS_va;
-	out_minus_ptr = (UINT16 *)tdc_buffer->TDC_MINUS_va;
+	if (running && !tdc_runtime_ready())
+		return "TDC_RUNTIME_UNAVAILABLE";
 
-	for (i = 0; i < pixel_count; i++) {
-		correction = dcc_k_ptr[i] * diff_Temp_DCC + lc_k_ptr[i] * diff_Temp_LC;
+	float *table = malloc(TDC_TABLE_BYTES);
+	if (!table)
+		return "TDC_MEMORY_FAILED";
 
-		TDC_value = tdc_clip_correction(correction);
-
-
-        UINT16 plus = TDC_value > 0 ? (UINT16)TDC_value : 0;
-        UINT16 minus = TDC_value < 0 ? (UINT16)(-(INT32)TDC_value) : 0;
-        if (out_plus_ptr[i] != plus || out_minus_ptr[i] != minus) changed = 1;
-        out_plus_ptr[i] = plus;
-        out_minus_ptr[i] = minus;
-
+	const char *error = NULL;
+	int updated = 0;
+	TDC_SETTINGS settings = tdc_settings_snapshot();
+	unsigned uploaded_component = sensor_table ? TDC_COMPONENT_SENSOR : TDC_COMPONENT_LENS;
+	unsigned components = settings.components & (tdc_loaded_components() | uploaded_component);
+	int rebuild = running && (components & uploaded_component);
+	if (tdc_read_table_file(temporary, table) != 0)
+		error = "TDC_FORMAT_REJECTED";
+	else if (rebuild && tdc_read_correction_deltas(components, settings, &sensor_delta, &lens_delta) != 0)
+		error = "TDC_TEMPERATURE_READ_FAILED";
+	else if (rebuild && (updated = tdc_build_correction(components, sensor_delta, lens_delta,
+	                                                    sensor_table ? table : g_tdc.sensor.va,
+	                                                    sensor_table ? g_tdc.lens.va : table)) < 0)
+		error = "TDC_CACHE_SYNC_FAILED";
+	else if (config_file_commit(temporary, target) != 0)
+		error = "TDC_SAVE_FAILED";
+	else if (running) {
+		void *destination = sensor_table ? g_tdc.sensor.va : g_tdc.lens.va;
+		memcpy(destination, table, TDC_TABLE_BYTES);
+		if (sensor_table)
+			g_tdc_sensor_table_loaded = 1;
+		else
+			g_tdc_lens_table_loaded = 1;
+		if (rebuild)
+			tdc_publish_if_current(settings, components, updated);
 	}
-
-	hd_common_mem_flush_cache((void *)tdc_buffer->TDC_PLUS_va, correction_table_size);
-	hd_common_mem_flush_cache((void *)tdc_buffer->TDC_MINUS_va, correction_table_size);
-	if (changed) __atomic_add_fetch(&g_tdc_generation, 1U, __ATOMIC_RELAXED);
-	return HD_OK;
+	free(table);
+	return error;
 }
 
 
-HD_RESULT tdc_apply(HD_VIDEO_FRAME *in_frame,
-		    HD_VIDEO_FRAME *out_frame,
-		    UINTPTR out_pa,
-		    HD_COMMON_MEM_VB_BLK out_blk,
-		    UINT32 raw_width,
-		    UINT32 raw_height)
+static HD_RESULT tdc_apply_gfx(UINTPTR raw_pa, UINTPTR positive_pa, UINTPTR negative_pa,
+                               UINTPTR scratch_pa, UINTPTR out_pa, UINT32 raw_width, UINT32 raw_height)
 {
 	VENDOR_GFX_GRPH_TRIGGER_PARAM param_minus = {0};
 	VENDOR_GFX_GRPH_TRIGGER_PARAM param_plus = {0};
 	HD_RESULT ret;
-
-	if (in_frame == NULL || out_frame == NULL ||
-	    in_frame->phy_addr[0] == 0 || out_pa == 0 || out_blk == 0) {
-		printf("TDC apply frame buffer is invalid\n");
-		return HD_ERR_NG;
-	}
-	if (tdc_buffer->TDC_MINUS_pa == 0 || tdc_buffer->TDC_PLUS_pa == 0) {
-		printf("TDC correction table is not ready\n");
-		return HD_ERR_NG;
-	}
-	if (tdc_validate_image_layout() != 0) {
-		return HD_ERR_NG;
-	}
-	if (raw_width != g_tdc_layout.raw_width ||
-	    raw_height != g_tdc_layout.raw_height) {
-		printf("TDC raw size must be %ux%u, got %ux%u\n",
-		       g_tdc_layout.raw_width, g_tdc_layout.raw_height,
-		       raw_width, raw_height);
-		return HD_ERR_NG;
-	}
-
-	memcpy(out_frame, in_frame, sizeof(*out_frame));
 
 	// (x-b) = x- (+b)
 	param_minus.command = VENDOR_GFX_GRPH_CMD_MINUS_SHF;
@@ -1012,22 +738,23 @@ HD_RESULT tdc_apply(HD_VIDEO_FRAME *in_frame,
 	param_minus.property[0].data.property = 0;
 
 	param_minus.images[0].img_id = VENDOR_GFX_GRPH_IMG_ID_A;
-	param_minus.images[0].dram_addr = in_frame->phy_addr[0];
+	param_minus.images[0].dram_addr = raw_pa;
 	param_minus.images[0].lineoffset = raw_width * 2;
 	param_minus.images[0].width = raw_width * 2;
 	param_minus.images[0].height = raw_height;
 
 	param_minus.images[1].img_id = VENDOR_GFX_GRPH_IMG_ID_B;
-	param_minus.images[1].dram_addr = tdc_buffer->TDC_PLUS_pa;
+	param_minus.images[1].dram_addr = positive_pa;
 	param_minus.images[1].lineoffset = raw_width * 2;
 
 	param_minus.images[2].img_id = VENDOR_GFX_GRPH_IMG_ID_C;
-	param_minus.images[2].dram_addr = tdc_buffer->TDC_interval_pa;
+	param_minus.images[2].dram_addr = scratch_pa;
 	param_minus.images[2].lineoffset = raw_width * 2;
 
 	ret = vendor_gfx_grph_trigger(0, &param_minus);
 	if (ret != HD_OK) {
-		printf("NUC accumulate frame fail=%d\n", ret);
+		printf("TDC positive correction failed=%d\n", ret);
+		return ret;
 	}
 
 
@@ -1039,13 +766,13 @@ HD_RESULT tdc_apply(HD_VIDEO_FRAME *in_frame,
 	param_plus.property[0].data.property = 0;
 
 	param_plus.images[0].img_id = VENDOR_GFX_GRPH_IMG_ID_A;
-	param_plus.images[0].dram_addr = tdc_buffer->TDC_interval_pa;
+	param_plus.images[0].dram_addr = scratch_pa;
 	param_plus.images[0].lineoffset = raw_width * 2;
 	param_plus.images[0].width = raw_width * 2;
 	param_plus.images[0].height = raw_height;
 
 	param_plus.images[1].img_id = VENDOR_GFX_GRPH_IMG_ID_B;
-	param_plus.images[1].dram_addr = tdc_buffer->TDC_MINUS_pa;
+	param_plus.images[1].dram_addr = negative_pa;
 	param_plus.images[1].lineoffset = raw_width * 2;
 
 	param_plus.images[2].img_id = VENDOR_GFX_GRPH_IMG_ID_C;
@@ -1055,50 +782,95 @@ HD_RESULT tdc_apply(HD_VIDEO_FRAME *in_frame,
 
 	ret = vendor_gfx_grph_trigger(0, &param_plus);
 	if (ret != HD_OK) {
-		printf("NUC plus frame fail=%d\n", ret);
+		printf("TDC negative correction failed=%d\n", ret);
+		return ret;
 	}
 
+	return HD_OK;
+}
+
+#define TDC_DIAG_HEIGHT 16U
+#define TDC_DIAG_PIXELS (TDC_RAW_WIDTH * TDC_DIAG_HEIGHT)
+#define TDC_DIAG_PLANE_BYTES (TDC_DIAG_PIXELS * sizeof(UINT16))
+
+const char *tdc_run_diagnostic(TDC_DIAGNOSTIC *result)
+{
+	/* Keep the production RAW row width. Each plane starts on its own cache line. */
+	const UINT32 bytes = 5U * TDC_DIAG_PLANE_BYTES;
+	void *memory = NULL;
+	UINTPTR pa;
+	if (hd_common_mem_alloc("tdc_diag", &pa, &memory, bytes, DDR_ID0) != HD_OK)
+		return "TDC_DIAGNOSTIC_ALLOC_FAILED";
+
+	tdc_prepare_diagnostic(result);
+	memset(memory, 0, bytes);
+	UINT16 *raw = memory;
+	UINT16 *positive = raw + TDC_DIAG_PIXELS;
+	UINT16 *negative = positive + TDC_DIAG_PIXELS;
+	UINT16 *output = raw + 4U * TDC_DIAG_PIXELS;
+	unsigned sample[TDC_DIAGNOSTIC_POINTS];
+	for (unsigned i = 0; i < TDC_DIAGNOSTIC_POINTS; ++i) {
+		sample[i] = i * (TDC_DIAG_PIXELS - 1U) / (TDC_DIAGNOSTIC_POINTS - 1U);
+		unsigned pixel = sample[i];
+		raw[pixel] = (UINT16)result->raw_in_dn;
+		tdc_split_correction(result->points[i].correction_dn, &positive[pixel], &negative[pixel]);
+	}
+
+	const char *error = NULL;
+	if (hd_common_mem_cache_sync(memory, bytes, HD_COMMON_MEM_DMA_TO_DEVICE) != HD_OK)
+		error = "TDC_DIAGNOSTIC_CACHE_FAILED";
+	else if (tdc_apply_gfx(pa, pa + TDC_DIAG_PLANE_BYTES, pa + 2U * TDC_DIAG_PLANE_BYTES,
+	                       pa + 3U * TDC_DIAG_PLANE_BYTES, pa + 4U * TDC_DIAG_PLANE_BYTES,
+	                       TDC_RAW_WIDTH, TDC_DIAG_HEIGHT) != HD_OK)
+		error = "TDC_DIAGNOSTIC_GFX_FAILED";
+	else if (hd_common_mem_cache_sync(output, TDC_DIAG_PLANE_BYTES, HD_COMMON_MEM_DMA_FROM_DEVICE) != HD_OK)
+		error = "TDC_DIAGNOSTIC_CACHE_FAILED";
+	else {
+		for (unsigned i = 0; i < TDC_DIAGNOSTIC_POINTS; ++i) {
+			TDC_DIAGNOSTIC_POINT *point = &result->points[i];
+			point->gfx_raw_dn = output[sample[i]];
+			point->passed = point->passed &&
+			                point->gfx_raw_dn == result->raw_in_dn - point->correction_dn;
+			result->passed += point->passed;
+		}
+	}
+
+	if (hd_common_mem_free(pa, memory) != HD_OK && !error)
+		error = "TDC_DIAGNOSTIC_FREE_FAILED";
+	return error;
+}
+
+HD_RESULT tdc_apply(HD_VIDEO_FRAME *in_frame,
+		    HD_VIDEO_FRAME *out_frame,
+		    UINTPTR out_pa,
+		    HD_COMMON_MEM_VB_BLK out_blk,
+		    UINT32 raw_width,
+		    UINT32 raw_height)
+{
+	if (in_frame == NULL || out_frame == NULL ||
+	    in_frame->phy_addr[0] == 0 || out_pa == 0 || out_blk == 0) {
+		printf("TDC apply frame buffer is invalid\n");
+		return HD_ERR_NG;
+	}
+	UINTPTR correction_pa = g_tdc.correction[g_tdc_active_bank].pa;
+	if (!correction_pa) {
+		printf("TDC correction table is not ready\n");
+		return HD_ERR_NG;
+	}
+	if (raw_width != TDC_RAW_WIDTH || raw_height != TDC_RAW_HEIGHT) {
+		printf("TDC raw size must be %ux%u, got %ux%u\n",
+		       TDC_RAW_WIDTH, TDC_RAW_HEIGHT, raw_width, raw_height);
+		return HD_ERR_NG;
+	}
+
+	HD_RESULT ret = tdc_apply_gfx(in_frame->phy_addr[0], correction_pa,
+	                              correction_pa + TDC_RAW_BYTES, g_tdc.scratch.pa,
+	                              out_pa, raw_width, raw_height);
+	if (ret != HD_OK)
+		return ret;
+
+	memcpy(out_frame, in_frame, sizeof(*out_frame));
 	out_frame->phy_addr[0] = out_pa;
 	out_frame->blk = out_blk;
-
-	return ret;
+	return HD_OK;
 }
- 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

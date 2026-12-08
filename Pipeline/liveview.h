@@ -2,6 +2,7 @@
 #define LIVEVIEW_H
 #include <stddef.h>
 #include <stdint.h>
+#include "../Correction/TDC/tdc_diagnostic.h"
 
 #define LIVEVIEW_MAX_UVC_FPS 60U
 
@@ -33,6 +34,12 @@ typedef enum {
 	LIVEVIEW_NUC_FINISH_LOW, LIVEVIEW_NUC_FINISH_HIGH, LIVEVIEW_NUC_CANCEL
 } LIVEVIEW_NUC_ACTION;
 const char *liveview_remote_nuc(LIVEVIEW_NUC_ACTION action, void *raw);
+const char *liveview_remote_tdc_capture(void *raw, float *sensor, float *lens);
+const char *liveview_install_tdc_table(const char *temporary, int sensor_table);
+int liveview_reload_tdc_tables(void);
+int liveview_tdc_can_load_tables(void);
+int liveview_tdc_status(char *out, size_t capacity);
+const char *liveview_run_tdc_diagnostic(TDC_DIAGNOSTIC *result);
 int liveview_remote_ffc(int shading);
 #define LIVEVIEW_FFC_RAW_COUNT 4U
 typedef struct {

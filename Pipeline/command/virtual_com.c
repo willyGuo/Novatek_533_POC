@@ -13,6 +13,8 @@
 #include "../../Correction/BPR/bpr.h"
 #include "../../Correction/FFC/ffc_files.h"
 #include "../../Correction/NUC/nuc_files.h"
+#include "../../Correction/TDC/tdc_files.h"
+#include "../../Correction/TDC/tdc_diagnostic.h"
 #include "../../Device/SensorTemp/sensor_temp.h"
 #include "../liveview.h"
 #include "../../app.h"
@@ -297,6 +299,7 @@ static void execute_file(uint32_t id,char *arguments)
         int dpc = info.kind && !strcmp(info.kind, "dpc");
         int nuc_kb = info.kind && !strcmp(info.kind, "nuc_kb");
         int shading = info.kind && !strcmp(info.kind, "ffc_shading");
+        int tdc = info.kind && (!strcmp(info.kind, "tdc_sensor") || !strcmp(info.kind, "tdc_lens"));
         int activate_nuc = nuc_kb && nuc_epoch;
         const char *apply = "restart";
         liveview_control_lock();
@@ -308,6 +311,8 @@ static void execute_file(uint32_t id,char *arguments)
         } else if (!download && !error && (dpc || nuc_kb)) {
             int reload = liveview_reload_uploaded_table(dpc);
             apply = reload == 0 ? "loaded" : reload > 0 ? "next_liveview" : "reload_failed";
+        } else if (!download && !error && tdc) {
+            apply = liveview_tdc_can_load_tables() ? "loaded" : "next_liveview";
         }
         set_upload_busy(cfg_upload_active());
         liveview_control_unlock();
@@ -326,7 +331,7 @@ static void execute_file(uint32_t id,char *arguments)
             return;
         }
         const char *completed = dpc ? "dpc_upload" : nuc_kb ? "nuc_kb_upload" :
-            shading ? "ffc_shading_upload" : "cfg_upload";
+            shading ? "ffc_shading_upload" : tdc ? "tdc_table_upload" : "cfg_upload";
         snprintf(json,sizeof(json),"{\"ok\":true,\"completed\":\"%s\",\"upload_id\":%u,\"path\":\"%s\",\"bytes\":%u,\"crc32\":%u,\"apply\":\"%s\"}",
             completed,info.id,info.target,info.received,info.crc,apply);
     } else if (!strcmp(action,"ABORT")) {
@@ -396,6 +401,31 @@ static const char *send_nuc_raw(uint32_t id, LIVEVIEW_NUC_ACTION action)
             error = "NUC_LIVEVIEW_REQUIRED";
     }
     return error;
+}
+
+static void execute_tdc_capture(uint32_t id)
+{
+    unsigned char *raw = malloc(TDC_RAW_BYTES);
+    if (!raw) { error_response(id, "TDC_MEMORY_FAILED");return; }
+
+    float sensor, lens;
+    uint32_t epoch = virtual_com_session();
+    const char *error = liveview_remote_tdc_capture(raw, &sensor, &lens);
+    if (!error) {
+        uint32_t capture_id = virtual_com_capture_id();
+        int result = virtual_com_raw(id, capture_id, epoch, "tdc", "original",
+            "tdc_original_raw16_640x480.raw", 0, 0, raw, TDC_RAW_BYTES, TDC_RAW_WIDTH, TDC_RAW_HEIGHT, 1);
+        if (result == VCOM_RAW_RETRY)
+            result = virtual_com_raw(id, capture_id, epoch, "tdc", "original",
+                "tdc_original_raw16_640x480.raw", 0, 0, raw, TDC_RAW_BYTES, TDC_RAW_WIDTH, TDC_RAW_HEIGHT, 0);
+        if (result) error = "TDC_RAW_TRANSFER_FAILED";
+    }
+    free(raw);
+    if (error) { error_response(id, error);return; }
+
+    char json[160];
+    snprintf(json, sizeof(json), "{\"ok\":true,\"sensor_c\":%.9g,\"lens_c\":%.9g}", sensor, lens);
+    response(id, json);
 }
 
 static void execute_nuc(uint32_t id, LIVEVIEW_NUC_ACTION action)
@@ -511,15 +541,17 @@ static void execute_hello(uint32_t id)
         "\"link_session\":%u,\"width\":640,\"height\":480,\"container_bits\":16,\"sensor_bits\":12,"
         "\"raw_chunk\":%u,\"raw_ack\":true,\"record_crc_retry\":true,\"snapshot_crc_retry\":true,"
         "\"firmware_dfu\":%s,\"nuc_raw_calibration\":true,\"ffc_raw_capture\":true,"
-        "\"bpr_capture\":true,\"table_upload\":true,"
+        "\"bpr_capture\":true,\"tdc_raw_calibration\":true,\"table_upload\":true,"
         "\"bpr_crc_retry\":true,\"nuc_crc_retry\":true,\"calibration_file_retry\":true,"
         "\"sensor_temperature\":true,\"lens_temperature\":true,"
         "\"cfg_upload\":true,\"file_download\":true,\"cfg_chunk\":%u,\"cfg_max_bytes\":%u,"
         "\"cfg_targets\":{\"app_cfg\":\"%s\",\"isp_cfg\":\"%s\"},"
-        "\"table_targets\":{\"dpc\":\"%s\",\"nuc_kb\":\"%s\",\"ffc_shading\":\"%s\"}}",
+        "\"table_targets\":{\"dpc\":\"%s\",\"nuc_kb\":\"%s\",\"ffc_shading\":\"%s\","
+        "\"tdc_sensor\":\"%s\",\"tdc_lens\":\"%s\"}}",
         app_get_version(),epoch,VCOM_RAW_CHUNK,dfu_update_available()?"true":"false",
         CFG_UPLOAD_CHUNK,CFG_UPLOAD_MAX,
-        app_config_path(),THERMAL_ISP_CONFIG_PATH,BPR_DPC_PATH,NUC_DIR,FFC_SHADING_PATH);
+        app_config_path(),THERMAL_ISP_CONFIG_PATH,BPR_DPC_PATH,NUC_DIR,FFC_SHADING_PATH,
+        TDC_FILE_DCC,TDC_FILE_LC);
     response(id,json);
 }
 
@@ -532,6 +564,12 @@ static void execute_operation(uint32_t id, const VCOM_APP_COMMAND *cmd)
         error_response(id,cfg_upload_info()->downloading ? "FILE_DOWNLOAD_BUSY" : "CFG_UPLOAD_BUSY");return;
     }
     switch (action) {
+    case VCOM_OP_TDC_CAPTURE:
+        execute_tdc_capture(id);break;
+    case VCOM_OP_TDC_RELOAD:
+        if (liveview_reload_tdc_tables()) error_response(id,"TDC_RELOAD_FAILED");
+        else response(id,"{\"ok\":true,\"apply\":\"loaded\"}");
+        break;
     case VCOM_OP_NUC_START:
         execute_nuc(id,LIVEVIEW_NUC_START);break;
     case VCOM_OP_NUC_CANCEL:
@@ -670,7 +708,8 @@ static int app_list_settings(const char *module,char *out,size_t capacity)
     return app_append(out,capacity,&used,"]}");
 }
 static const char *const app_read_commands[] = {
-    "GET system status", "GET liveview status", "GET nuc status", "GET ffc status", "GET raw status",
+    "GET system status", "GET liveview status", "GET nuc status", "GET tdc status", "GET ffc status", "GET raw status",
+    "GET tdc diagnostic",
     "GET gamma enable", "SET gamma enable <value>", "GET shutter state", "SET shutter state <value>",
     "GET sensor temperature", "GET lens temperature",
     "GET sensor gsk", "SET sensor gsk <0x0000-0x03FF>"
@@ -707,7 +746,7 @@ static int app_list_commands(const char *module,char *out,size_t capacity)
         const char *arguments="";
         if (!strcmp(op->operation,"SNAPSHOT")) arguments=" [stage]";
         else if (!strcmp(op->operation,"RECORD")) arguments=" <stage> <count> [BPR]";
-        else if (!strcmp(op->operation,"CAPTURE") || !strcmp(op->operation,"FINISH")) arguments=" <LOW|HIGH>";
+        else if (op->action == VCOM_OP_NUC_CAPTURE || op->action == VCOM_OP_NUC_FINISH) arguments=" <LOW|HIGH>";
         snprintf(text,sizeof(text),"EXEC %s %s%s",op->module,op->operation,arguments);
         if (app_list_item(out,capacity,&used,&first,text)) return -1;
     }
@@ -723,8 +762,34 @@ static int app_list_commands(const char *module,char *out,size_t capacity)
         app_list_item(out,capacity,&used,&first,"@0 ACK <transfer_id> OK|ERROR|RETRY"))) return -1;
     return app_append(out,capacity,&used,"]}");
 }
+static const char *app_tdc_diagnostic_json(char *out, size_t capacity)
+{
+    TDC_DIAGNOSTIC result;
+    const char *error = liveview_run_tdc_diagnostic(&result);
+    if (error) return error;
+    size_t used = 0;
+    if (app_append(out, capacity, &used,
+        "{\"ok\":true,\"diagnostic\":\"tdc_math\",\"synthetic\":true,\"gfx\":true,"
+        "\"reference_c\":%g,\"sensor_c\":%g,\"lens_c\":%g,\"raw_in_dn\":%d,"
+        "\"passed\":%u,\"total\":%u,\"points\":[",
+        result.reference_c, result.sensor_c, result.lens_c, result.raw_in_dn,
+        result.passed, TDC_DIAGNOSTIC_POINTS)) return "TDC_DIAGNOSTIC_RESPONSE_FAILED";
+    for (unsigned i = 0; i < TDC_DIAGNOSTIC_POINTS; ++i) {
+        const TDC_DIAGNOSTIC_POINT *p = &result.points[i];
+        if (app_append(out, capacity, &used,
+            "%s{\"point\":%u,\"sensor_k\":%g,\"lens_k\":%g,\"drift_dn\":%g,"
+            "\"expected_drift_dn\":%g,\"correction_dn\":%d,\"expected_dn\":%d,"
+            "\"predicted_raw_dn\":%d,\"gfx_raw_dn\":%d,\"pass\":%s}",
+            i ? "," : "", i + 1, p->sensor_k, p->lens_k, p->drift_dn, p->expected_drift_dn,
+            p->correction_dn, p->expected_dn, result.raw_in_dn - p->correction_dn,
+            p->gfx_raw_dn, p->passed ? "true" : "false")) return "TDC_DIAGNOSTIC_RESPONSE_FAILED";
+    }
+    return app_append(out, capacity, &used, "]}") ? "TDC_DIAGNOSTIC_RESPONSE_FAILED" : NULL;
+}
+
 static int app_status_json(const char *module,char *out,size_t capacity)
 {
+    if (!strcmp(module,"tdc")) return liveview_tdc_status(out,capacity);
     char snapshot[1024],value[256];size_t used=0;
     if (liveview_remote_status(snapshot,sizeof(snapshot))) return -1;
     if (!strcmp(module,"system")) {
@@ -758,7 +823,7 @@ static void execute(char *line)
         return;
     }
     if (cmd.kind==VCOM_APP_EXECUTE) { execute_operation(id,&cmd);return; }
-    int readonly=cmd.kind==VCOM_APP_CFG_GET || cmd.kind==VCOM_APP_STATUS || cmd.kind==VCOM_APP_GAMMA_GET ||
+    int readonly=cmd.kind==VCOM_APP_CFG_GET || cmd.kind==VCOM_APP_STATUS || cmd.kind==VCOM_APP_TDC_DIAGNOSTIC || cmd.kind==VCOM_APP_GAMMA_GET ||
         cmd.kind==VCOM_APP_SHUTTER_GET || cmd.kind==VCOM_APP_GSK_GET ||
         cmd.kind==VCOM_APP_LIST_MODULES || cmd.kind==VCOM_APP_LIST_COMMANDS || cmd.kind==VCOM_APP_LIST_SETTINGS;
     if (!readonly && nuc_epoch) { error_response(id,"NUC_BUSY");return; }
@@ -818,6 +883,11 @@ runtime_reply:
     }
     case VCOM_APP_STATUS:
         if (app_status_json(cmd.module,json,sizeof(json))) { error_response(id,"STATUS_FAILED");return; }break;
+    case VCOM_APP_TDC_DIAGNOSTIC: {
+        const char *error = app_tdc_diagnostic_json(json, sizeof(json));
+        if (error) { error_response(id, error);return; }
+        break;
+    }
     case VCOM_APP_LIST_SETTINGS:
         if (app_list_settings(cmd.module,json,sizeof(json))) { error_response(id,"SCHEMA_FAILED");return; }break;
     case VCOM_APP_LIST_COMMANDS:

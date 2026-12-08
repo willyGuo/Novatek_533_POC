@@ -144,7 +144,7 @@ Thermal menu
 
 在任一選單的 `>>` 提示直接按 Enter，不會返回上一層或結束程式；使用 `fgets()` 的選單會重畫目前選單，BPR 選單則維持等待輸入。輸入非法字串時會顯示 `Invalid option` 並留在原選單；子選單明確輸入 `0` 或 `q` 才返回上一層，最外層輸入 `q` 才結束程式。
 
-各設定選單只更新 `/mnt/userdata/tiffany_thermal.cfg`，不會立刻修改目前的 runtime。設定完成後，必須由使用者執行 `Liveview Restart` 或重新開機才會套用；程式儲存設定後也會印出相同提示。
+各設定選單會更新 `/mnt/userdata/tiffany_thermal.cfg`，並在存檔後顯示各項設定的套用時機。
 
 ## Liveview
 
@@ -246,7 +246,7 @@ CFG Setting
 - `BPR setting` 提供 BPR 開關與 Bright/Dark 校正門檻。
 - `Shutter / FFC setting` 提供 FFC 開關、週期性 FFC 間隔與關快門等待時間。
 - `NUC setting`：固定兩點 NUC enable；開關會立即套用。
-- `TDC setting`：TDC enable 與 update interval。
+- `TDC setting` 提供 Sensor 和 Lens 各自的補償開關與參考溫度，以及共用的更新間隔。
 - `AGC setting`：Histogram P1/P99 CPU AGC（選項 1）、Weighted Mapping CPU AGC（選項 2）與 Disable all AGC（選項 3）；兩種 AGC 互斥。
 - `ISP setting`：Gamma、Horizontal mirror 與 Pseudo color。
 - `RAW Preprocessing`：CPU 空間／時間前降噪，參數可即時套用並保存 CFG。
@@ -281,8 +281,11 @@ bpr_threshold=15
 ffc_correction=1
 shutter_interval_sec=60
 shutter_close_wait_ms=200
-tdc_correction=1
+tdc_sensor_enable=1
+tdc_lens_enable=1
 tdc_interval_sec=60
+tdc_sensor_reference_temperature_c=25.0
+tdc_lens_reference_temperature_c=25.0
 agc_histogram_p1_p99_enable=0
 ```
 
@@ -299,10 +302,13 @@ agc_histogram_p1_p99_enable=0
 | `ffc_correction` | FFC runtime on/off，程式預設為 `1`；啟動後等待第一個 interval 到期才校正 |
 | `shutter_interval_sec` | 週期性 FFC 間隔，單位為秒，預設 `60`。設為 `0` 可關閉週期性 FFC |
 | `shutter_close_wait_ms` | 快門關閉後開始 FFC 前的等待時間，預設 `200` ms |
-| `tdc_correction` | TDC runtime on/off |
+| `tdc_sensor_enable` | Sensor 補償開關，預設 `1`，存檔後於背景更新 |
+| `tdc_lens_enable` | Lens 補償開關，預設 `1`，存檔後於背景更新 |
 | `tdc_interval_sec` | TDC 更新間隔 |
+| `tdc_sensor_reference_temperature_c` | Sensor 參考溫度，預設 25.0°C，範圍 −40.0 至 125.0°C，步進 0.1°C，存檔後在背景更新補償表 |
+| `tdc_lens_reference_temperature_c` | Lens 參考溫度，預設 25.0°C，範圍 −40.0 至 125.0°C，步進 0.1°C，存檔後在背景更新補償表 |
 | `agc_histogram_p1_p99_enable` | Histogram P1/P99 CPU AGC on/off |
-如果檔案不存在，程式會建立預設 cfg。任何設定修改只寫入 cfg；使用者必須執行 `Liveview Restart` 或重新開機才會套用。
+如果檔案不存在，程式會建立預設 CFG。各項設定依選單或 Device Settings 顯示的時機套用。
 
 ## BPR／DPC
 
@@ -373,33 +379,30 @@ K/B 先寫入 .new，驗證後搭配 .bak 替換正式檔；替換失敗會嘗�
 
 ## TDC
 
-TDC 選單：
+在 Toolkit 的 **Serial Terminal → Calibration → Calibrate TDC** 選擇 **Sensor** 或 **Lens**。
+固定黑體溫度，依序設定該元件的低、高溫並按 **Capture Low**、**Capture High**。
+每點擷取 4 張 `640×480` Original RAW。SoC 提供各張影格的實測 Sensor／Lens 溫度。
+Toolkit 對各溫點的 RAW 與溫度取平均，再以所選元件的實測溫差計算逐像素 `DN/°C`。
 
-```text
-TDC menu
-1. Sensor TDC Calibration
-2. Lens TDC Calibration
-3. Reload
-4. Show Current Sensor Temperature
-5. Show Current Lens Temperature
-0. Back
-```
+| 校正項目 | SoC 檔案 | 格式 |
+|---|---|---|
+| Sensor | `/mnt/userdata/thermal_op/DCC_value.bin` | 640×480 little-endian float32，1,228,800 bytes |
+| Lens | `/mnt/userdata/thermal_op/LC_value.bin` | 640×480 little-endian float32，1,228,800 bytes |
 
-選項 `4` 與 `5` 會呼叫 Sensor／Lens 溫度讀取函式並顯示攝氏值；目前 Sensor 由系統 ADC 讀取，Lens 由 I2C 讀取。不會修改 CFG、TDC table 或目前的 TDC enable 狀態。TDC enable 與 interval 已集中到 `CFG Setting -> TDC setting`。
+Toolkit 自動上傳產生的表。Liveview 運行中，SoC 只會套用已啟用且有有效表的元件。兩者都符合時，會將 Sensor 與 Lens 的補償相加。兩個開關都關閉時，RAW 跳過 TDC。
+Liveview 啟動時先準備第一張補償表。之後每隔 `tdc_interval_sec`，由低優先權的背景 thread 讀溫並計算新表。計算期間 GFX 繼續使用上一張有效表。新表完成後，RAW worker 在影格間切換，再由 GFX 套用補償並將 RAW 交給 NUC。讀溫或快取同步失敗時沿用原表。
 
-Toolkit 的 **Serial Terminal → Temperature** 提供 Sensor、Lens 各自的 **Read**，使用 `GET sensor temperature`、`GET lens temperature` 分別呼叫讀取函式，顯示 °C 小數四位。HELLO 回報 `command_api:2` 與各自的 `sensor_temperature`／`lens_temperature` 能力。各通道獨立回報成功、失敗與逾時；讀取不依賴 TDC enable。
+在 Toolkit 的 **Serial Terminal → Device Settings → TDC** 或 UART 的 **TDC setting** 分別調整 Sensor 和 Lens 的參考溫度。當 TDC 啟用時，存檔會立即排程背景重算。影像沿用上一張有效表直到新表完成。`GET tdc status` 顯示補償表的參考溫度及是否等待更新。SoC 各自用實測溫度減去該元件的參考溫度，再和現有係數表計算補償。載入舊 CFG 時，缺少的欄位會先沿用舊共用值，沒有共用值時則使用 25.0°C。
 
-Virtual COM 的 Application 指令已統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear`、`spatial_mean`、`temporal_basic`、`temporal_motion` 等模組。完整指令與 41 項設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG key、FILE、ACK 與 Framing v1 維持既有格式。
+同一選單可切換 **Sensor TDC** 和 **Lens TDC**。新的開關狀態於背景更新後在影格間套用，TDC 更新只讀取已啟用元件的溫度。舊 CFG 內的 `tdc_correction` 會成為缺少個別開關的元件預設值。
 
-TDC 與 NUC 使用相同的 RAW layout：目前程式預期 VCAP 回傳 active-only `640x480`，active window 為 `(0,0,640,480)`。Sensor/Lens 校正的 Low 與 High 都擷取 4 張完整 RAW；CPU 對全張 `640x480` 做平均並計算 DCC/LC slope。
+UART 的 TDC 選單提供 **Calibrate TDC (Toolkit)** 操作指引、**Reload TDC tables** 與個別溫度讀取。
+Liveview 啟動後，UART 選 `5. Run TDC GFX Diagnostic`，或由 Virtual COM 執行 `GET tdc diagnostic`。
+診斷以固定的 25.0°C 參考溫度和 10 組虛擬係數驗證 CPU 漂移與整數補償，再將虛擬 RAW 和校正量送入 TDC 的 GFX 加減流程。
+表格並列推算值 `Pred RAW` 和從輸出緩衝區實際讀回的 `GFX RAW`，兩者相等且 CPU 檢查一致時顯示 `PASS`。
+Toolkit 的 **Serial Terminal → Sensor & Lens** 也可透過 `GET sensor temperature` 和 `GET lens temperature` 個別讀取溫度。
 
-```text
-DCC table        : 640 x 512 x float32 = 1,310,720 bytes
-LC table         : 640 x 512 x float32 = 1,310,720 bytes
-Correction table : 640 x 512 x int16   =   655,360 bytes
-```
-
-Runtime 每隔 `tdc_interval_sec` 由 CPU 根據 Sensor/Lens 溫度更新完整 correction table；每張 RAW 再由 GFX 對 `640x512` 執行 `output = input - correction`。舊的 `644x516` DCC/LC table 大小不符，啟動時會被拒絕，必須重新執行 Sensor 與 Lens TDC 校正。
+Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear`、`spatial_mean`、`temporal_basic`、`temporal_motion` 等模組。完整指令與 46 項設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
 
 ## FFC 與黑體／快門 Correction
 
@@ -470,7 +473,7 @@ UVC JPEG 同步試驗：`video_output_push_frame()` 送入一張 YUV 後，等�
 
 CPU 降噪、AGC、快照與錄製共用固定 RAW block 的既有映射。硬體寫完後，CPU 讀取前執行 FROM_DEVICE cache 同步。DNS 接 CPU AGC 時直接交接同一個 VA。送給 GFX 的最終 CPU 輸出才執行 TO_DEVICE 同步。VCAP RAW 仍由持有 frame 的 RAW worker 暫時映射。
 
-NUC 成功載入 K/B 後增加校正版本；TDC 只在實際 correction DN 改變時增加版本。手動 NUC／TDC 校正或 reload 會暫停 runtime 使用正在更新的表。上游開關／版本／校正狀態改變後，舊的一般 FFC reference 失效；FFC 開啟時由 RAW worker 先重新取得 shutter reference，之後才恢復 FFC。Denoise／Histogram／Weighted 的歷史也同步重設。Shading C 與一般 FFC reference 是不同的表：更換 NUC／TDC 校正資料後仍應重新做黑體／快門 shading 校正。
+NUC 成功載入 K/B 後增加校正版本。TDC 在第一次建出有效補償表、或後續補償 DN 改變時增加版本。補償值相同時沿用原表。上傳停用元件的 TDC 表只更新係數。上游的有效補償狀態或版本改變後，舊的一般 FFC reference 失效。FFC 開啟時由 RAW worker 重新取得 shutter reference，Denoise／Histogram／Weighted 的歷史也同步重設。Shading C 與一般 FFC reference 是不同的表，更換 NUC／TDC 校正資料後仍應重新做黑體／快門 shading 校正。
 
 | CFG key | 預設 | 行為 |
 |---|---:|---|
@@ -677,7 +680,7 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 - `Pipeline/liveview.c`：在 frame 仍有效時複製 RAW，背景傳送，等待 PC 存檔 ACK。
 - CDC 與 UVC 同時開啟，RTSP 沒有 CDC。Liveview Restart 會讓 COM 重新列舉，須在 PC 重新連線。
 
-Toolkit Serial Terminal 會自動 `HELLO`、`LIST`、`STATUS`。韌體回報 41 個 CFG 設定的群組、範圍、保存值與套用方式。Gamma 以 `GAMMA 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 校正可用 **Calibrate BPR**。UART 仍提供 Bright/Dark BPR 與 TDC 校正。
+Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 46 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 Bright/Dark BPR、TDC 操作指引、重載與讀溫。
 
 Toolkit **File Transfer** 支援原樣上傳 Application CFG 與 ISP CFG，目的地對應上表。韌體校驗完整檔案後替換並保留上一版 `.bak`。收到 Saved 後執行 Liveview Restart 套用。
 

@@ -63,8 +63,11 @@ const VCOM_APP_SETTING vcom_app_settings[] = {
     {"ffc", "shading_enable", "ffc_shading_enable"},
     {"ffc", "interval_sec", "shutter_interval_sec"},
     {"ffc", "close_wait_ms", "shutter_close_wait_ms"},
-    {"tdc", "enable", "tdc_correction"},
+    {"tdc", "sensor_enable", "tdc_sensor_enable"},
+    {"tdc", "lens_enable", "tdc_lens_enable"},
     {"tdc", "interval_sec", "tdc_interval_sec"},
+    {"tdc", "sensor_reference_temperature_c", "tdc_sensor_reference_temperature_c"},
+    {"tdc", "lens_reference_temperature_c", "tdc_lens_reference_temperature_c"},
 };
 const size_t vcom_app_setting_count = sizeof(vcom_app_settings)/sizeof(vcom_app_settings[0]);
 const VCOM_APP_EXEC vcom_app_operations[] = {
@@ -75,6 +78,8 @@ const VCOM_APP_EXEC vcom_app_operations[] = {
     {"nuc", "CAPTURE", VCOM_OP_NUC_CAPTURE, 1, 1},
     {"nuc", "FINISH", VCOM_OP_NUC_FINISH, 1, 1},
     {"nuc", "CANCEL", VCOM_OP_NUC_CANCEL, 0, 0},
+    {"tdc", "CAPTURE", VCOM_OP_TDC_CAPTURE, 0, 0},
+    {"tdc", "RELOAD", VCOM_OP_TDC_RELOAD, 0, 0},
     {"ffc", "RUN RAW", VCOM_OP_FFC_RUN_RAW, 0, 0},
     {"ffc", "RUN", VCOM_OP_FFC_RUN, 0, 0},
     {"ffc", "SHADING", VCOM_OP_FFC_SHADING, 0, 0},
@@ -172,7 +177,10 @@ void vcom_app_parse(char *body,VCOM_APP_COMMAND *out)
         out->kind=writing ? VCOM_APP_SHUTTER_SET : VCOM_APP_SHUTTER_GET;
     else if (!writing && !strcmp(out->parameter,"status") &&
         (!strcmp(out->module,"system") || !strcmp(out->module,"liveview") || !strcmp(out->module,"nuc") ||
+         !strcmp(out->module,"tdc") ||
          !strcmp(out->module,"ffc") || !strcmp(out->module,"raw"))) out->kind=VCOM_APP_STATUS;
+    else if (!writing && !strcmp(out->module,"tdc") && !strcmp(out->parameter,"diagnostic"))
+        out->kind=VCOM_APP_TDC_DIAGNOSTIC;
     else if (!writing && !strcmp(out->parameter,"temperature") && !strcmp(out->module,"sensor")) out->kind=VCOM_APP_SENSOR_TEMPERATURE;
     else if (!writing && !strcmp(out->parameter,"temperature") && !strcmp(out->module,"lens")) out->kind=VCOM_APP_LENS_TEMPERATURE;
     else if (!strcmp(out->parameter,"gsk") && !strcmp(out->module,"sensor"))

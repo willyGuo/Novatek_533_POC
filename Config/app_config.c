@@ -55,8 +55,11 @@ typedef struct {
     int ffc_shading_enable;
 	unsigned int shutter_interval_sec;
 	unsigned int shutter_close_wait_ms;
-	int tdc_correction;
+	int tdc_sensor_enable;
+	int tdc_lens_enable;
 	unsigned int tdc_interval_sec;
+	int tdc_sensor_reference_temperature_tenths;
+	int tdc_lens_reference_temperature_tenths;
 	int agc_histogram_p1_p99_enable;
 	AGC_HISTOGRAM_P1_P99_PARAMS histogram_p1_p99;
 	int agc_weighted_enable;
@@ -237,8 +240,11 @@ static void cfg_initialize_from_runtime(void)
 		ffc_get_shutter_interval_sec();
 	g_app_config.shutter_close_wait_ms =
 		liveview_get_shutter_close_wait_ms();
-	g_app_config.tdc_correction = tdc_is_enabled();
+	g_app_config.tdc_sensor_enable = 1;
+	g_app_config.tdc_lens_enable = 1;
 	g_app_config.tdc_interval_sec = tdc_get_interval_sec();
+	g_app_config.tdc_sensor_reference_temperature_tenths = TDC_DEFAULT_REFERENCE_TEMPERATURE_TENTHS;
+	g_app_config.tdc_lens_reference_temperature_tenths = TDC_DEFAULT_REFERENCE_TEMPERATURE_TENTHS;
 	g_app_config.agc_histogram_p1_p99_enable =
 		agc_histogram_p1_p99_is_enabled();
 	agc_histogram_p1_p99_get_params(&g_app_config.histogram_p1_p99);
@@ -276,18 +282,33 @@ static int cfg_parse_long(const char *value, long *parsed)
 	return 0;
 }
 
-static int cfg_weighted_tenths(const char *text, uint32_t max, uint32_t *out)
+static int cfg_parse_tenths(const char *text, int min, int max, int *out)
 {
     char *end;
     double value, scaled;
     errno = 0;
     value = strtod(text, &end);
+    if (end == text || errno || !isfinite(value)) return -1;
     while (*end == ' ' || *end == '\t') end++;
-    if (end == text || *end || errno || !isfinite(value) || value < 0) return -1;
+    if (*end) return -1;
     scaled = value * 10.0;
-    if (!isfinite(scaled) || scaled > max || fabs(scaled - round(scaled)) > 0.000001) return -1;
-    *out = (uint32_t)round(scaled);
+    if (!isfinite(scaled) || scaled < min || scaled > max || fabs(scaled - round(scaled)) > 0.000001) return -1;
+    *out = (int)round(scaled);
     return 0;
+}
+
+static int cfg_weighted_tenths(const char *text, int max, uint32_t *out)
+{
+    int tenths;
+    if (cfg_parse_tenths(text, 0, max, &tenths) != 0) return -1;
+    *out = (uint32_t)tenths;
+    return 0;
+}
+
+static int cfg_parse_tdc_reference_temperature(const char *text, int *temperature)
+{
+	return cfg_parse_tenths(text, TDC_MIN_REFERENCE_TEMPERATURE_TENTHS,
+	                        TDC_MAX_REFERENCE_TEMPERATURE_TENTHS, temperature);
 }
 
 static int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char *value)
@@ -394,12 +415,19 @@ static int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char
 	} else if (strcmp(key, "shutter_close_wait_ms") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0 || int_value <= 0) return -1;
 		config->shutter_close_wait_ms = (unsigned int)int_value;
-	} else if (strcmp(key, "tdc_correction") == 0) {
-		if (cfg_parse_long(value, &int_value) != 0) return -1;
-		config->tdc_correction = int_value ? 1 : 0;
+	} else if (strcmp(key, "tdc_sensor_enable") == 0) {
+		if (cfg_parse_long(value, &int_value) != 0 || int_value < 0 || int_value > 1) return -1;
+		config->tdc_sensor_enable = (int)int_value;
+	} else if (strcmp(key, "tdc_lens_enable") == 0) {
+		if (cfg_parse_long(value, &int_value) != 0 || int_value < 0 || int_value > 1) return -1;
+		config->tdc_lens_enable = (int)int_value;
 	} else if (strcmp(key, "tdc_interval_sec") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0 || int_value <= 0) return -1;
 		config->tdc_interval_sec = (unsigned int)int_value;
+	} else if (strcmp(key, "tdc_sensor_reference_temperature_c") == 0) {
+		return cfg_parse_tdc_reference_temperature(value, &config->tdc_sensor_reference_temperature_tenths);
+	} else if (strcmp(key, "tdc_lens_reference_temperature_c") == 0) {
+		return cfg_parse_tdc_reference_temperature(value, &config->tdc_lens_reference_temperature_tenths);
 	} else if (strcmp(key, "agc_histogram_p1_p99_enable") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0) return -1;
 		config->agc_histogram_p1_p99_enable = int_value ? 1 : 0;
@@ -421,6 +449,13 @@ static int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char
 		return 1;
 	}
     return 0;
+}
+
+static void cfg_apply_tdc_parameters(const APP_CONFIG_VALUES *config)
+{
+	tdc_set_parameters(config->tdc_sensor_enable, config->tdc_lens_enable,
+	                   config->tdc_sensor_reference_temperature_tenths,
+	                   config->tdc_lens_reference_temperature_tenths);
 }
 
 static int cfg_apply_runtime(const APP_CONFIG_VALUES *config)
@@ -457,7 +492,7 @@ static int cfg_apply_runtime(const APP_CONFIG_VALUES *config)
     ffc_set_startup_enabled(config->ffc_startup_enable);
     ffc_set_shading_enabled(config->ffc_shading_enable);
 	tdc_set_interval_sec(config->tdc_interval_sec);
-	tdc_set_enabled(config->tdc_correction);
+	cfg_apply_tdc_parameters(config);
 	agc_mode_set(config->agc_weighted_enable ? AGC_MODE_WEIGHTED_CPU : config->agc_histogram_p1_p99_enable ?
         AGC_MODE_HISTOGRAM_P1_P99_CPU : AGC_MODE_OFF);
 	return apply_result;
@@ -470,6 +505,12 @@ static int app_config_load_impl(void)
 	APP_CONFIG_VALUES loaded_config;
 	int old_raw_master = -1;
 	unsigned int raw_keys_loaded = 0;
+	int shared_tdc_reference = TDC_DEFAULT_REFERENCE_TEMPERATURE_TENTHS;
+	int sensor_reference_loaded = 0;
+	int lens_reference_loaded = 0;
+	int shared_tdc_enable = 1;
+	int sensor_enable_loaded = 0;
+	int lens_enable_loaded = 0;
 
 	cfg_initialize_from_runtime();
 	loaded_config = g_app_config;
@@ -524,12 +565,27 @@ static int app_config_load_impl(void)
 				old_raw_master = (int)old_enable;
 			else
 				store_ret = -1;
+		} else if (!strcmp(key, "tdc_reference_temperature_c")) {
+			store_ret = cfg_parse_tdc_reference_temperature(value, &shared_tdc_reference);
+		} else if (!strcmp(key, "tdc_correction")) {
+			long legacy_enable;
+			store_ret = cfg_parse_long(value, &legacy_enable);
+			if (store_ret == 0)
+				shared_tdc_enable = legacy_enable != 0;
 		} else {
 			store_ret = cfg_store_pair(&loaded_config, key, value);
 			if (store_ret == 0) {
 				int index = cfg_raw_temporal_key(key);
 				if (index >= 0)
 					raw_keys_loaded |= 1U << index;
+				if (!strcmp(key, "tdc_sensor_reference_temperature_c"))
+					sensor_reference_loaded = 1;
+				if (!strcmp(key, "tdc_lens_reference_temperature_c"))
+					lens_reference_loaded = 1;
+				if (!strcmp(key, "tdc_sensor_enable"))
+					sensor_enable_loaded = 1;
+				if (!strcmp(key, "tdc_lens_enable"))
+					lens_enable_loaded = 1;
 			}
 		}
 		if (store_ret < 0) {
@@ -538,6 +594,16 @@ static int app_config_load_impl(void)
 		}
 	}
 	fclose(fp);
+
+	/* Resolve legacy fallback after parsing so explicit values win in any order. */
+	if (!sensor_reference_loaded)
+		loaded_config.tdc_sensor_reference_temperature_tenths = shared_tdc_reference;
+	if (!lens_reference_loaded)
+		loaded_config.tdc_lens_reference_temperature_tenths = shared_tdc_reference;
+	if (!sensor_enable_loaded)
+		loaded_config.tdc_sensor_enable = shared_tdc_enable;
+	if (!lens_enable_loaded)
+		loaded_config.tdc_lens_enable = shared_tdc_enable;
 
     /* Old files gated Spatial and exactly one Temporal mode with a master switch.
      * An explicit Legacy switch identifies the current three-switch format. */
@@ -640,8 +706,10 @@ static int app_config_get_int_impl(const char *key, int *value)
 		*value = (int)g_app_config.shutter_interval_sec;
 	} else if (strcmp(key, "shutter_close_wait_ms") == 0) {
 		*value = (int)g_app_config.shutter_close_wait_ms;
-	} else if (strcmp(key, "tdc_correction") == 0) {
-		*value = g_app_config.tdc_correction;
+	} else if (strcmp(key, "tdc_sensor_enable") == 0) {
+		*value = g_app_config.tdc_sensor_enable;
+	} else if (strcmp(key, "tdc_lens_enable") == 0) {
+		*value = g_app_config.tdc_lens_enable;
 	} else if (strcmp(key, "tdc_interval_sec") == 0) {
 		*value = (int)g_app_config.tdc_interval_sec;
 	} else if (strcmp(key, "agc_histogram_p1_p99_enable") == 0) {
@@ -707,6 +775,11 @@ static int app_config_update_text_impl(const char *key, const char *value_text)
     } else if (strcmp(key, "runtime_skip_frames") == 0) {
         liveview_set_runtime_skip_frames(g_app_config.runtime_skip_frames);
         printf("Runtime skip saved. Applies on the next frame.\n");
+    } else if (!strcmp(key, "tdc_sensor_enable") || !strcmp(key, "tdc_lens_enable") ||
+               !strcmp(key, "tdc_sensor_reference_temperature_c") ||
+               !strcmp(key, "tdc_lens_reference_temperature_c")) {
+        cfg_apply_tdc_parameters(&g_app_config);
+        printf("TDC setting saved. Applies after the background update.\n");
     } else if (strcmp(key, "ffc_correction") == 0) {
         ret = liveview_set_ffc_enabled(g_app_config.ffc_correction);
         if (ret < 0) { printf("FFC CFG saved; runtime apply failed\n"); return ret; }
@@ -829,11 +902,16 @@ static int app_config_show_file(void)
 	       view.nuc_correction ? "on" : "off");
 
 	printf("\n[TDC]\n");
-	printf("1. %-31s = %d (%s)\n", "tdc_correction",
-	       view.tdc_correction,
-	       view.tdc_correction ? "on" : "off");
-	printf("2. %-31s = %u sec\n", "tdc_interval_sec",
+	printf("1. %-31s = %d (%s)\n", "tdc_sensor_enable",
+	       view.tdc_sensor_enable, view.tdc_sensor_enable ? "on" : "off");
+	printf("2. %-31s = %d (%s)\n", "tdc_lens_enable",
+	       view.tdc_lens_enable, view.tdc_lens_enable ? "on" : "off");
+	printf("3. %-31s = %u sec\n", "tdc_interval_sec",
 	       view.tdc_interval_sec);
+	printf("4. %-31s = %.1f C\n", "tdc_sensor_reference_temperature_c",
+	       view.tdc_sensor_reference_temperature_tenths / 10.0);
+	printf("5. %-31s = %.1f C\n", "tdc_lens_reference_temperature_c",
+	       view.tdc_lens_reference_temperature_tenths / 10.0);
 
 	printf("\n[AGC]\n");
     for (unsigned i=1; i<HIST_CFG_COUNT; ++i) {
@@ -907,6 +985,20 @@ static int app_config_prompt_bool(const char *label, const char *key,
 	}
 
 	return app_config_update_int(key, value);
+}
+
+static int app_config_read_value_text(char *text, int capacity)
+{
+    printf("Value (q cancels): ");
+    if (!fgets(text, capacity, stdin)) return -1;
+    if (!strchr(text, '\n') && !feof(stdin)) {
+        int ch;
+        while ((ch = getchar()) != '\n' && ch != EOF) {}
+        printf("Input too long\n");
+        return 0;
+    }
+    text[strcspn(text, "\r\n")] = '\0';
+    return text[0] != 'q' && text[0] != 'Q';
 }
 
 static const char *app_config_output_mode_name(unsigned int mode)
@@ -1160,29 +1252,50 @@ static int app_config_tdc_menu_run(void)
         APP_CONFIG_VALUES view=cfg_snapshot();
 		printf("----------------------------------------\n");
 		printf("TDC setting\n");
-		printf("1. TDC on/off\n");
-		printf("2. TDC interval\n");
+		printf("1. Sensor TDC on/off\n");
+		printf("2. Lens TDC on/off\n");
+		printf("3. TDC interval\n");
+		printf("4. Sensor reference temperature\n");
+		printf("5. Lens reference temperature\n");
 		printf("0. Back\n");
 		printf("----------------------------------------\n");
-		printf("runtime: TDC=%s, interval=%u sec\n",
-		       tdc_is_enabled() ? "on" : "off",
-		       tdc_get_interval_sec());
-		printf("pending CFG: TDC=%s, interval=%u sec\n",
-		       view.tdc_correction ? "on" : "off",
+		float sensor_reference, lens_reference;
+		unsigned active_components;
+		tdc_get_correction_status(&sensor_reference, &lens_reference, &active_components);
+		printf("runtime: Sensor=%s (%.1f C), Lens=%s (%.1f C), interval=%u sec\n",
+		       active_components & TDC_COMPONENT_SENSOR ? "on" : "off", sensor_reference,
+		       active_components & TDC_COMPONENT_LENS ? "on" : "off", lens_reference, tdc_get_interval_sec());
+		printf("CFG: Sensor=%s (%.1f C), Lens=%s (%.1f C), interval=%u sec\n",
+		       view.tdc_sensor_enable ? "on" : "off", view.tdc_sensor_reference_temperature_tenths / 10.0,
+		       view.tdc_lens_enable ? "on" : "off", view.tdc_lens_reference_temperature_tenths / 10.0,
 		       view.tdc_interval_sec);
 
 		option = app_config_read_option();
 		switch (option) {
 		case 1:
-			ret = app_config_prompt_bool("TDC", "tdc_correction",
-				view.tdc_correction);
+			ret = app_config_prompt_bool("Sensor TDC", "tdc_sensor_enable", view.tdc_sensor_enable);
 			break;
 		case 2:
+			ret = app_config_prompt_bool("Lens TDC", "tdc_lens_enable", view.tdc_lens_enable);
+			break;
+		case 3:
 			ret = app_config_prompt_int("TDC interval",
 				"tdc_interval_sec",
 				(int)view.tdc_interval_sec,
 				1, INT_MAX, " sec");
 			break;
+		case 4:
+		case 5: {
+			char text[64];
+			printf("%s reference temperature (%.1f to %.1f C, step 0.1 C)\n",
+			       option == 4 ? "Sensor" : "Lens", TDC_MIN_REFERENCE_TEMPERATURE_TENTHS / 10.0,
+			       TDC_MAX_REFERENCE_TEMPERATURE_TENTHS / 10.0);
+			int read = app_config_read_value_text(text, sizeof(text));
+			if (read < 0) return ret;
+			if (read > 0) ret = app_config_update_text(option == 4 ? "tdc_sensor_reference_temperature_c" :
+			                                         "tdc_lens_reference_temperature_c", text);
+			break;
+		}
 		case 0:
 		case -1:
 			running = 0;
@@ -1297,15 +1410,9 @@ static int app_config_weighted_menu_run(void)
                 (int)view.weighted.fast_optimize_enable);
         } else {
             char text[64];
-            printf("Value (q cancels): ");
-            if (!fgets(text, sizeof(text), stdin)) return ret;
-            if (!strchr(text, '\n') && !feof(stdin)) {
-                int ch; while ((ch = getchar()) != '\n' && ch != EOF) {}
-                printf("Input too long\n"); continue;
-            }
-            text[strcspn(text, "\r\n")] = 0;
-            if (text[0] == 'q' || text[0] == 'Q') continue;
-            ret = app_config_update_text(keys[option - 1], text);
+            int read = app_config_read_value_text(text, sizeof(text));
+            if (read < 0) return ret;
+            if (read > 0) ret = app_config_update_text(keys[option - 1], text);
         }
     }
 }
@@ -1571,9 +1678,12 @@ static int app_config_save_impl(void)
 		g_app_config.shutter_interval_sec);
 	fprintf(fp, "shutter_close_wait_ms=%u\n",
 		g_app_config.shutter_close_wait_ms);
-	fprintf(fp, "tdc_correction=%d\n", g_app_config.tdc_correction);
+	fprintf(fp, "tdc_sensor_enable=%d\n", g_app_config.tdc_sensor_enable);
+	fprintf(fp, "tdc_lens_enable=%d\n", g_app_config.tdc_lens_enable);
 	fprintf(fp, "tdc_interval_sec=%u\n",
 		g_app_config.tdc_interval_sec);
+	fprintf(fp, "tdc_sensor_reference_temperature_c=%.1f\n", g_app_config.tdc_sensor_reference_temperature_tenths / 10.0);
+	fprintf(fp, "tdc_lens_reference_temperature_c=%.1f\n", g_app_config.tdc_lens_reference_temperature_tenths / 10.0);
 	fprintf(fp, "agc_histogram_p1_p99_enable=%d\n",
 		g_app_config.agc_histogram_p1_p99_enable);
 	fprintf(fp, "agc_histogram_p1_p99_temporal_previous_percent=%u\n",
@@ -1691,8 +1801,13 @@ static const APP_CONFIG_SETTING config_settings[] = {
     {"ffc_correction","FFC","immediate",0,1,1},
     {"ffc_startup_enable","FFC","next_start",0,1,1},
     {"ffc_shading_enable","FFC","frame",0,1,1},
-    {"tdc_correction","TDC","restart",0,1,1},
+    {"tdc_sensor_enable","TDC","immediate",0,1,1},
+    {"tdc_lens_enable","TDC","immediate",0,1,1},
     {"tdc_interval_sec","TDC","restart",1,2147483647,1},
+    {"tdc_sensor_reference_temperature_c","TDC","immediate",
+        TDC_MIN_REFERENCE_TEMPERATURE_TENTHS / 10.0, TDC_MAX_REFERENCE_TEMPERATURE_TENTHS / 10.0,0.1},
+    {"tdc_lens_reference_temperature_c","TDC","immediate",
+        TDC_MIN_REFERENCE_TEMPERATURE_TENTHS / 10.0, TDC_MAX_REFERENCE_TEMPERATURE_TENTHS / 10.0,0.1},
     {"agc_histogram_p1_p99_enable","AGC","frame",0,1,1},
     {"agc_histogram_p1_p99_temporal_previous_percent","Histogram","frame",0,99,1},
     {"agc_histogram_p1_p99_percentile_low","Histogram","frame",0,99,1},
@@ -1733,6 +1848,8 @@ static int cfg_get_text_locked(const char *key,char *out,size_t capacity)
     else if (!strcmp(key,"agc_weighted_gain_limit")) snprintf(out,capacity,"%.1f",g_app_config.weighted.gain_limit_tenths/10.0);
     else if (!strcmp(key,"agc_weighted_gain_limit_low")) snprintf(out,capacity,"%.1f",g_app_config.weighted.gain_limit_low_tenths/10.0);
     else if (!strcmp(key,"agc_weighted_band_weight")) snprintf(out,capacity,"%.1f",g_app_config.weighted.band_weight_tenths/10.0);
+    else if (!strcmp(key,"tdc_sensor_reference_temperature_c")) snprintf(out,capacity,"%.1f",g_app_config.tdc_sensor_reference_temperature_tenths / 10.0);
+    else if (!strcmp(key,"tdc_lens_reference_temperature_c")) snprintf(out,capacity,"%.1f",g_app_config.tdc_lens_reference_temperature_tenths / 10.0);
     else { if (app_config_get_int_impl(key,&value)) return -1; snprintf(out,capacity,"%d",value); }
     return 0;
 }

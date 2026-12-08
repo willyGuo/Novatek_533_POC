@@ -9,6 +9,8 @@
 #include "../../Correction/BPR/bpr_table.h"
 #include "../../Correction/FFC/ffc_files.h"
 #include "../../Correction/NUC/nuc_files.h"
+#include "../../Correction/TDC/tdc_files.h"
+#include "../liveview.h"
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -69,6 +71,11 @@ static int select_target(const char *kind, const char **type, const char **targe
         *exact_size = FFC_SHADING_FILE_BYTES;
         *type = "ffc_shading";
         *target = FFC_SHADING_PATH;
+    } else if (!strcmp(kind, "tdc_sensor") || !strcmp(kind, "tdc_lens")) {
+        int sensor = !strcmp(kind, "tdc_sensor");
+        *type = sensor ? "tdc_sensor" : "tdc_lens";
+        *target = sensor ? TDC_FILE_DCC : TDC_FILE_LC;
+        *exact_size = TDC_TABLE_BYTES;
     } else return -1;
     return 0;
 }
@@ -147,6 +154,12 @@ const char *cfg_upload_end(uint32_t id,uint32_t epoch,int activate_nuc)
     }
     if (!strcmp(upload.info.kind, "ffc_shading")) {
         const char *error = ffc_install_shading_file(upload.temporary);
+        cfg_upload_abort();
+        return error;
+    }
+    int sensor = !strcmp(upload.info.kind, "tdc_sensor");
+    if (sensor || !strcmp(upload.info.kind, "tdc_lens")) {
+        const char *error = liveview_install_tdc_table(upload.temporary, sensor);
         cfg_upload_abort();
         return error;
     }

@@ -43,6 +43,7 @@
 #include "../Correction/FFC/ffc.h"
 #include "../Correction/NUC/nuc.h"
 #include "../Correction/TDC/tdc.h"
+#include "../Correction/TDC/tdc_files.h"
 #include "../Enhancement/AGC/agc_histogram_p1_p99.h"
 #include "../Enhancement/AGC/agc_mode.h"
 #include "../Enhancement/AGC/agc_weighted.h"
@@ -144,7 +145,8 @@
 #define RAW_ACTIVE_W            RAW_SIZE_W
 #define RAW_ACTIVE_H            RAW_SIZE_H
 
-#define TDC_blk_size  (RAW_SIZE_W * RAW_SIZE_H * sizeof(float))
+_Static_assert(RAW_SIZE_W == TDC_RAW_WIDTH && RAW_SIZE_H == TDC_RAW_HEIGHT,
+               "TDC table dimensions must match the NT533 RAW frame");
 
 #define VIDEO_OUTPUT_WIDTH       RAW_ACTIVE_W
 #define VIDEO_OUTPUT_HEIGHT      RAW_ACTIVE_H
@@ -164,6 +166,7 @@ static UINT32 g_shutter_close_wait_ms = DEFAULT_SHUTTER_CLOSE_WAIT_MS;
 static pthread_mutex_t g_raw_copy_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_raw_copy_cond = PTHREAD_COND_INITIALIZER;
 static int g_raw_copy_pending, g_raw_copy_done, g_raw_copy_result;
+static int g_raw_copy_require_open;
 static UINTPTR g_raw_copy_dst_va = 0;
 static UINT32 g_raw_copy_size = 0;
 static volatile int g_yuv_stats_pending = 0;
@@ -211,7 +214,7 @@ static int liveview_prepare_output_directories(void)
 	return 0;
 }
 
-static int liveview_request_raw_copy(UINTPTR dst_va, UINT32 size)
+static int liveview_request_raw_copy(UINTPTR dst_va, UINT32 size, int require_open)
 {
 	struct timespec deadline;
 
@@ -228,6 +231,7 @@ static int liveview_request_raw_copy(UINTPTR dst_va, UINT32 size)
 
 	g_raw_copy_dst_va = dst_va;
 	g_raw_copy_size = size;
+	g_raw_copy_require_open = require_open;
 	g_raw_copy_result = -1;
 	g_raw_copy_done = 0;
 	g_raw_copy_pending = 1;
@@ -246,7 +250,7 @@ static int liveview_request_raw_copy(UINTPTR dst_va, UINT32 size)
 
 static int liveview_copy_next_raw(UINTPTR dst_va, UINT32 size)
 {
-	return liveview_request_raw_copy(dst_va, size);
+	return liveview_request_raw_copy(dst_va, size, 0);
 }
 
 static int liveview_request_yuv_statistics(void)
@@ -400,8 +404,8 @@ static HD_RESULT mem_init(void)
 	// TDC common pool (main)
 	id++;
 	mem_cfg.pool_info[id].type = HD_COMMON_MEM_COMMON_POOL;
-	mem_cfg.pool_info[id].blk_size = TDC_blk_size;
-	mem_cfg.pool_info[id].blk_cnt = 5; // 需要分配給 DCC_K, LC_K, TDC_interval, TDC_PLUS, TDC_MINUS:  5 個 Block
+	mem_cfg.pool_info[id].blk_size = TDC_TABLE_BYTES;
+	mem_cfg.pool_info[id].blk_cnt = 5; /* Two coefficient tables, two correction banks and GFX scratch. */
 	mem_cfg.pool_info[id].ddr_id = DDR_ID0;
 
 	/* IVE pseudo color: 256-byte Y LUT and tightly packed Y output. */
@@ -2902,22 +2906,11 @@ static void liveview_update_temperature_tables_if_needed(
 	UINT64 now_ms = liveview_get_time_ms();
 
 	/*
-	 * Manual BPR/NUC calibration owns the correction tables while it is
-	 * active. Keep the periodic TDC loader out of the same buffers and
-	 * postpone its next check until one full interval after calibration.
+	 * Keep active corrections fixed during manual BPR/NUC calibration.
+	 * Postpone new requests until one full interval after calibration.
 	 */
 	pthread_mutex_lock(&g_manual_calibration_lock);
-	if (g_manual_calibration_active) {
-		*tdc_next_update_ms =
-			now_ms + (UINT64)tdc_get_interval_sec() * 1000U;
-		pthread_mutex_unlock(&g_manual_calibration_lock);
-		return;
-	}
-
-	if (tdc_is_enabled() && now_ms >= *tdc_next_update_ms) {
-		if (tdc_update_correction_table() != HD_OK) {
-			printf("TDC update fail\n");
-		}
+	if (g_manual_calibration_active || tdc_poll_update(now_ms >= *tdc_next_update_ms)) {
 		*tdc_next_update_ms =
 			now_ms + (UINT64)tdc_get_interval_sec() * 1000U;
 	}
@@ -2930,7 +2923,7 @@ static void liveview_sync_ffc_upstream(void)
 	/* Manual calibration replaces its tables outside this mutex while the
 	 * worker bypasses corrections. Read the epoch only after it completes. */
 	if (g_manual_calibration_active) return;
-	ffc_set_upstream_state(nuc_is_enabled(), tdc_is_enabled(),
+	ffc_set_upstream_state(nuc_is_enabled(), tdc_is_active(),
 		nuc_correction_generation(), tdc_correction_generation(),
 		__atomic_load_n(&g_correction_calibration_generation, __ATOMIC_RELAXED));
 }
@@ -2947,7 +2940,7 @@ static int liveview_ffc_needs_refresh(void)
 
 /* Caller holds correction lock so both sets use the same NUC/TDC tables. */
 static int liveview_capture_ffc_average(VIDEO_LIVEVIEW *stream,
-    UINT64 *tdc_next, int test_mode, UINT16 *packed_average, LIVEVIEW_FFC_RAW_CAPTURE *capture)
+    int test_mode, UINT16 *packed_average, LIVEVIEW_FFC_RAW_CAPTURE *capture)
 {
     const size_t pixels = (size_t)RAW_ACTIVE_W * RAW_ACTIVE_H;
     const UINT32 frames = packed_average ? 32U : FFC_AVERAGE_FRAME_COUNT;
@@ -2955,7 +2948,6 @@ static int liveview_capture_ffc_average(VIDEO_LIVEVIEW *stream,
     UINT16 *sample = malloc(pixels * sizeof(*sample));
     UINT32 frame;
     int result = -1;
-    (void)tdc_next;
     if (!sum || !sample) goto done;
     liveview_sync_ffc_upstream();
     for (frame = 0; frame < frames && !stream->cap_exit; ++frame) {
@@ -2966,7 +2958,7 @@ static int liveview_capture_ffc_average(VIDEO_LIVEVIEW *stream,
             printf("FFC calibration capture failed: frame=%u error=%d\n", frame + 1U, status);
             goto done;
         }
-        if (tdc_is_enabled()) {
+        if (tdc_is_active()) {
             status = tdc_apply(current, &tdc_frame, stream->thermal_tdc_out_pa,
                 stream->thermal_tdc_out_blk, RAW_SIZE_W, RAW_SIZE_H);
             if (status == HD_OK) current = &tdc_frame;
@@ -3007,7 +2999,7 @@ static int liveview_capture_ffc_average(VIDEO_LIVEVIEW *stream,
         memcpy((void *)stream->thermal_ffc_out_va, sample, pixels * sizeof(*sample));
         hd_common_mem_flush_cache((void *)stream->thermal_ffc_out_va,
             (UINT32)(pixels * sizeof(*sample)));
-        ffc_set_shading_input_mode(nuc_is_enabled(), tdc_is_enabled(), 0);
+        ffc_set_shading_input_mode(nuc_is_enabled(), tdc_is_active(), 0);
         if (liveview_update_ffc_table_from_average(stream, RAW_SIZE_W * sizeof(UINT16)) != 0)
             goto done;
         if (test_mode && liveview_run_ffc_gfx_test(stream, RAW_SIZE_W * sizeof(UINT16)) != 0)
@@ -3018,12 +3010,6 @@ done:
     free(sample);
     free(sum);
     return result;
-}
-
-static int liveview_run_ffc_calibration(VIDEO_LIVEVIEW *stream,
-    UINT64 *tdc_next, int test_mode, LIVEVIEW_FFC_RAW_CAPTURE *capture)
-{
-    return liveview_capture_ffc_average(stream, tdc_next, test_mode, NULL, capture);
 }
 
 static int liveview_shading_discard_frames(VIDEO_LIVEVIEW *stream)
@@ -3077,13 +3063,13 @@ static int liveview_run_shading_calibration(VIDEO_LIVEVIEW *stream,
 	liveview_sleep_ms(g_shutter_close_wait_ms);
 	if (liveview_shading_discard_frames(stream) != 0) goto done;
 	printf("Shading: capture uniform blackbody, 32 frames (NUC on, FFC bypassed)\n");
-	if (liveview_capture_ffc_average(stream, tdc_next, 1, open_raw, NULL) != 0)
+	if (liveview_capture_ffc_average(stream, 0, open_raw, NULL) != 0)
 		goto done;
 	if (gpio_shutter_close() != 0) goto done;
 	liveview_sleep_ms(g_shutter_close_wait_ms);
 	if (liveview_shading_discard_frames(stream) != 0) goto done;
 	printf("Shading: capture closed shutter, 32 frames (same NUC/TDC)\n");
-	if (liveview_capture_ffc_average(stream, tdc_next, 1, shutter_raw, NULL) != 0)
+	if (liveview_capture_ffc_average(stream, 0, shutter_raw, NULL) != 0)
 		goto done;
 	/* Reopen successfully before publishing a new calibration. */
 	if (gpio_shutter_open() != 0) goto done;
@@ -3091,10 +3077,10 @@ static int liveview_run_shading_calibration(VIDEO_LIVEVIEW *stream,
 	liveview_sleep_ms(g_shutter_close_wait_ms);
 	if (liveview_shading_discard_frames(stream) != 0) goto done;
 	if (stream->cap_exit || ffc_shading_calibrate(open_raw, shutter_raw,
-	        tdc_is_enabled()) != 0) goto done;
+	        tdc_is_active()) != 0) goto done;
 	/* Establish a fresh base from the SAME shutter set; compensation is merged
 	 * by FFC, with unity K, on every later startup/manual/periodic update. */
-	ffc_set_shading_input_mode(nuc_is_enabled(), tdc_is_enabled(),
+	ffc_set_shading_input_mode(nuc_is_enabled(), tdc_is_active(),
 	    0);
 	if (ffc_update_table_from_raw((UINTPTR)shutter_raw, RAW_ACTIVE_W * sizeof(UINT16),
 	        0, 0, RAW_ACTIVE_W, RAW_ACTIVE_H) != 0) goto done;
@@ -3150,9 +3136,7 @@ static int liveview_run_shutter_calibration_cycle(
     }
 
 	if (calibration_ok && (test_mode || force_ffc || ffc_is_enabled())) {
-		if (liveview_run_ffc_calibration(p_stream0,
-						 tdc_next_update_ms,
-						 test_mode, capture) != 0) {
+		if (liveview_capture_ffc_average(p_stream0, test_mode, NULL, capture) != 0) {
 			printf("Shutter calibration failed to update FFC table\n");
 			calibration_ok = 0;
 		}
@@ -3516,8 +3500,8 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 
 	pthread_mutex_lock(&g_raw_copy_lock);
 	if (g_raw_copy_pending && !g_raw_copy_done) {
-		g_raw_copy_result =
-			copy_videoframe_raw(&vcap_video_frame,
+		g_raw_copy_result = g_raw_copy_require_open && gpio_shutter_get_state() != GPIO_SHUTTER_OPEN
+			? -1 : copy_videoframe_raw(&vcap_video_frame,
 					    g_raw_copy_dst_va,
 					    g_raw_copy_size);
 		g_raw_copy_done = 1;
@@ -3556,7 +3540,7 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 	correction_epoch = __atomic_load_n(&g_correction_calibration_generation, __ATOMIC_RELAXED);
 
 	/* Corrections: VCAP -> optional TDC -> optional NUC -> optional FFC. */
-	if (!g_manual_calibration_active && tdc_is_enabled()) {
+	if (!g_manual_calibration_active && tdc_is_active()) {
 		ret = tdc_apply(current_frame,
 				&tdc_video_frame,
 				p_stream0->thermal_tdc_out_pa,
@@ -3594,7 +3578,7 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 	}
 
     liveview_sync_ffc_upstream();
-    ffc_set_shading_input_mode(nuc_is_enabled(), tdc_is_enabled(), 0);
+    ffc_set_shading_input_mode(nuc_is_enabled(), tdc_is_active(), 0);
 	if (!g_manual_calibration_active &&
 	    ffc_is_enabled() && ffc_table_is_ready()) {
 		ret = ffc_apply(current_frame,
@@ -3621,7 +3605,7 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
     {
         RAW_TEMPORAL_DENOISE_PARAMS params;
         unsigned generation = __atomic_load_n(&g_weighted_history_generation, __ATOMIC_RELAXED);
-        unsigned tag = (unsigned)tdc_is_enabled() |
+        unsigned tag = (unsigned)tdc_is_active() |
             ((unsigned)nuc_is_enabled() << 1) |
             ((unsigned)(ffc_is_enabled() && ffc_table_is_ready()) << 2) |
             ((unsigned)bpr_is_enabled() << 3) |
@@ -3927,6 +3911,14 @@ static void *raw_pipeline_thread(void *arg)
 	skip_vcap_frame(p_stream0, g_startup_skip_frames);
 	printf("startup skip %u frame --\r\n", g_startup_skip_frames);
 
+	/* Prepare TDC before the first FFC reference and before streaming RAW. */
+	pthread_mutex_lock(&g_manual_calibration_lock);
+	if (!p_stream0->cap_exit && !g_manual_calibration_active &&
+	    tdc_update_correction_table() == HD_OK) {
+		tdc_next_update_ms = liveview_get_time_ms() + (UINT64)tdc_get_interval_sec() * 1000U;
+	}
+	pthread_mutex_unlock(&g_manual_calibration_lock);
+
 	shutter_calibration_enabled = ffc_is_enabled() && ffc_get_shutter_interval_sec() > 0;
 	g_shutter_next_calibration_ms = 0;
 	g_shutter_reschedule_after_manual_calibration = 0;
@@ -4107,14 +4099,6 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 		.active_width = RAW_ACTIVE_W,
 		.active_height = RAW_ACTIVE_H,
 	};
-	TDC_IMAGE_LAYOUT tdc_layout = {
-		.raw_width = RAW_SIZE_W,
-		.raw_height = RAW_SIZE_H,
-		.active_x = RAW_ACTIVE_X,
-		.active_y = RAW_ACTIVE_Y,
-		.active_width = RAW_ACTIVE_W,
-		.active_height = RAW_ACTIVE_H,
-	};
 
 	memset(stream, 0, sizeof(ctx->stream));
 	ctx->result = 0;
@@ -4236,9 +4220,6 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 		liveview_on_manual_calibration_state);
 	bpr_bind_calibration_state_callback(
 		liveview_on_manual_calibration_state);
-	tdc_bind_runtime(&tdc_layout);
-	tdc_bind_capture_callback(liveview_copy_next_raw);
-    tdc_bind_calibration_state_callback(liveview_on_manual_calibration_state);
 	nuc_init_table();
 	ffc_bind_runtime(stream[0].thermal_ffc_b_plus_va,
 					 stream[0].thermal_ffc_b_minus_va,
@@ -4486,8 +4467,6 @@ static void liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)
 	fos_bind_calibration_state_callback(NULL);
 	bpr_bind_calibration_state_callback(NULL);
 	nuc_bind_runtime(0, 0, 0, 0, 0, NULL);
-	tdc_bind_capture_callback(NULL);
-    tdc_bind_calibration_state_callback(NULL);
 	ffc_bind_runtime(0, 0, 0);
 	pthread_mutex_lock(&g_raw_copy_lock);
 	if (g_raw_copy_pending && !g_raw_copy_done) {
@@ -4514,9 +4493,9 @@ static void liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)
 	}
 	ret = exit_TDC_mem();
 	if (ret != HD_OK) {
-		printf("exit TDC mem fail=%d\n", ret);
+		printf("exit TDC mem failed=%d; retry Stop\n", ret);
+		return;
 	}
-	tdc_bind_runtime(NULL);
 
 	if (ctx->modules_inited) {
 		ret = exit_module();
@@ -4659,6 +4638,81 @@ int liveview_reload_uploaded_table(int is_bpr)
 	pthread_mutex_unlock(&g_manual_calibration_lock);
 	pthread_mutex_unlock(&g_shutter_calibration_lock);
 	return ret == 0 ? 0 : -1;
+}
+
+int liveview_tdc_can_load_tables(void)
+{
+	return g_liveview.running && !g_liveview.stream[0].cap_exit;
+}
+
+int liveview_tdc_status(char *out, size_t capacity)
+{
+	liveview_control_lock();
+	float sensor_reference, lens_reference;
+	unsigned active_components;
+	int reference_pending = tdc_get_correction_status(&sensor_reference, &lens_reference, &active_components);
+	if (!liveview_tdc_can_load_tables())
+		active_components = 0;
+	int n = snprintf(out, capacity,
+		"{\"ok\":true,\"tdc_active\":%s,\"sensor_active\":%s,\"lens_active\":%s,\"sensor_table_loaded\":%s,"
+		"\"lens_table_loaded\":%s,\"interval_sec\":%u,"
+		"\"sensor_reference_temperature_c\":%.1f,\"lens_reference_temperature_c\":%.1f,"
+		"\"reference_update_pending\":%s}",
+		active_components ? "true" : "false",
+		active_components & TDC_COMPONENT_SENSOR ? "true" : "false",
+		active_components & TDC_COMPONENT_LENS ? "true" : "false",
+		tdc_table_loaded(1) ? "true" : "false",
+		tdc_table_loaded(0) ? "true" : "false", tdc_get_interval_sec(),
+		sensor_reference, lens_reference, reference_pending ? "true" : "false");
+	liveview_control_unlock();
+	return n < 0 || (size_t)n >= capacity ? -1 : 0;
+}
+
+const char *liveview_run_tdc_diagnostic(TDC_DIAGNOSTIC *result)
+{
+	liveview_control_lock();
+	const char *error = "TDC_DIAGNOSTIC_LIVEVIEW_REQUIRED";
+	if (g_liveview.running && !g_liveview.stream[0].cap_exit) {
+		pthread_mutex_lock(&g_shutter_calibration_lock);
+		pthread_mutex_lock(&g_manual_calibration_lock);
+		error = liveview_manual_calibration_busy() ? "TDC_BUSY" : tdc_run_diagnostic(result);
+		pthread_mutex_unlock(&g_manual_calibration_lock);
+		pthread_mutex_unlock(&g_shutter_calibration_lock);
+	}
+	liveview_control_unlock();
+	return error;
+}
+
+const char *liveview_install_tdc_table(const char *temporary, int sensor_table)
+{
+	/* FILE END owns the lifecycle lock. Serialize with shutter and RAW correction. */
+	tdc_pause_updates();
+	pthread_mutex_lock(&g_shutter_calibration_lock);
+	pthread_mutex_lock(&g_manual_calibration_lock);
+	const char *error = liveview_manual_calibration_busy() ? "TDC_BUSY" :
+		tdc_install_table(temporary, sensor_table, liveview_tdc_can_load_tables());
+	pthread_mutex_unlock(&g_manual_calibration_lock);
+	pthread_mutex_unlock(&g_shutter_calibration_lock);
+	tdc_resume_updates();
+	return error;
+}
+
+int liveview_reload_tdc_tables(void)
+{
+	liveview_control_lock();
+	int result = -1;
+	if (liveview_tdc_can_load_tables() &&
+	    !liveview_remote_capture_busy() && !virtual_com_upload_busy()) {
+		tdc_pause_updates();
+		pthread_mutex_lock(&g_shutter_calibration_lock);
+		pthread_mutex_lock(&g_manual_calibration_lock);
+		result = tdc_reload_tables();
+		pthread_mutex_unlock(&g_manual_calibration_lock);
+		pthread_mutex_unlock(&g_shutter_calibration_lock);
+		tdc_resume_updates();
+	}
+	liveview_control_unlock();
+	return result;
 }
 
 static int liveview_set_correction_enabled(int is_bpr, int enabled)
@@ -5176,6 +5230,25 @@ const char *liveview_remote_nuc(LIVEVIEW_NUC_ACTION action, void *raw)
     }
     liveview_control_unlock();
     return error;
+}
+
+const char *liveview_remote_tdc_capture(void *raw, float *sensor, float *lens)
+{
+	const char *error = NULL;
+	liveview_control_lock();
+	if (!g_liveview.running || g_liveview.stream[0].cap_exit)
+		error = "TDC_LIVEVIEW_REQUIRED";
+	else if (liveview_remote_capture_busy() || virtual_com_upload_busy() ||
+	         liveview_ffc_request_pending() || __atomic_load_n(&g_shutter_calibrating, __ATOMIC_ACQUIRE))
+		error = "TDC_BUSY";
+	else if (gpio_shutter_get_state() != GPIO_SHUTTER_OPEN)
+		error = "TDC_SHUTTER_CLOSED";
+	else if (tdc_read_temperatures(sensor, lens) != 0)
+		error = "TDC_TEMPERATURE_READ_FAILED";
+	else if (liveview_request_raw_copy((UINTPTR)raw, TDC_RAW_BYTES, 1) != 0)
+		error = "TDC_RAW_CAPTURE_FAILED";
+	liveview_control_unlock();
+	return error;
 }
 
 int liveview_remote_ffc(int shading)
