@@ -48,6 +48,19 @@ HARNESS = r'''
 static int shading_requested, startup_requested, ffc_requested;
 void liveview_control_lock(void) {}
 void liveview_control_unlock(void) {}
+static uint16_t host_gsk = 0x0200;
+static int fail_gsk_value = -1;
+static unsigned host_gsk_writes;
+int liveview_read_gsk(uint16_t *value) { *value=host_gsk; return 0; }
+int liveview_write_gsk(uint16_t value) {
+    ++host_gsk_writes;
+    if ((int)value == fail_gsk_value) {
+        host_gsk = (value & 0x0300) | (host_gsk & 0x00ff);
+        return -1;
+    }
+    host_gsk=value;
+    return 0;
+}
 void liveview_set_runtime_skip_frames(unsigned frames) {
     host_runtime_skip_frames=frames;
     ++host_runtime_skip_updates;
@@ -95,6 +108,17 @@ int main(void) {
     assert(app_config_startup_gsk()==0x016D);
     assert(app_config_set_remote("fps","28")==0);
     assert(app_config_load()==0 && app_config_startup_gsk()==0x016D);
+    assert(app_config_set_sensor_gsk(0x02AB)==NULL && host_gsk==0x02AB);
+    assert(app_config_load()==0 && app_config_startup_gsk()==0x02AB && host_fps==28);
+    host_gsk=0x0123;
+    fail_rename=1;
+    assert(!strcmp(app_config_set_sensor_gsk(0), "SENSOR_GSK_CFG_SAVE_FAILED"));
+    assert(host_gsk==0x0123 && app_config_startup_gsk()==0x02AB);
+    assert(app_config_load()==0 && app_config_startup_gsk()==0x02AB);
+    fail_gsk_value=0x03FF;
+    assert(!strcmp(app_config_set_sensor_gsk(0x03FF), "SENSOR_GSK_WRITE_FAILED"));
+    assert(host_gsk==0x0123 && app_config_startup_gsk()==0x02AB);
+    fail_gsk_value=-1;
     load_denoise_profile("sensor_gsk=0x0000\n");
     assert(app_config_startup_gsk()==0);
     load_denoise_profile("sensor_gsk=0x03FF\n");
@@ -345,6 +369,9 @@ int main(void) {
     int before_apply=host_apply_calls;
     before_skip_updates=host_runtime_skip_updates;
     assert(app_config_install_file(staged)==0 && g_app_config.fps==30 && host_apply_calls==before_apply);
+    unsigned before_gsk_writes=host_gsk_writes;
+    assert(!strcmp(app_config_set_sensor_gsk(0x016D), "SENSOR_GSK_CFG_RESTART_REQUIRED"));
+    assert(host_gsk_writes==before_gsk_writes);
     assert(host_runtime_skip_frames==0 && host_runtime_skip_updates==before_skip_updates);
     assert(access(staged,F_OK)!=0);
     char backup[512];snprintf(backup,sizeof(backup),"%s.bak",APP_CONFIG_PATH);

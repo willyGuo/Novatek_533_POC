@@ -131,6 +131,9 @@ int main(int argc,char **argv)
     rx("@166 SET sensor gsk 0x0000\r\n");wait_reply(166,"SENSOR_GSK_WRITE_FAILED");
     gsk_read_error=1;
     rx("@167 GET sensor gsk\r\n");wait_reply(167,"SENSOR_GSK_READ_FAILED");
+    gsk_save_error=1;
+    rx("@186 SET sensor gsk 0x02AB\r\n");wait_reply(186,"SENSOR_GSK_CFG_SAVE_FAILED");
+    assert(gsk_value==0x016D);
     rx("@105 GET sensor temperature\r\n");wait_reply(105,"\"value\":31.1250");
     assert(sensor_reads==1 && !lens_reads);
     rx("@106 GET lens temperature\r\n");wait_reply(106,"\"value\":-5.0625");
@@ -301,7 +304,9 @@ def main():
         assert not mismatch["pass"] and mismatch["predicted_raw_dn"] == 1990 and mismatch["gfx_raw_dn"] == 1991
         assert replies[105]["module"] == "sensor" and replies[106]["module"] == "lens"
         assert replies[161] == {"ok": True, "module": "sensor", "parameter": "gsk",
-                                "value": "0x016D", "apply": "runtime_only", "persistent": False}
+                                "value": "0x016D", "apply": "immediate", "persistent": True}
+        assert replies[165]["apply"] == "runtime_only" and replies[165]["persistent"] is False
+        assert replies[186]["ok"] is False
         print("PASS: 48 setting descriptors, exact 46-CFG coverage and unchanged binary CRC/header")
 
 

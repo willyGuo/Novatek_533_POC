@@ -865,14 +865,16 @@ runtime_reply:
     case VCOM_APP_GSK_GET:
     case VCOM_APP_GSK_SET: {
         uint16_t gsk;
-        if (cmd.kind == VCOM_APP_GSK_SET) {
+        int writing = cmd.kind == VCOM_APP_GSK_SET;
+        if (writing) {
             if ((strncmp(cmd.value, "0x", 2) && strncmp(cmd.value, "0X", 2)) ||
                 parse_gsk_hex(cmd.value, &gsk)) {
                 error_response(id, "INVALID_GSK_VALUE");
                 return;
             }
-            if (liveview_write_gsk(gsk)) {
-                error_response(id, "SENSOR_GSK_WRITE_FAILED");
+            const char *error = app_config_set_sensor_gsk(gsk);
+            if (error) {
+                error_response(id, error);
                 return;
             }
         } else if (liveview_read_gsk(&gsk)) {
@@ -880,7 +882,8 @@ runtime_reply:
             return;
         }
         snprintf(json, sizeof(json), "{\"ok\":true,\"module\":\"sensor\",\"parameter\":\"gsk\","
-                 "\"value\":\"0x%04X\",\"apply\":\"runtime_only\",\"persistent\":false}", (unsigned)gsk);
+                 "\"value\":\"0x%04X\",\"apply\":\"%s\",\"persistent\":%s}", (unsigned)gsk,
+                 writing ? "immediate" : "runtime_only", writing ? "true" : "false");
         break;
     }
     case VCOM_APP_SENSOR_TEMPERATURE:

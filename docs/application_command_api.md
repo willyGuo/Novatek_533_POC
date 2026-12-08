@@ -113,15 +113,15 @@ GET sensor gsk
 SET sensor gsk 0x016D
 ```
 
-SET 接受 `0x0000` 到 `0x03FF`。GET 讀取感測器，SET 寫入後回讀驗證。成功時回傳四位十六進位值，僅即時生效。
+SET 接受 `0x0000` 到 `0x03FF`，寫入後回讀驗證，並將 `sensor_gsk` 儲存至 `/mnt/userdata/tiffany_thermal.cfg`。兩項操作都成功後回覆如下。GET 回傳感測器目前值，回覆為 `apply:"runtime_only"`、`persistent:false`。
 
 ```json
-{"ok":true,"module":"sensor","parameter":"gsk","value":"0x016D","apply":"runtime_only","persistent":false}
+{"ok":true,"module":"sensor","parameter":"gsk","value":"0x016D","apply":"immediate","persistent":true}
 ```
 
-輸入錯誤回覆 `INVALID_GSK_VALUE`。讀取失敗回覆 `SENSOR_GSK_READ_FAILED`，寫入或回讀驗證失敗回覆 `SENSOR_GSK_WRITE_FAILED`。UART 從主選單進入 **9. Lynred GSK**，按 `w` 後在 `0x` 提示後輸入 `016D`，按 `r` 讀取目前值。
+輸入錯誤回覆 `INVALID_GSK_VALUE`。讀取失敗回覆 `SENSOR_GSK_READ_FAILED`，寫入或回讀驗證失敗回覆 `SENSOR_GSK_WRITE_FAILED`。CFG 存檔失敗回覆 `SENSOR_GSK_CFG_SAVE_FAILED`，並還原原先的硬體值。若無法還原，回覆 `SENSOR_GSK_RESTORE_FAILED`。剛上傳 Application CFG 時，先執行 **Restart Liveview** 載入檔案，否則 SET 回覆 `SENSOR_GSK_CFG_RESTART_REQUIRED`。
 
-要在開機時套用固定值，在 `/mnt/userdata/tiffany_thermal.cfg` 填入 `sensor_gsk=0x016D`。支援 `0x0000`～`0x03FF`，預設 `off`，缺少欄位時也會略過寫入。可用 Toolkit 的 **Application CFG** 上傳，於下次開機或 **Restart Liveview** 時生效。SoC 在 Sensor 初始化後寫入並回讀，失敗會記錄結果並繼續啟動影像。Toolkit 和 UART 的即時 GSK Write 仍只調整目前的硬體值。
+開機或 **Restart Liveview** 時，SoC 在 Sensor 初始化後套用 CFG 的 `sensor_gsk`。預設 `off`，缺少欄位時也略過寫入。也可用 Toolkit 的 **Application CFG** 上傳帶有該欄位的設定檔。UART 的 **9. Lynred GSK** 選單提供即時試調，按 `w` 後在 `0x` 提示後輸入 `016D`，按 `r` 讀取目前值。
 
 ## 狀態
 

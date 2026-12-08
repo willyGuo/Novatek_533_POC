@@ -272,6 +272,12 @@ int liveview_write_gsk(uint16_t value)
     gsk_value = value;
     return 0;
 }
+static int gsk_save_error;
+const char *app_config_set_sensor_gsk(uint16_t value)
+{
+    if (gsk_save_error) return "SENSOR_GSK_CFG_SAVE_FAILED";
+    return liveview_write_gsk(value) ? "SENSOR_GSK_WRITE_FAILED" : NULL;
+}
 int liveview_restart(void) {assert(strstr(reply,"reconnect_required"));++actions;return 0;}
 static void wait_reply(uint32_t id,const char *match)
 {

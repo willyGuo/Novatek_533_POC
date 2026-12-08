@@ -1792,6 +1792,47 @@ save_fail:
 int app_config_load(void) { int ret; cfg_lock(); ret=app_config_load_impl(); cfg_unlock(); return ret; }
 int app_config_save(void) { int ret; cfg_lock(); ret=app_config_save_impl(); cfg_unlock(); return ret; }
 int app_config_startup_gsk(void) { return cfg_snapshot().sensor_gsk; }
+
+const char *app_config_set_sensor_gsk(uint16_t value)
+{
+	const char *error = NULL;
+	uint16_t previous, actual;
+
+	if (value > ATTO_GSK_MAX)
+		return "INVALID_GSK_VALUE";
+
+	liveview_control_lock();
+	cfg_lock();
+	if (g_app_config_uploaded) {
+		error = "SENSOR_GSK_CFG_RESTART_REQUIRED";
+		goto done;
+	}
+	if (liveview_read_gsk(&previous) != 0) {
+		error = "SENSOR_GSK_READ_FAILED";
+		goto done;
+	}
+	if (liveview_write_gsk(value) != 0) {
+		error = "SENSOR_GSK_WRITE_FAILED";
+	} else {
+		cfg_initialize_from_runtime();
+		int saved_gsk = g_app_config.sensor_gsk;
+		g_app_config.sensor_gsk = value;
+		if (app_config_save_impl() != 0) {
+			g_app_config.sensor_gsk = saved_gsk;
+			error = "SENSOR_GSK_CFG_SAVE_FAILED";
+		}
+	}
+	if (error && (liveview_read_gsk(&actual) != 0 || actual != previous) &&
+	    liveview_write_gsk(previous) != 0) {
+		printf("GSK restore to 0x%04X failed after %s\n", (unsigned int)previous, error);
+		error = "SENSOR_GSK_RESTORE_FAILED";
+	}
+done:
+	cfg_unlock();
+	liveview_control_unlock();
+	return error;
+}
+
 int app_config_get_int(const char *key,int *value) { int ret; cfg_lock(); ret=app_config_get_int_impl(key,value); cfg_unlock(); return ret; }
 int app_config_update_text(const char *key,const char *value)
 {

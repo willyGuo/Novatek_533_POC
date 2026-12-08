@@ -1,6 +1,7 @@
 #ifndef APP_CONFIG_H
 #define APP_CONFIG_H
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct {
     const char *key, *group, *apply;
@@ -18,6 +19,8 @@ int app_config_load(void);
 int app_config_save(void);
 /* Returns -1 when the CFG does not request a startup GSK override. */
 int app_config_startup_gsk(void);
+/* Apply and save GSK, returning NULL on success or an application error name. */
+const char *app_config_set_sensor_gsk(uint16_t value);
 int app_config_menu_run(void);
 int app_config_update_int(const char *key, int value);
 int app_config_get_int(const char *key, int *value);
