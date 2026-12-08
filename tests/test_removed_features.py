@@ -43,7 +43,7 @@ int main(void) {
         count++;
     }
     fclose(fp); assert(count >= 15);
-    assert(c.fps == 30 && c.output_mode == 0 && c.nuc_correction == 1);
+    assert(c.fps == 30 && c.nuc_correction == 1);
     assert(cfg_store_pair(&c, "agc_histogram_p1_p99_enable", "1") == 0);
     assert(c.agc_histogram_p1_p99_enable == 1);
     assert(cfg_store_pair(&c, "agc_weighted_enable", "1") == 0);
@@ -67,10 +67,9 @@ int main(void) {
     assert(cfg_store_pair(&c, "agc_histogram_p1_p99_temporal_previous_percent", "100") == -1);
     assert(c.histogram_p1_p99.temporal_previous_percent == 99);
     assert(cfg_store_pair(&c, "fps", "bad") == -1 && c.fps == 30);
-    assert(cfg_store_pair(&c, "output_mode", "2") == -1);
     assert(cfg_store_pair(&c, "pseudo_color_mode", "3") == 0);
     assert(cfg_store_pair(&c, "pseudo_color_mode", "4") == -1);
-    const char *removed[] = {"cfg_boot_load", "clahe_enable", "dde_enable",
+    const char *removed[] = {"output_mode", "cfg_boot_load", "clahe_enable", "dde_enable",
         "agc_fieldscale_enable", "agc_min_max_tone_curve_enable",
         "videoproc_af_enable", "videoproc_wdr_enable",
         "videoproc_defog_enable", "videoproc_3dnr_enable",

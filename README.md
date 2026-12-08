@@ -204,7 +204,7 @@ RAW Statistics（包含開機第一張 RAW 的統計）已移除。YUV Statistic
 - `display_diag_NNNN_videoproc_y8_640x512.raw`：VideoProc 後、JPEG 前的 8-bit Y plane，固定為 `640 * 512 = 327680 bytes`
 - `display_diag_NNNN_uvc_mjpeg_640x512.jpg`：UVC encoder 產生、送往 USB 前的單張 MJPEG bitstream；檔案大小依影像內容而變動
 
-兩個檔案共用相同的 `NNNN` 診斷編號且不覆蓋既有檔案。OUT1 YUV 與 OUT0 encoder 由不同執行緒取得，因此是同一次請求附近的 frame，不保證為硬體鎖定的相同 timestamp。RTSP mode 只保存 Y8，沒有 JPEG 診斷檔。
+兩個檔案共用相同的 `NNNN` 診斷編號且不覆蓋既有檔案。OUT1 YUV 與 OUT0 encoder 由不同執行緒取得，因此是同一次請求附近的 frame，不保證為硬體鎖定的相同 timestamp。
 
 即時 RAW pipeline：
 
@@ -272,7 +272,6 @@ Liveview 啟動時，若 `/mnt/userdata/` 缺少 CFG，會先從舊的 `/mnt/app
 ```ini
 # Tiffany thermal user settings
 fps=30
-output_mode=0
 startup_skip_frames=30
 runtime_skip_frames=0
 nuc_correction=1
@@ -469,7 +468,7 @@ Histogram 與 Weighted 失敗時丟棄當張，不送出未經 AGC、但 ISP ton
 
 VCAP／RAWALL frame 使用 `Pipeline/frame_lease.h` 保存持有狀態；釋放失敗保留原 descriptor，停止後再重試。UVC 使用兩個 2 MiB 傳輸 buffer。Encoder worker 複製後即可釋放 bitstream，USB worker 依序提交並等待完成。兩個 buffer 都在使用時跳過新到的預覽影格，Stop 會列出因佇列滿而跳過的張數。USB 等待失敗時保留正在傳輸的 buffer 至 UVAC 關閉。Stop 先 join CDC、encoder 與 USB worker，再關閉 USB、釋放記憶體。清理尚未成功時，Start／Restart 會要求先重試 Stop。
 
-UVC JPEG 同步試驗：`video_output_push_frame()` 送入一張 YUV 後，等待 encoder worker 取得相同 timestamp 的 JPEG、完成必要的 USB buffer 複製並成功歸還 bitstream，才返回成功，讓顯示 worker 釋放這張 YUV 並取得下一張。JPEG 同時最多一張輸入，不加入固定 sleep、不等待 USB 傳輸完成，RTSP 維持原流程。沒有 UVC host 或 USB queue 已滿時，encoder 仍持續取出／歸還 JPEG，並通知完成，避免相互等待。不匹配的 JPEG 會歸還給 encoder，USB 和快照都只接收與當前輸入 timestamp 相符的 JPEG。第一筆不匹配會印出輸入／輸出 timestamp。500 ms 仍未確認完成即停止管線，YUV／VPE output 引用保留到 encoder 成功停止後再釋放。Liveview Stop 先通知取消等待，再 join 顯示 worker。啟動會印出 `UVC JPEG completion wait enabled: one YUV in flight, timeout=500 ms`；Stop 列出 completed／unmatched／timeouts。這是用來查 30 FPS 舊畫面閃回的單點同步試驗；實際 FPS、JPEG timestamp 傳遞與閃回結果仍需上板確認，不能將降至 15 FPS 視為修復。
+UVC JPEG 同步試驗：`uvc_output_push_frame()` 送入一張 YUV 後，等待 encoder worker 取得相同 timestamp 的 JPEG、完成必要的 USB buffer 複製並成功歸還 bitstream，才返回成功，讓顯示 worker 釋放這張 YUV 並取得下一張。JPEG 同時最多一張輸入，不加入固定 sleep、不等待 USB 傳輸完成。沒有 UVC host 或 USB queue 已滿時，encoder 仍持續取出／歸還 JPEG，並通知完成，避免相互等待。不匹配的 JPEG 會歸還給 encoder，USB 和快照都只接收與當前輸入 timestamp 相符的 JPEG。第一筆不匹配會印出輸入／輸出 timestamp。500 ms 仍未確認完成即停止管線，YUV／VPE output 引用保留到 encoder 成功停止後再釋放。Liveview Stop 先通知取消等待，再 join 顯示 worker。啟動會印出 `UVC JPEG completion wait enabled: one YUV in flight, timeout=500 ms`；Stop 列出 completed／unmatched／timeouts。這是用來查 30 FPS 舊畫面閃回的單點同步試驗；實際 FPS、JPEG timestamp 傳遞與閃回結果仍需上板確認，不能將降至 15 FPS 視為修復。
 
 CPU 降噪、AGC、快照與錄製共用固定 RAW block 的既有映射。硬體寫完後，CPU 讀取前執行 FROM_DEVICE cache 同步。DNS 接 CPU AGC 時直接交接同一個 VA。送給 GFX 的最終 CPU 輸出才執行 TO_DEVICE 同步。VCAP RAW 仍由持有 frame 的 RAW worker 暫時映射。
 
@@ -678,9 +677,9 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 - `Pipeline/command/vcom_protocol.c/.h`：獨立的長度、CRC32 與封包編碼。
 - `Pipeline/command/virtual_com.c/.h`：應用程式生命週期的命令 worker，透過既有 CFG／Liveview API 執行操作；獨立於 CDC RX，因此重啟不會讓 RX join 自己。
 - `Pipeline/liveview.c`：在 frame 仍有效時複製 RAW，背景傳送，等待 PC 存檔 ACK。
-- CDC 與 UVC 同時開啟，RTSP 沒有 CDC。Liveview Restart 會讓 COM 重新列舉，須在 PC 重新連線。
+- CDC 與 UVC 同時開啟。Liveview Restart 會讓 COM 重新列舉，須在 PC 重新連線。
 
-Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 46 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 Bright/Dark BPR、TDC 操作指引、重載與讀溫。
+Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 45 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 Bright/Dark BPR、TDC 操作指引、重載與讀溫。
 
 Toolkit **File Transfer** 支援原樣上傳 Application CFG 與 ISP CFG，目的地對應上表。韌體校驗完整檔案後替換並保留上一版 `.bak`。收到 Saved 後執行 Liveview Restart 套用。
 

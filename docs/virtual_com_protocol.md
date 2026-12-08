@@ -89,7 +89,7 @@ Snapshot 與 Recording 開始前共用 RAW 階段檢查。指定 `agc` 時需要
 
 一般文字，例如 `hello`，維持 `[CDC Echo] hello` 測試用途。正式回覆、事件及 RAW 全部使用以下 binary frame，不能用純文字終端直接解碼 RAW。
 
-UART 提供 Bright/Dark BPR，以及 TDC 校正指引、重載和讀溫。切換 output_mode=RTSP 並重啟後需要 UART 切回 UVC，才能重新使用 CDC。
+UART 提供 Bright/Dark BPR，以及 TDC 校正指引、重載和讀溫。
 
 ## NUC 兩點校正
 
@@ -230,7 +230,7 @@ FFC 到期時會先完成正在傳送的錄影 RAW，再執行快門校正。校
 
 下表是內部 CFG key 與既有套用規則；API 2 對外的 module／parameter 對照見 [新版指令表](application_command_api.md)。
 
-`frame`：下一張相關 frame；`immediate`：立即要求套用；`next_start`：下一次啟動；`restart`：重啟才套用；`restart_disconnect`：重啟並可能失去 CDC。FFC enable 在沒有可用 table 時先排程校正，並非收到 SET 回覆即已完成補償。
+`frame` 於下一張相關 frame 套用，`immediate` 立即要求套用，`next_start` 於下一次啟動套用，`restart` 需重啟。FFC enable 在沒有可用 table 時先排程校正，完成校正後才會套用補償。
 
 Histogram 與 Weighted enable 互斥；SET 後重新 LIST 取得連動的新值。Histogram 必須 low < high；Spatial kernel 只允許 3／5／9；動態保護 hysteresis 必須小於 motion threshold。小數設定只接受一位有效小數。無效值或保存失敗回覆 rejected，沿用既有 rollback。
 
@@ -238,7 +238,6 @@ Histogram 與 Weighted enable 互斥；SET 後重新 LIST 取得連動的新值�
 
 | Key | Group | Range / step | Apply |
 |---|---|---|---|
-| `output_mode` | Liveview | 0..1 / 1 | restart_disconnect |
 | `liveview_mirror` | Display | 0..1 / 1 | restart |
 | `pseudo_color_mode` | Display | 0..3 / 1 | frame |
 | `fps` | Liveview | 1..60 / 1 | restart |

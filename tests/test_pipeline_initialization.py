@@ -51,10 +51,10 @@ typedef struct {
 typedef struct { unsigned mode; } HD_VIDEOPROC_CROP;
 typedef struct { unsigned id, gain[3]; } ISPT_C_GAIN;
 typedef struct { int snapshot_writer_started; } TEST_START_CONTEXT;
-typedef struct { unsigned opened; } VIDEO_OUTPUT;
+typedef struct { unsigned opened; } UVC_OUTPUT;
 typedef struct {
     HD_PATH_ID cap_ctrl, proc_ctrl, cap_path, proc_path;
-    VIDEO_OUTPUT video_output;
+    UVC_OUTPUT uvc_output;
 } VIDEO_LIVEVIEW;
 enum {
     HD_VIDEOCAP_PARAM_SYSCAPS = 1, HD_VIDEOCAP_PARAM_DRV_CONFIG,
@@ -95,10 +95,9 @@ enum {
 #define CAP_OUT_FMT 17
 #define VCAP_OUTPUT_DEPTH 1
 #define VIDEOCAP_ALG_FUNC 0
-#define VIDEO_OUTPUT_WIDTH 640
-#define VIDEO_OUTPUT_HEIGHT 480
-#define RTSP_OUTPUT_BITRATE_BPS (4U * 1024U * 1024U)
-static unsigned g_thermal_pipeline_id, g_output_mode;
+#define RAW_ACTIVE_W 640
+#define RAW_ACTIVE_H 480
+static unsigned g_thermal_pipeline_id;
 static unsigned g_fps = 30, g_runtime_skip_frames;
 #define RAW_STAGE_COUNT(stream, field) ((void)0)
 static UINT64 host_time_ms;
@@ -160,13 +159,13 @@ static HD_RESULT vendor_videoproc_set(HD_PATH_ID path, unsigned key, void *data)
 { assert(path && data); return call(key); }
 static HD_RESULT hd_videocap_init(void) { return call(CALL_CAP_INIT); }
 static HD_RESULT hd_videoproc_init(void) { return call(CALL_PROC_INIT); }
-static HD_RESULT video_output_module_init(void) { return call(CALL_OUTPUT_INIT); }
+static HD_RESULT hd_videoenc_init(void) { return call(CALL_OUTPUT_INIT); }
 static HD_RESULT hd_gfx_init(void) { return call(CALL_GFX_INIT); }
 static HD_RESULT hd_videocap_uninit(void)
 { cleanup_keys[cleanup_calls++] = CALL_CAP_UNINIT; return HD_OK; }
 static HD_RESULT hd_videoproc_uninit(void)
 { cleanup_keys[cleanup_calls++] = CALL_PROC_UNINIT; return HD_OK; }
-static HD_RESULT video_output_module_uninit(void)
+static HD_RESULT hd_videoenc_uninit(void)
 { cleanup_keys[cleanup_calls++] = CALL_OUTPUT_UNINIT; return HD_OK; }
 static HD_RESULT vendor_isp_set_common(unsigned key, const ISPT_C_GAIN *cgain)
 {
@@ -175,11 +174,10 @@ static HD_RESULT vendor_isp_set_common(unsigned key, const ISPT_C_GAIN *cgain)
     return call(CALL_CGAIN);
 }
 static int snapshot_writer_start(void) { return call(CALL_SNAPSHOT_START); }
-static HD_RESULT video_output_open(VIDEO_OUTPUT *output, unsigned mode,
-    unsigned width, unsigned height, unsigned fps, unsigned bitrate, unsigned isp_id)
+static HD_RESULT uvc_output_open(UVC_OUTPUT *output,
+    unsigned width, unsigned height, unsigned fps, unsigned isp_id)
 {
-    (void)mode; (void)isp_id;
-    assert(width == 640 && height == 480 && fps == 30 && bitrate);
+    assert(width == 640 && height == 480 && fps == 30 && isp_id == g_thermal_pipeline_id);
     HD_RESULT ret = call(CALL_OUTPUT_OPEN);
     if (ret == HD_OK) output->opened = 1;
     return ret;
@@ -430,7 +428,7 @@ int main(void)
         assert(stream.proc_ctrl == (fail && fail <= 4 ? 0U : 1004U));
         assert(stream.cap_path == (fail && fail <= 10 ? 0U : 1010U));
         assert(stream.proc_path == (fail && fail <= 11 ? 0U : 1011U));
-        assert(stream.video_output.opened == (fail ? 0U : 1U));
+        assert(stream.uvc_output.opened == (fail ? 0U : 1U));
     }
     for (unsigned fail = 0; fail <= 4; ++fail) {
         reset(fail);

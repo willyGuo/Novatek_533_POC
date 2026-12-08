@@ -304,7 +304,7 @@ int main(void) {
     assert(app_config_load()==0);
     assert(!memcmp(&old_histogram,&g_app_config.histogram_p1_p99,sizeof(old_histogram)));
     char value_text[48];
-    assert(app_config_setting_count()==46);
+    assert(app_config_setting_count()==45);
     const APP_CONFIG_SETTING *fps_setting=NULL, *runtime_skip_setting=NULL;
     unsigned required_settings=0;
     for (size_t i=0; i<app_config_setting_count(); ++i) {
@@ -315,13 +315,12 @@ int main(void) {
         if (!strcmp(setting->key,"bpr_threshold")) required_settings|=2;
         if (!strcmp(setting->key,"raw_temporal_denoise_motion_hold_frames")) required_settings|=4;
         if (!strcmp(setting->key,"raw_temporal_denoise_legacy_enable")) required_settings|=8;
-        if (!strcmp(setting->apply,"restart_disconnect")) required_settings|=16;
         if (!strcmp(setting->key,"fps")) fps_setting=setting;
         if (!strcmp(setting->key,"runtime_skip_frames")) runtime_skip_setting=setting;
     }
     assert(fps_setting && !strcmp(fps_setting->apply,"restart"));
     assert(runtime_skip_setting && !strcmp(runtime_skip_setting->apply,"frame"));
-    assert(required_settings==31);
+    assert(required_settings==15);
     assert(app_config_set_remote("runtime_bpr_enable","1")<0);
     assert(app_config_set_remote("runtime_bpr_threshold","15")<0);
     assert(app_config_get_text("runtime_bpr_enable",value_text,sizeof(value_text))<0);
@@ -362,7 +361,7 @@ int main(void) {
     assert(strstr(old_file,"raw_temporal_denoise_legacy_enable=1"));
     assert(!strstr(old_file,"raw_temporal_denoise_enable="));
     assert(!strstr(old_file,"sensor_fps="));
-    const char profile[]="\xef\xbb\xbf" "fps=25\r\nruntime_skip_frames=2\r\n# old profile\r\nunknown_setting=1\r\n";
+    const char profile[]="\xef\xbb\xbf" "fps=25\r\nruntime_skip_frames=2\r\noutput_mode=1\r\n# old profile\r\nunknown_setting=1\r\n";
     char staged[512];snprintf(staged,sizeof(staged),"%s/import.cfg",APP_CONFIG_DIR);
     FILE *incoming=fopen(staged,"wb");assert(incoming);
     fwrite(profile,1,sizeof(profile)-1,incoming);fclose(incoming);
@@ -387,9 +386,12 @@ int main(void) {
     assert(app_config_load()==0 && g_app_config.fps==25 && host_apply_calls==before_apply+1);
     assert(host_runtime_skip_frames==2 && host_runtime_skip_updates==before_skip_updates+1);
     assert(app_config_set_remote("fps","21")==0 && g_app_config.fps==21);
+    original=fopen(APP_CONFIG_PATH,"rb");assert(original);
+    new_size=fread(current_file,1,sizeof(current_file)-1,original);fclose(original);current_file[new_size]=0;
+    assert(strstr(current_file,"fps=21") && !strstr(current_file,"output_mode="));
     puts("PASS: application CFG migrates once, remote SET replaces values, and restart prefers new path");
     puts("PASS: whole-file CFG upload, byte-exact backup, protection until restart and normal CFG loading");
-    puts("PASS: 46-setting Virtual COM schema, retired BPR keys rejected, remote bounds and CFG persistence");
+    puts("PASS: 45-setting Virtual COM schema, retired keys rejected, remote bounds and CFG persistence");
     puts("PASS: legacy sensor_fps loads safely, is omitted on save and is unavailable for GET or SET");
     puts("PASS: runtime skip SET applies only after save; full CFG uploads and FPS still require reload");
     puts("PASS: startup/interval/wait/FFC immediate CFG controls and Histogram cross-field bounds");

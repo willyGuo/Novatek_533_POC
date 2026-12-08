@@ -74,8 +74,6 @@ void liveview_set_mirror(int enabled);
 int liveview_get_mirror(void);
 int liveview_set_fps(unsigned int fps);
 unsigned int liveview_get_fps(void);
-int liveview_set_output_mode(unsigned int mode);
-unsigned int liveview_get_output_mode(void);
 void liveview_set_startup_skip_frames(unsigned int frame_count);
 unsigned int liveview_get_startup_skip_frames(void);
 void liveview_set_runtime_skip_frames(unsigned int frame_count);

@@ -18,7 +18,6 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 | Module | Parameter | CFG key | apply |
 |---|---|---|---|
 | `liveview` | `fps` | `fps` | `restart` |
-| `liveview` | `output_mode` | `output_mode` | `restart_disconnect` |
 | `liveview` | `mirror` | `liveview_mirror` | `restart` |
 | `liveview` | `pseudo_color_mode` | `pseudo_color_mode` | `frame` |
 | `liveview` | `startup_skip_frames` | `startup_skip_frames` | `restart` |
@@ -78,7 +77,7 @@ SET temporal_basic threshold_dn 12
 SET temporal_motion history_permille 900
 ```
 
-設定回覆保留 `key` 與字串 `value`，並提供 `module`、`parameter`、`apply`、`persistent`。Schema 另提供 `group`、`min`、`max`、`step`；目前生效方式包含 `frame`、`immediate`、`next_start`、`restart`、`restart_disconnect`。
+設定回覆保留 `key` 與字串 `value`，並提供 `module`、`parameter`、`apply`、`persistent`。Schema 另提供 `group`、`min`、`max`、`step`。目前生效方式包含 `frame`、`immediate`、`next_start` 和 `restart`。
 
 ## 即時控制
 
@@ -128,7 +127,7 @@ SET 接受 `0x0000` 到 `0x03FF`，寫入後回讀驗證，並將 `sensor_gsk` �
 | 指令 | 內容 |
 |---|---|
 | `GET system status` | 整體狀態與 firmware，包含目前 AGC 模式 |
-| `GET liveview status` | liveview、fps、output_mode、liveview_mirror、pseudo_color_mode |
+| `GET liveview status` | liveview、fps、liveview_mirror、pseudo_color_mode |
 | `GET nuc status` | nuc_active、nuc_table_loaded、nuc_phase |
 | `GET tdc status` | tdc_active、sensor_active、lens_active、sensor_table_loaded、lens_table_loaded、interval_sec、sensor_reference_temperature_c、lens_reference_temperature_c、reference_update_pending |
 | `GET tdc diagnostic` | 10 點虛擬 TDC CPU 與 GFX 比對診斷 |

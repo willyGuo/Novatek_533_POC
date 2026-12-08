@@ -54,7 +54,6 @@ SRC += \
 	Pipeline/liveview.c \
 	ISP/Pseudo/pseudo.c \
 	ISP/VPE/vpe_mirror.c \
-	Pipeline/Output/video_output.c \
 	Pipeline/UVC/uvc_output.c \
 	Pipeline/command/command.c \
 	Pipeline/command/vcom_protocol.c \
@@ -63,7 +62,6 @@ SRC += \
 	Pipeline/command/cfg_upload.c \
 	Pipeline/command/dfu_update.c \
 	Driver/CDC/cdc.c \
-	Pipeline/RTSP/rtsp_output.c \
 	Correction/BPR/bpr.c \
 	Correction/NUC/nuc.c \
 	Correction/FFC/ffc.c \

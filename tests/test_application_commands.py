@@ -13,7 +13,7 @@ from test_virtual_com import HARNESS, ROOT, TDC_DIAGNOSTIC_SOURCE
 
 CONFIG = r'''
 #include "Pipeline/command/application_command.h"
-#define CFG_SETTING_COUNT 46
+#define CFG_SETTING_COUNT 45
 static APP_CONFIG_SETTING fixture_settings[CFG_SETTING_COUNT];
 static char fixture_values[CFG_SETTING_COUNT][48], last_key[128];
 static int gamma_enabled;
@@ -38,7 +38,7 @@ int app_config_set_remote(const char *key,const char *value) {
 '''
 STATUS = r'''
 int liveview_remote_status(char *p,size_t n) {
-    snprintf(p,n,"{\"ok\":true,\"liveview\":true,\"fps\":25,\"output_mode\":0,\"liveview_mirror\":0,\"pseudo_color_mode\":0,"
+    snprintf(p,n,"{\"ok\":true,\"liveview\":true,\"fps\":25,\"liveview_mirror\":0,\"pseudo_color_mode\":0,"
         "\"agc\":\"weighted\",\"gamma\":%s,\"ffc\":true,\"ffc_ready\":true,\"capture_busy\":false,"
         "\"nuc_active\":true,\"nuc_table_loaded\":true,\"nuc_phase\":%d,\"recording\":false,"
         "\"shutter\":\"%s\",\"shutter_calibrating\":false,\"saved\":0,\"skipped\":0,\"target\":30,\"reason\":\"\"}",
@@ -102,6 +102,7 @@ int main(int argc,char **argv)
     }
     rx("@152 SET liveview sensor_fps 60\r\n");wait_reply(152,"UNKNOWN_PARAMETER");
     rx("@153 GET liveview sensor_fps\r\n");wait_reply(153,"UNKNOWN_PARAMETER");
+    rx("@187 SET liveview output_mode 1\r\n");wait_reply(187,"UNKNOWN_PARAMETER");
     rx("@100 LIST system modules\r\n");wait_reply(100,"weighted_mapping");
     rx("@101 LIST system settings\r\n");wait_reply(101,"\"persistent\":false");
     rx("@178 SET tdc sensor_reference_temperature_c -10.5\r\n");wait_reply(178,"\"apply\":\"immediate\"");
@@ -283,7 +284,7 @@ def main():
             if kind == 1:
                 replies[request] = json.loads(data)
         schema = replies[101]["settings"]
-        assert len(schema) == 48 and sum(item["persistent"] for item in schema) == 46
+        assert len(schema) == 47 and sum(item["persistent"] for item in schema) == 45
         for component in ("sensor", "lens"):
             reference = next(item for item in schema if item["key"] == f"tdc_{component}_reference_temperature_c")
             assert (reference["min"], reference["max"], reference["step"], reference["apply"]) == (-40, 125, 0.1, "immediate")
@@ -292,7 +293,7 @@ def main():
         keys = set(re.findall(r'\{"([^"{}]+)"', block)) | {"raw_temporal_denoise_legacy_enable"}
         assert keys == {item["key"] for item in schema if item["persistent"]}
         assert len(replies[103]["settings"]) == 4
-        assert all(replies[request]["error"] == "UNKNOWN_PARAMETER" for request in (152, 153))
+        assert all(replies[request]["error"] == "UNKNOWN_PARAMETER" for request in (152, 153, 187))
         diagnostic = replies[174]
         assert diagnostic["synthetic"] and diagnostic["gfx"] and diagnostic["passed"] == diagnostic["total"] == 10
         assert len(diagnostic["points"]) == 10 and all(point["pass"] for point in diagnostic["points"])
@@ -307,7 +308,7 @@ def main():
                                 "value": "0x016D", "apply": "immediate", "persistent": True}
         assert replies[165]["apply"] == "runtime_only" and replies[165]["persistent"] is False
         assert replies[186]["ok"] is False
-        print("PASS: 48 setting descriptors, exact 46-CFG coverage and unchanged binary CRC/header")
+        print("PASS: 47 setting descriptors, exact 45-CFG coverage and unchanged binary CRC/header")
 
 
 if __name__ == "__main__":

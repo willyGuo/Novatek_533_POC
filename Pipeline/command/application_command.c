@@ -23,7 +23,6 @@ int parse_gsk_hex(const char *text, uint16_t *value)
 
 const VCOM_APP_SETTING vcom_app_settings[] = {
     {"liveview", "fps", "fps"},
-    {"liveview", "output_mode", "output_mode"},
     {"liveview", "mirror", "liveview_mirror"},
     {"liveview", "pseudo_color_mode", "pseudo_color_mode"},
     {"liveview", "startup_skip_frames", "startup_skip_frames"},

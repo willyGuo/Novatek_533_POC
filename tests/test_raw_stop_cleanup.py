@@ -16,14 +16,14 @@ PREFIX = r'''
 #include "Pipeline/frame_lease.h"
 #define RAW_INPUT_SLOT_COUNT 2U
 typedef struct { int pending; } RAW_INPUT_SLOT;
-typedef struct { int unused; } VIDEO_OUTPUT;
+typedef struct { int unused; } UVC_OUTPUT;
 typedef struct {
     unsigned cap_exit, proc_exit;
     pthread_t cap_thread_id, proc_thread_id;
     HD_PATH_ID proc_path, cap_path;
     FRAME_LEASE proc_lease, cap_lease;
     int vpe_input_held;
-    VIDEO_OUTPUT video_output;
+    UVC_OUTPUT uvc_output;
     RAW_INPUT_SLOT raw_input_slots[RAW_INPUT_SLOT_COUNT];
     unsigned raw_input_next_slot;
 } VIDEO_LIVEVIEW;
@@ -32,7 +32,7 @@ typedef struct {
     int initialized, running, result, common_inited, mem_inited;
     int modules_inited, isp_inited, thermal_frame_created;
     int module_open_attempted, cap_thread_created, proc_thread_created;
-    int pseudo_started, snapshot_writer_started, proc_bound;
+    int pseudo_started, snapshot_writer_started;
     int cap_started, proc_started;
 } LIVEVIEW_CONTEXT;
 static struct { pthread_mutex_t lock; } g_snapshot_writer={PTHREAD_MUTEX_INITIALIZER};
@@ -42,7 +42,6 @@ static pthread_mutex_t g_raw_copy_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_raw_copy_cond=PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t g_shutter_calibration_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_manual_calibration_lock=PTHREAD_MUTEX_INITIALIZER;
-static void *g_diagnostic_video_output;
 static int g_raw_copy_pending, g_raw_copy_done, g_raw_copy_result;
 static int g_yuv_stats_pending, g_proc_input_format_logged;
 static unsigned long long g_shutter_next_calibration_ms;
@@ -57,14 +56,14 @@ static VIDEO_LIVEVIEW *active_stream;
 static void nuc_calibration_cancel(void) {}
 static void raw_recording_stop_locked(const char *reason) { assert(reason); }
 static void liveview_finish_ffc_test(int result) { assert(result==-1); }
-static void video_output_request_stop(VIDEO_OUTPUT *output) {
+static void uvc_output_request_stop(UVC_OUTPUT *output) {
     (void)output;
     pthread_mutex_lock(&waiter_lock);
     stop_requested=1;
     pthread_cond_broadcast(&waiter_cond);
     pthread_mutex_unlock(&waiter_lock);
 }
-static HD_RESULT video_output_stop(VIDEO_OUTPUT *output) {
+static HD_RESULT uvc_output_stop(UVC_OUTPUT *output) {
     (void)output; ++output_stops;
     assert(stop_requested && (!waiter_created || waiter_exited));
     if (fail_output) return -10;
@@ -94,8 +93,6 @@ static HD_RESULT hd_videoproc_stop(HD_PATH_ID path) {
     rawall_running=0;
     return HD_OK;
 }
-#define HD_VIDEOPROC_0_OUT_0 0
-static HD_RESULT hd_videoproc_unbind(int path) { (void)path; return HD_OK; }
 static HD_RESULT close_module(VIDEO_LIVEVIEW *s) {
     (void)s; ++closes; return fail_close ? -14 : HD_OK;
 }

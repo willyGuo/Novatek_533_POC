@@ -29,7 +29,7 @@ typedef struct {
     RAW_INPUT_SLOT raw_input_slots[RAW_INPUT_SLOT_COUNT];
     UINT32 raw_input_next_slot;
     int cap_exit;
-    int proc_enter, proc_exit, vpe_input_held, video_output;
+    int proc_enter, proc_exit, vpe_input_held, uvc_output;
     HD_VIDEO_FRAME vpe_held_input;
     HD_PATH_ID proc_path;
     FRAME_LEASE proc_lease;
@@ -103,8 +103,8 @@ static int PseudoColor_YUV420(const HD_VIDEO_FRAME *out) {
     ++pseudo_calls;
     return 0;
 }
-static HD_RESULT video_output_push_frame(int *output, HD_VIDEO_FRAME *out) {
-    assert(output==&display_stream->video_output);
+static HD_RESULT uvc_output_push_frame(int *output, HD_VIDEO_FRAME *out) {
+    assert(output==&display_stream->uvc_output);
     assert(out->timestamp==(display_pulls == 1 ? 97000U : 101000U));
     assert(raw_input_pending_locked(display_stream)==(display_pulls == 1));
     ++displayed;

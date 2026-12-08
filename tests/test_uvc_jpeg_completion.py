@@ -1,4 +1,4 @@
-"""Exercise actual UVC workers, blocking JPEG submission and output dispatch."""
+"""Exercise actual UVC workers, JPEG submission and output teardown."""
 import os
 from pathlib import Path
 import shutil
@@ -10,15 +10,14 @@ import test_uvc_failure_cleanup as harness
 ROOT = Path(__file__).resolve().parents[1]
 
 EXTRA = r'''
-static unsigned push_calls, rtsp_push_calls;
+static unsigned push_calls;
 static int push_fail, early_output;
 static void reset_submission(void) {
-    push_calls=rtsp_push_calls=0;
+    push_calls=0;
     push_fail=early_output=0;
 }
 static int hd_videoenc_push_in_buf(int path, HD_VIDEO_FRAME *frame, void *out, int timeout) {
     assert(frame && !out && timeout==100);
-    if (path==2) { ++rtsp_push_calls; return 14; }
     assert(path==1);
     pthread_mutex_lock(&mock_lock);
     ++push_calls;
@@ -39,11 +38,6 @@ static int hd_videoenc_push_in_buf(int path, HD_VIDEO_FRAME *frame, void *out, i
     }
     return HD_OK;
 }
-enum { VIDEO_OUTPUT_MODE_UVC, VIDEO_OUTPUT_MODE_RTSP };
-typedef struct {
-    int mode, opened;
-    union { UVC_OUTPUT uvc; struct { HD_PATH_ID enc_path; } rtsp; } backend;
-} VIDEO_OUTPUT;
 '''
 
 MAIN = r'''
@@ -187,18 +181,6 @@ int main(void) {
     assert(s.result==HD_ERR_NG && o.jpeg_pending && !o.jpeg_completed && !usb_started);
     finish(&o);
     puts("PASS: rejected push, encoder release failure and JPEG copy failure cannot report a successful completion");
-
-    VIDEO_OUTPUT output={.mode=VIDEO_OUTPUT_MODE_RTSP,.opened=1};
-    output.backend.rtsp.enc_path=2;
-    assert(video_output_push_frame(&output,&frame)==14 && rtsp_push_calls==1);
-    video_output_request_stop(&output); /* RTSP routing remains asynchronous. */
-    output.mode=VIDEO_OUTPUT_MODE_UVC;
-    setup(&output.backend.uvc,0); early_output=1;
-    assert(video_output_push_frame(&output,&frame)==HD_OK);
-    video_output_request_stop(&output);
-    assert(output.backend.uvc.exit_requested);
-    finish(&output.backend.uvc);
-    puts("PASS: real VIDEO_OUTPUT dispatch uses JPEG fence for UVC and existing encoder push for RTSP");
 }
 '''
 
@@ -223,19 +205,16 @@ def main():
     start = source.index("static HD_RESULT uvc_copy_mjpeg")
     end = source.index("HD_RESULT uvc_output_request_mjpeg_snapshot", start)
     selected = source[start:end] + source[source.index("HD_RESULT uvc_output_start"):]
-    dispatch = (ROOT / "Pipeline/Output/video_output.c").read_text(encoding="utf-8")
-    selected += function(dispatch, "void video_output_request_stop(")
-    selected += function(dispatch, "HD_RESULT video_output_push_frame(")
     # Verify failure retains the actual RAWALL/VPE references, and normal Stop
     # cancels submission before joining the display worker that could be waiting.
     live = (ROOT / "Pipeline/liveview.c").read_text(encoding="utf-8")
     display = function(live, "static void *yuv_statistics_thread(void *arg)\n{")
-    failed = display[display.index("ret = video_output_push_frame("):]
+    failed = display[display.index("ret = uvc_output_push_frame("):]
     assert failed.index("break;") < failed.index("vpe_mirror_release(")
     stop = function(live, "static void liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)\n{")
-    assert stop.index("video_output_request_stop(") < stop.index("pthread_join(")
-    assert stop.index("video_output_stop(") < stop.index("vpe_mirror_stop(")
-    assert stop.index("video_output_stop(") < stop.index("frame_lease_release(")
+    assert stop.index("uvc_output_request_stop(") < stop.index("pthread_join(")
+    assert stop.index("uvc_output_stop(") < stop.index("vpe_mirror_stop(")
+    assert stop.index("uvc_output_stop(") < stop.index("frame_lease_release(")
     with tempfile.TemporaryDirectory(prefix="uvc_jpeg_completion_") as name:
         temp = Path(name)
         (temp / "hdal.h").write_text(harness.HDAL, encoding="utf-8")

@@ -50,7 +50,7 @@
 #include "../Enhancement/Gamma/gamma.h"
 #include "../ISP/videoproc/videoproc_isp.h"
 #include "../Driver/GPIO/gpio_control.h"
-#include "Output/video_output.h"
+#include "UVC/uvc_output.h"
 #include "vendor_gfx.h"
 
 #define MENU_OPTION_REFRESH (-2)
@@ -147,14 +147,9 @@
 _Static_assert(RAW_SIZE_W == TDC_RAW_WIDTH && RAW_SIZE_H == TDC_RAW_HEIGHT,
                "TDC table dimensions must match the NT533 RAW frame");
 
-#define VIDEO_OUTPUT_WIDTH       RAW_ACTIVE_W
-#define VIDEO_OUTPUT_HEIGHT      RAW_ACTIVE_H
-#define RTSP_OUTPUT_BITRATE_BPS  (4U * 1024U * 1024U)
-
 #define VIDEOCAP_ALG_FUNC 0//HD_VIDEOCAP_FUNC_AE | HD_VIDEOCAP_FUNC_AWB
 
 static UINT32 g_fps = 30;
-static VIDEO_OUTPUT_MODE g_output_mode = VIDEO_OUTPUT_MODE_UVC;
 static int g_liveview_mirror = 1;
 
 static UINT32 g_startup_skip_frames = DEFAULT_STARTUP_SKIP_FRAMES;
@@ -171,7 +166,6 @@ static UINT32 g_raw_copy_size = 0;
 static volatile int g_yuv_stats_pending = 0;
 static UINT32 g_yuv_diag_id = 0;
 static UINT32 g_display_diag_count = 0;
-static VIDEO_OUTPUT *g_diagnostic_video_output = NULL;
 static int g_proc_input_format_logged = 0;
 static UINT64 g_shutter_next_calibration_ms = 0;
 static int g_manual_calibration_active = 0;
@@ -182,7 +176,6 @@ static int liveview_manual_calibration_busy(void)
 static unsigned g_weighted_history_generation;
 static unsigned g_correction_calibration_generation;
 static int g_shutter_reschedule_after_manual_calibration = 0;
-static int display_diag_get_next_id(UINT32 *p_diag_id);
 ///////////////////////////////////////////////////////////////////////////////
 
 static int liveview_prepare_output_directories(void)
@@ -250,51 +243,6 @@ static int liveview_request_raw_copy(UINTPTR dst_va, UINT32 size, int require_op
 static int liveview_copy_next_raw(UINTPTR dst_va, UINT32 size)
 {
 	return liveview_request_raw_copy(dst_va, size, 0);
-}
-
-static int liveview_request_yuv_statistics(void)
-{
-    if (liveview_prepare_output_directories() != 0) return -1;
-	UINT32 wait_count = 0;
-	UINT32 diag_id;
-	char mjpeg_path[192];
-	HD_RESULT encoded_ret = HD_ERR_NG;
-
-	if (!liveview_is_running()) {
-		printf("YUV statistics unavailable: Liveview is stopped\n");
-		return -1;
-	}
-
-	if (g_yuv_stats_pending) {
-		printf("YUV statistics request is already pending\n");
-	} else {
-		if (display_diag_get_next_id(&diag_id) != 0) {
-			printf("allocate display diagnostic sequence fail\n");
-			return -1;
-		}
-		g_yuv_diag_id = diag_id;
-		g_yuv_stats_pending = 1;
-		snprintf(mjpeg_path, sizeof(mjpeg_path),
-			 DISPLAY_DIAG_DIR "/display_diag_%04u_uvc_mjpeg_%ux%u.jpg",
-			 diag_id, VIDEO_OUTPUT_WIDTH, VIDEO_OUTPUT_HEIGHT);
-		if (g_diagnostic_video_output != NULL) {
-			encoded_ret = video_output_request_encoded_snapshot(
-				g_diagnostic_video_output, mjpeg_path);
-		}
-		printf("Display diagnostic %04u requested for the next VideoProc "
-		       "Y frame; MJPEG=%s\n", diag_id,
-		       encoded_ret == HD_OK ? "requested" : "unavailable");
-	}
-
-	while (g_yuv_stats_pending && wait_count < YUV_STATS_WAIT_TIMEOUT_MS) {
-		usleep(1000);
-		wait_count++;
-	}
-	if (g_yuv_stats_pending) {
-		printf("YUV statistics are still pending; waiting for a VideoProc frame\n");
-	}
-
-	return 0;
 }
 
 static UINT64 liveview_get_time_ms(void)
@@ -396,7 +344,7 @@ static HD_RESULT mem_init(void)
 	// config common pool (main)
 	id++;
 	mem_cfg.pool_info[id].type = HD_COMMON_MEM_COMMON_POOL;
-	mem_cfg.pool_info[id].blk_size = DBGINFO_BUFSIZE()+VDO_YUV_BUFSIZE(VIDEO_OUTPUT_WIDTH, VIDEO_OUTPUT_HEIGHT, HD_VIDEO_PXLFMT_YUV420);
+	mem_cfg.pool_info[id].blk_size = DBGINFO_BUFSIZE()+VDO_YUV_BUFSIZE(RAW_ACTIVE_W, RAW_ACTIVE_H, HD_VIDEO_PXLFMT_YUV420);
 	mem_cfg.pool_info[id].blk_cnt = 7; /* Includes VPE output/encoder-held buffers. */
 	mem_cfg.pool_info[id].ddr_id = DDR_ID0;
 
@@ -738,8 +686,7 @@ typedef struct _VIDEO_LIVEVIEW {
 	HD_VIDEO_FRAME vpe_held_input;
 	int vpe_input_held;
 
-	// (3) Selected UVC MJPEG or RTSP H.265 output
-	VIDEO_OUTPUT video_output;
+	UVC_OUTPUT uvc_output;
 
 	HD_COMMON_MEM_VB_BLK thermal_nuc_out_blk;
 	UINTPTR thermal_nuc_out_pa;
@@ -860,7 +807,6 @@ typedef struct {
 	int proc_thread_created;
 	int pseudo_started;
 	int snapshot_writer_started;
-	int proc_bound;
 	int cap_started;
 	int proc_started;
 } LIVEVIEW_CONTEXT;
@@ -2805,13 +2751,13 @@ static HD_RESULT init_module(void)
 		hd_videocap_uninit();
 		return ret;
 	}
-	if ((ret = video_output_module_init()) != HD_OK) {
+	if ((ret = hd_videoenc_init()) != HD_OK) {
 		hd_videoproc_uninit();
 		hd_videocap_uninit();
 		return ret;
 	}
 	if ((ret = hd_gfx_init()) != HD_OK) {
-		video_output_module_uninit();
+		hd_videoenc_uninit();
 		hd_videoproc_uninit();
 		hd_videocap_uninit();
 		return ret;
@@ -2839,13 +2785,8 @@ static HD_RESULT open_module(VIDEO_LIVEVIEW *p_stream, HD_DIM* p_proc_max_dim)
 	if ((ret = hd_videoproc_open(HD_VIDEOPROC_0_IN_0, HD_VIDEOPROC_0_OUT_0, &p_stream->proc_path)) != HD_OK)
 		return ret;
 
-	ret = video_output_open(&p_stream->video_output, g_output_mode,
-		VIDEO_OUTPUT_WIDTH, VIDEO_OUTPUT_HEIGHT, g_fps,
-		RTSP_OUTPUT_BITRATE_BPS, g_thermal_pipeline_id);
-	if (ret != HD_OK)
-		return ret;
-
-	return HD_OK;
+	return uvc_output_open(&p_stream->uvc_output,
+		RAW_ACTIVE_W, RAW_ACTIVE_H, g_fps, g_thermal_pipeline_id);
 }
 
 static HD_RESULT close_module(VIDEO_LIVEVIEW *p_stream)
@@ -2865,7 +2806,7 @@ static HD_RESULT close_module(VIDEO_LIVEVIEW *p_stream)
 		} \
 	} while (0)
 
-	close_ret = video_output_close(&p_stream->video_output);
+	close_ret = uvc_output_close(&p_stream->uvc_output);
 	if (close_ret != HD_OK) return close_ret;
 	CLOSE_PATH(p_stream->cap_path, hd_videocap_close, "videocap");
 	CLOSE_PATH(p_stream->proc_path, hd_videoproc_close, "videoproc");
@@ -2889,7 +2830,7 @@ static HD_RESULT exit_module(void)
 	} while (0)
 
 	UNINIT_MODULE(hd_gfx_uninit, "gfx");
-	UNINIT_MODULE(video_output_module_uninit, "videoenc");
+	UNINIT_MODULE(hd_videoenc_uninit, "videoenc");
 	UNINIT_MODULE(hd_videoproc_uninit, "videoproc");
 	UNINIT_MODULE(hd_videocap_uninit, "videocap");
 
@@ -3653,8 +3594,7 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 	const int weighted_enabled = agc_weighted_is_enabled();
 	/* Weighted can read the independent corrected/denoised RAW after the
 	 * capture lease is returned. Keep the original for pending RAW jobs. */
-	if (weighted_enabled && !current_frame_is_vcap &&
-	    p_stream0->video_output.mode == VIDEO_OUTPUT_MODE_UVC) {
+	if (weighted_enabled && !current_frame_is_vcap) {
 		pthread_mutex_lock(&g_snapshot_writer.lock);
 		int keep_original = __atomic_load_n(&p_stream0->cap_snap, __ATOMIC_ACQUIRE) ||
 			(record_frame && g_raw_recording.active);
@@ -4054,7 +3994,7 @@ static void *yuv_statistics_thread(void *arg)
 				display_ok = 0;
 			}
 			if (display_ok) {
-				ret = video_output_push_frame(&p_stream0->video_output, display);
+				ret = uvc_output_push_frame(&p_stream0->uvc_output, display);
 				if (ret != HD_OK) {
                     if (!p_stream0->proc_exit) {
                         printf("videoenc push/completion error=%d; retaining YUV until encoder stop\n", ret);
@@ -4267,7 +4207,6 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 		printf("open fail=%d\n", ret);
 		goto exit;
 	}
-	g_diagnostic_video_output = &stream[0].video_output;
 
 	// get videocap capability
 	ret = get_cap_caps(stream[0].cap_ctrl, &stream[0].cap_syscaps);
@@ -4379,10 +4318,9 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 
 	// wait thermal stable
 	sleep(2);
-	ret = video_output_start(&stream[0].video_output);
+	ret = uvc_output_start(&stream[0].uvc_output);
 	if (ret != HD_OK) {
-		printf("%s output start failed=%d\n",
-			video_output_mode_name(g_output_mode), ret);
+		printf("UVC output start failed=%d\n", ret);
 		goto exit;
 	}
 
@@ -4391,8 +4329,7 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 	stream[0].proc_enter = 1;
 
 	ctx->running = 1;
-	printf("Thermal %s liveview started.\n",
-		video_output_mode_name(g_output_mode));
+	printf("Thermal UVC liveview started.\n");
 	return 0;
 
 exit:
@@ -4410,7 +4347,6 @@ static void liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)
 	pthread_mutex_lock(&g_snapshot_writer.lock);
 	raw_recording_stop_locked("Liveview stopped");
 	pthread_mutex_unlock(&g_snapshot_writer.lock);
-	g_diagnostic_video_output = NULL;
 	ctx->running = 0; /* Retained resources block Start until cleanup succeeds. */
 	/* Wake threads that may still be waiting for the pipeline to start. */
 	stream[0].cap_exit = 1;
@@ -4418,7 +4354,7 @@ static void liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)
     pthread_mutex_lock(&g_raw_input_lock);
     pthread_cond_broadcast(&g_raw_input_cond);
     pthread_mutex_unlock(&g_raw_input_lock);
-	video_output_request_stop(&stream[0].video_output);
+	uvc_output_request_stop(&stream[0].uvc_output);
 
 	if (ctx->cap_thread_created) {
 		pthread_join(stream[0].cap_thread_id, NULL);
@@ -4431,8 +4367,8 @@ static void liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)
 		ctx->proc_thread_created = 0;
 		stream[0].proc_thread_id = 0;
 	}
-    ret = video_output_stop(&stream[0].video_output);
-    if (ret != HD_OK) { printf("video output stop failed=%d; retry Stop\n", ret); return; }
+    ret = uvc_output_stop(&stream[0].uvc_output);
+    if (ret != HD_OK) { printf("UVC output stop failed=%d; retry Stop\n", ret); return; }
 	ret = vpe_mirror_stop();
 	if (ret != HD_OK) {
 		printf("VPE cleanup failed=%d; retain buffers, retry Liveview Stop\n", ret);
@@ -4475,11 +4411,6 @@ static void liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)
 	/* A timeout/Stop wakeup alone never makes a RAW input safe to reuse. */
 	raw_input_reset_after_stop(&stream[0]);
 
-	if (ctx->proc_bound) {
-		ret = hd_videoproc_unbind(HD_VIDEOPROC_0_OUT_0);
-		if (ret != HD_OK) { printf("video output unbind failed=%d; retry Stop\n", ret); return; }
-		ctx->proc_bound = 0;
-	}
 	if (ctx->module_open_attempted) {
 		ret = close_module(&stream[0]);
 		if (ret != HD_OK) { printf("close module failed=%d; retry Stop\n", ret); return; }
@@ -4927,24 +4858,6 @@ unsigned int liveview_get_fps(void)
 	return g_fps;
 }
 
-int liveview_set_output_mode(unsigned int mode)
-{
-	if (!video_output_mode_is_valid(mode)) {
-		printf("Output mode must be 0 (UVC) or 1 (RTSP)\n");
-		return -1;
-	}
-
-	g_output_mode = (VIDEO_OUTPUT_MODE)mode;
-	printf("Video output mode=%s\n",
-		video_output_mode_name(g_output_mode));
-	return 0;
-}
-
-unsigned int liveview_get_output_mode(void)
-{
-	return (unsigned int)g_output_mode;
-}
-
 void liveview_set_startup_skip_frames(unsigned int frame_count)
 {
 	g_startup_skip_frames = frame_count;
@@ -5208,10 +5121,10 @@ int liveview_remote_status(char *out,size_t capacity)
     GPIO_SHUTTER_STATE shutter_state = gpio_shutter_get_state();
     const char *shutter = shutter_state == GPIO_SHUTTER_OPEN ? "open" :
         shutter_state == GPIO_SHUTTER_CLOSED ? "closed" : "unknown";
-    int n=snprintf(out,capacity,"{\"ok\":true,\"liveview\":%s,\"fps\":%u,\"output_mode\":%u,\"liveview_mirror\":%d,\"pseudo_color_mode\":%d,\"agc\":\"%s\",\"gamma\":%s,\"ffc\":%s,\"ffc_ready\":%s,\"capture_busy\":%s,"
+    int n=snprintf(out,capacity,"{\"ok\":true,\"liveview\":%s,\"fps\":%u,\"liveview_mirror\":%d,\"pseudo_color_mode\":%d,\"agc\":\"%s\",\"gamma\":%s,\"ffc\":%s,\"ffc_ready\":%s,\"capture_busy\":%s,"
         "\"nuc_active\":%s,\"nuc_table_loaded\":%s,\"nuc_phase\":%d,"
         "\"recording\":%s,\"shutter\":\"%s\",\"shutter_calibrating\":%s,\"saved\":%llu,\"skipped\":%llu,\"target\":%llu,\"reason\":\"%s\"}",
-        g_liveview.running?"true":"false",g_fps,(unsigned)g_output_mode,g_liveview_mirror,pseudo_get_mode(),agc_mode_name(agc_mode_get()),gamma_is_enabled()?"true":"false",ffc_is_enabled()?"true":"false",
+        g_liveview.running?"true":"false",g_fps,g_liveview_mirror,pseudo_get_mode(),agc_mode_name(agc_mode_get()),gamma_is_enabled()?"true":"false",ffc_is_enabled()?"true":"false",
         ffc_table_is_ready()?"true":"false",(g_snapshot_writer.busy || g_ffc_raw_owner)?"true":"false",
         g_liveview.running && nuc_is_enabled() && !liveview_manual_calibration_busy()?"true":"false",
         g_liveview.running && nuc_table_is_loaded()?"true":"false",nuc_calibration_phase(),
@@ -5437,6 +5350,51 @@ static int liveview_raw_recording_menu_run(void)
 	}
 }
 
+static int liveview_request_yuv_statistics(void)
+{
+	UINT32 wait_count = 0;
+	UINT32 diag_id;
+	int result = 0;
+
+	if (liveview_prepare_output_directories() != 0)
+		return -1;
+
+	liveview_control_lock();
+	if (!g_liveview.running) {
+		printf("YUV statistics unavailable: Liveview is stopped\n");
+		result = -1;
+	} else if (g_yuv_stats_pending) {
+		printf("YUV statistics request is already pending\n");
+	} else if (display_diag_get_next_id(&diag_id) != 0) {
+		printf("allocate display diagnostic sequence fail\n");
+		result = -1;
+	} else {
+		char mjpeg_path[192];
+		snprintf(mjpeg_path, sizeof(mjpeg_path),
+			 DISPLAY_DIAG_DIR "/display_diag_%04u_uvc_mjpeg_%ux%u.jpg",
+			 diag_id, RAW_ACTIVE_W, RAW_ACTIVE_H);
+		g_yuv_diag_id = diag_id;
+		g_yuv_stats_pending = 1;
+		HD_RESULT encoded_ret = uvc_output_request_mjpeg_snapshot(
+			&g_liveview.stream[0].uvc_output, mjpeg_path);
+		printf("Display diagnostic %04u requested for the next VideoProc "
+		       "Y frame; MJPEG=%s\n", diag_id,
+		       encoded_ret == HD_OK ? "requested" : "unavailable");
+	}
+	liveview_control_unlock();
+	if (result != 0)
+		return result;
+
+	while (g_yuv_stats_pending && wait_count < YUV_STATS_WAIT_TIMEOUT_MS) {
+		usleep(1000);
+		wait_count++;
+	}
+	if (g_yuv_stats_pending)
+		printf("YUV statistics are still pending; waiting for a VideoProc frame\n");
+
+	return 0;
+}
+
 int liveview_menu_run(void)
 {
 	int option;
@@ -5460,9 +5418,8 @@ int liveview_menu_run(void)
 		option = liveview_read_option();
 		switch (option) {
 		case 1:
-			printf("Liveview: %s, output=%s, result=%d, shutter_fault=%s, fps=%u, startup_skip=%u, runtime_skip=%u\n",
+			printf("UVC Liveview: %s, result=%d, shutter_fault=%s, fps=%u, startup_skip=%u, runtime_skip=%u\n",
 			       liveview_is_running() ? "running" : "stopped",
-			       video_output_mode_name(g_output_mode),
 			       liveview_get_result(),
 			       liveview_get_shutter_fault() ? "yes" : "no", g_fps,
 			       g_startup_skip_frames, liveview_get_runtime_skip_frames());
