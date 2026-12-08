@@ -423,18 +423,13 @@ static void tdc_print_diagnostic(void)
 	       result.passed, TDC_DIAGNOSTIC_POINTS);
 }
 
-static int tdc_read_correction_temperatures(int use_sensor, int use_lens, float *sensor, float *lens)
-{
-	if (use_sensor && (sensor_temp_read(sensor) != 0 || !isfinite(*sensor)))
-		return -1;
-	if (use_lens && (lens_temp_read(lens) != 0 || !isfinite(*lens)))
-		return -1;
-	return 0;
-}
-
 int tdc_read_temperatures(float *sensor, float *lens)
 {
-	return tdc_read_correction_temperatures(1, 1, sensor, lens);
+	if (sensor && (sensor_temp_read(sensor) != 0 || !isfinite(*sensor)))
+		return -1;
+	if (lens && (lens_temp_read(lens) != 0 || !isfinite(*lens)))
+		return -1;
+	return 0;
 }
 
 static int tdc_read_correction_deltas(unsigned components, TDC_SETTINGS settings,
@@ -444,8 +439,9 @@ static int tdc_read_correction_deltas(unsigned components, TDC_SETTINGS settings
 	const float lens_reference = settings.lens_tenths / 10.0f;
 	*sensor_delta = sensor_reference;
 	*lens_delta = lens_reference;
-	if (tdc_read_correction_temperatures(components & TDC_COMPONENT_SENSOR,
-	                                     components & TDC_COMPONENT_LENS, sensor_delta, lens_delta) != 0)
+	if (tdc_read_temperatures(
+			(components & TDC_COMPONENT_SENSOR) ? sensor_delta : NULL,
+			(components & TDC_COMPONENT_LENS) ? lens_delta : NULL) != 0)
 		return -1;
 	*sensor_delta -= sensor_reference;
 	*lens_delta -= lens_reference;

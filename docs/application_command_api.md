@@ -119,7 +119,7 @@ SET 接受 `0x0000` 到 `0x03FF`。GET 讀取感測器，SET 寫入後回讀驗�
 {"ok":true,"module":"sensor","parameter":"gsk","value":"0x016D","apply":"runtime_only","persistent":false}
 ```
 
-輸入錯誤回覆 `INVALID_GSK_VALUE`。讀取失敗回覆 `SENSOR_GSK_READ_FAILED`，寫入或回讀驗證失敗回覆 `SENSOR_GSK_WRITE_FAILED`。UART 從主選單進入 **10. Lynred GSK**，按 `w` 後在 `0x` 提示後輸入 `016D`，按 `r` 讀取目前值。
+輸入錯誤回覆 `INVALID_GSK_VALUE`。讀取失敗回覆 `SENSOR_GSK_READ_FAILED`，寫入或回讀驗證失敗回覆 `SENSOR_GSK_WRITE_FAILED`。UART 從主選單進入 **9. Lynred GSK**，按 `w` 後在 `0x` 提示後輸入 `016D`，按 `r` 讀取目前值。
 
 ## 狀態
 
@@ -156,7 +156,7 @@ SET 接受 `0x0000` 到 `0x03FF`。GET 讀取感測器，SET 寫入後回讀驗�
 | `EXEC nuc CAPTURE HIGH` | 取得一張高溫 RAW |
 | `EXEC nuc FINISH HIGH` | 確認高溫取樣完成，等候上傳 K/B |
 | `EXEC nuc CANCEL` | 取消未完成的校正，保留既有 K/B |
-| `EXEC tdc CAPTURE` | 取得一張 Original RAW 與 Sensor／Lens 溫度 |
+| `EXEC tdc CAPTURE [SENSOR\|LENS]` | 取得一張 Original RAW 與指定元件的溫度。省略參數會讀取兩路 |
 | `EXEC tdc RELOAD` | 重新載入可用的 TDC 表並立即套用 |
 | `EXEC ffc RUN` | 執行 FFC |
 | `EXEC ffc RUN RAW` | 執行 FFC，傳回四組 Original／FFC 輸入 RAW |
@@ -168,9 +168,10 @@ NUC 的 START／CANCEL 無參數，CAPTURE／FINISH 的唯一參數為大寫 LOW
 
 執行順序為 START → CAPTURE LOW（重複所需張數）→ FINISH LOW → CAPTURE HIGH（重複所需張數）→ FINISH HIGH。完成高溫取樣後，PC 計算 Q7 K／signed additive B，再使用 FILE 上傳 nuc_kb；收到 `completed:"nuc_kb_upload"`、`apply:"loaded"` 才代表整次校正完成。開始前須有運行中的 Liveview 及有效 DPC 表；否則分別回覆 `NUC_LIVEVIEW_REQUIRED`、`NUC_DPC_REQUIRED`。狀態可由 `GET nuc status` 查詢，nuc_phase 為 0（閒置）、1（低溫）、2（高溫）、3（等候 K/B）。
 
-TDC 透過 HELLO 的 `tdc_raw_calibration:true` 宣告支援。`EXEC tdc CAPTURE` 無參數，
-回傳 `kind:"tdc"`、`stage:"original"` 的 640×480 RAW16。PC 完成 RAW ACK 後，
-同一 request ID 的成功回覆包含 `sensor_c`、`lens_c`。Toolkit 管理 Low／High、逐點平均和係數計算，
+TDC 透過 HELLO 的 `tdc_raw_calibration:true` 宣告支援。`tdc_capture_component:true` 表示可傳入
+`SENSOR` 或 `LENS`，只讀取該路溫度。回傳 `kind:"tdc"`、`stage:"original"` 的 640×480 RAW16。
+PC 完成 RAW ACK 後，同一 request ID 的成功回覆包含 `sensor_c`、`lens_c`，未選的欄位為 `null`。
+Toolkit 管理 Low／High、逐點平均和係數計算，
 以 `FILE BEGIN tdc_sensor` 或 `FILE BEGIN tdc_lens` 上傳單張 1,228,800-byte float32 表。
 上傳完成回覆 `completed:"tdc_table_upload"`。Liveview 運行時，表會載入記憶體並回覆 `apply:"loaded"`，對應元件開啟時才納入補償。Liveview 已停止時回覆 `apply:"next_liveview"`。
 

@@ -33,6 +33,7 @@ void tdc_set_parameters(int sensor_enabled, int lens_enabled, int sensor_tenths,
 int tdc_get_correction_status(float *sensor, float *lens, unsigned *active_components);
 int tdc_menu_run(void);
 UINT32 tdc_correction_generation(void);
+/* A NULL output skips that component's temperature read. */
 int tdc_read_temperatures(float *sensor, float *lens);
 int tdc_table_loaded(int sensor);
 int tdc_reload_tables(void);

@@ -34,6 +34,7 @@ typedef enum {
 	LIVEVIEW_NUC_FINISH_LOW, LIVEVIEW_NUC_FINISH_HIGH, LIVEVIEW_NUC_CANCEL
 } LIVEVIEW_NUC_ACTION;
 const char *liveview_remote_nuc(LIVEVIEW_NUC_ACTION action, void *raw);
+/* A NULL temperature output omits that component's read. */
 const char *liveview_remote_tdc_capture(void *raw, float *sensor, float *lens);
 const char *liveview_install_tdc_table(const char *temporary, int sensor_table);
 int liveview_reload_tdc_tables(void);

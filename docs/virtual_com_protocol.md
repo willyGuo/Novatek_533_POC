@@ -123,8 +123,9 @@ Toolkit 取 Low 第一張作為 Temperature A、High 第一張作為 Temperature
 
 ### TDC 兩點校正
 
-Toolkit 在每個溫點重複 `EXEC tdc CAPTURE` 取 4 張 Original RAW。封包標示 `kind:"tdc"`、`stage:"original"`，
-RAW 校驗後回 ACK，成功指令回覆帶有該張的 `sensor_c` 和 `lens_c`。Toolkit 平均影像及對應溫度，
+Toolkit 在每個溫點重複 `EXEC tdc CAPTURE SENSOR` 或 `EXEC tdc CAPTURE LENS` 取 4 張 Original RAW。
+封包標示 `kind:"tdc"`、`stage:"original"`，RAW 校驗後回 ACK。成功回覆包含該張的 `sensor_c` 和 `lens_c`，
+未選的欄位為 `null`。沒有宣告 `tdc_capture_component:true` 的韌體使用無參數指令。Toolkit 平均影像及所選元件的溫度，
 以 Sensor 或 Lens 實測溫差計算每個像素的 DN/°C。使用 `tdc_sensor` 或 `tdc_lens` 分開上傳係數。
 SoC 驗證 CRC、長度和係數後保存。Liveview 運行中，有一張有效表就立即套用該元件的補償，兩張表齊全時則合併補償。
 

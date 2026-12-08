@@ -403,14 +403,20 @@ static const char *send_nuc_raw(uint32_t id, LIVEVIEW_NUC_ACTION action)
     return error;
 }
 
-static void execute_tdc_capture(uint32_t id)
+static void execute_tdc_capture(uint32_t id, const char *component)
 {
+    float sensor, lens;
+    float *sensor_reading = !component || !strcmp(component, "SENSOR") ? &sensor : NULL;
+    float *lens_reading = !component || !strcmp(component, "LENS") ? &lens : NULL;
+    if (!sensor_reading && !lens_reading) {
+        error_response(id, "BAD_TDC_REQUEST");
+        return;
+    }
     unsigned char *raw = malloc(TDC_RAW_BYTES);
     if (!raw) { error_response(id, "TDC_MEMORY_FAILED");return; }
 
-    float sensor, lens;
     uint32_t epoch = virtual_com_session();
-    const char *error = liveview_remote_tdc_capture(raw, &sensor, &lens);
+    const char *error = liveview_remote_tdc_capture(raw, sensor_reading, lens_reading);
     if (!error) {
         uint32_t capture_id = virtual_com_capture_id();
         int result = virtual_com_raw(id, capture_id, epoch, "tdc", "original",
@@ -423,8 +429,12 @@ static void execute_tdc_capture(uint32_t id)
     free(raw);
     if (error) { error_response(id, error);return; }
 
-    char json[160];
-    snprintf(json, sizeof(json), "{\"ok\":true,\"sensor_c\":%.9g,\"lens_c\":%.9g}", sensor, lens);
+    char json[160], sensor_json[32] = "null", lens_json[32] = "null";
+    if (sensor_reading)
+        snprintf(sensor_json, sizeof(sensor_json), "%.9g", sensor);
+    if (lens_reading)
+        snprintf(lens_json, sizeof(lens_json), "%.9g", lens);
+    snprintf(json, sizeof(json), "{\"ok\":true,\"sensor_c\":%s,\"lens_c\":%s}", sensor_json, lens_json);
     response(id, json);
 }
 
@@ -541,7 +551,7 @@ static void execute_hello(uint32_t id)
         "\"link_session\":%u,\"width\":640,\"height\":480,\"container_bits\":16,\"sensor_bits\":12,"
         "\"raw_chunk\":%u,\"raw_ack\":true,\"record_crc_retry\":true,\"snapshot_crc_retry\":true,"
         "\"firmware_dfu\":%s,\"nuc_raw_calibration\":true,\"ffc_raw_capture\":true,"
-        "\"bpr_capture\":true,\"tdc_raw_calibration\":true,\"table_upload\":true,"
+        "\"bpr_capture\":true,\"tdc_raw_calibration\":true,\"tdc_capture_component\":true,\"table_upload\":true,"
         "\"bpr_crc_retry\":true,\"nuc_crc_retry\":true,\"calibration_file_retry\":true,"
         "\"sensor_temperature\":true,\"lens_temperature\":true,"
         "\"cfg_upload\":true,\"file_download\":true,\"cfg_chunk\":%u,\"cfg_max_bytes\":%u,"
@@ -565,7 +575,8 @@ static void execute_operation(uint32_t id, const VCOM_APP_COMMAND *cmd)
     }
     switch (action) {
     case VCOM_OP_TDC_CAPTURE:
-        execute_tdc_capture(id);break;
+        execute_tdc_capture(id, cmd->argument_count ? cmd->arguments[0] : NULL);
+        break;
     case VCOM_OP_TDC_RELOAD:
         if (liveview_reload_tdc_tables()) error_response(id,"TDC_RELOAD_FAILED");
         else response(id,"{\"ok\":true,\"apply\":\"loaded\"}");

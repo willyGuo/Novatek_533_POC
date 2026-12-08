@@ -1,0 +1,269 @@
+"""Host checks for fixed NUC acquisition/storage; does not emulate GFX hardware."""
+from pathlib import Path
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+HDAL = r"""
+#ifndef TEST_HDAL_H
+#define TEST_HDAL_H
+#include <stdint.h>
+typedef uint8_t UINT8;
+typedef uint16_t UINT16;
+typedef int16_t INT16;
+typedef uint32_t UINT32;
+typedef int32_t INT32;
+typedef uint64_t UINT64;
+typedef uintptr_t UINTPTR;
+typedef uintptr_t HD_COMMON_MEM_VB_BLK;
+typedef int HD_RESULT;
+typedef struct { UINTPTR phy_addr[3]; HD_COMMON_MEM_VB_BLK blk; } HD_VIDEO_FRAME;
+#define HD_OK 0
+#define FALSE 0
+static inline int hd_common_mem_flush_cache(void *p, UINT32 n)
+{ (void)p; (void)n; return 0; }
+#endif
+"""
+GFX = r"""
+#include "hdal.h"
+typedef struct {
+    int command, format;
+    struct { int en, id; struct { int property; } data; } property[1];
+    struct { int img_id; UINTPTR dram_addr; UINT32 lineoffset, width, height; } images[3];
+} VENDOR_GFX_GRPH_TRIGGER_PARAM;
+#define VENDOR_GFX_GRPH_CMD_MULTIPLY_DIV 1
+#define VENDOR_GFX_GRPH_CMD_MINUS_SHF 2
+#define VENDOR_GFX_GRPH_CMD_PLUS_SHF 3
+#define VENDOR_GFX_GRPH_FORMAT_8BITS 8
+#define VENDOR_GFX_GRPH_FORMAT_16BITS 16
+#define VENDOR_GFX_GRPH_PROPERTY_ID_NORMAL 0
+#define VENDOR_GFX_GRPH_IMG_ID_A 0
+#define VENDOR_GFX_GRPH_IMG_ID_B 1
+#define VENDOR_GFX_GRPH_IMG_ID_C 2
+#define VENDOR_GFX_GRPH_MULT_PROPTY(a,b,c,d) (d)
+static inline int vendor_gfx_grph_trigger(int id, void *p)
+{ (void)id; (void)p; return 0; }
+"""
+PREFIX = r"""
+#include <sys/stat.h>
+#include <errno.h>
+#include <string.h>
+#include <unistd.h>
+#ifdef _WIN32
+#include <direct.h>
+static int host_mkdir(const char *p, int mode) { (void)mode; return _mkdir(p); }
+#define mkdir host_mkdir
+#endif
+static int fail_install;
+static int host_rename(const char *a, const char *b) {
+    if (fail_install && strstr(a, "B.bin.new")) {
+        fail_install = 0; errno = EIO; return -1;
+    }
+#ifdef _WIN32
+    /* Match POSIX rename replacement semantics inside the temporary test dir. */
+    if (access(a, F_OK) == 0) remove(b);
+#endif
+    return rename(a, b);
+}
+#define rename host_rename
+"""
+HARNESS = r"""
+#include <assert.h>
+static int capture_count, fail_capture = -1, fail_dpc, bpr_on, state_balance;
+static int capture(UINTPTR dst, UINT32 size) {
+    UINT16 *p = (UINT16 *)dst;
+    int frame = capture_count++;
+    if (frame == fail_capture) return -1;
+    assert(size == 640U * 480U * 2U);
+    for (UINT32 i = 0; i < size / 2; i++)
+        p[i] = (frame < 4 ? 1000 : 2000) + frame % 4 + (i & 1 ? 10 : -10);
+    return 0;
+}
+static int state(const char *name, int active) {
+    (void)name;
+    if (active && state_balance) return -1;
+    state_balance += active ? 1 : -1;
+    return 0;
+}
+int bpr_load_table(void) { return fail_dpc ? -1 : 0; }
+int bpr_is_enabled(void) { return bpr_on; }
+int app_config_update_int(const char *key, int value) {
+    if (!strcmp(key, "nuc_correction")) nuc_set_enabled(value);
+    else if (!strcmp(key, "bpr_correction")) bpr_on = value;
+    else assert(0);
+    return 0;
+}
+int main(void) {
+    const UINT32 count = 640U * 480U, bytes = count * 2;
+    UINT16 *k = calloc(1, bytes), *b = calloc(1, bytes);
+    UINT16 *plus = calloc(1, bytes), *minus = calloc(1, bytes);
+    UINT16 *saved_k = malloc(bytes), *saved_b = malloc(bytes);
+    UINT16 *raw = malloc(bytes);
+    UINT16 *pair = malloc(2U * bytes);
+    NUC_IMAGE_LAYOUT layout = {640,480,0,0,640,480};
+    assert(k && b && plus && minus && saved_k && saved_b && raw && pair);
+    nuc_bind_runtime((UINTPTR)k, (UINTPTR)b, (UINTPTR)plus, (UINTPTR)minus, bytes, &layout);
+    nuc_bind_capture_callback(capture);
+    nuc_bind_calibration_state_callback(state);
+    assert(nuc_init_table() != 0 && !nuc_is_enabled());
+
+    fail_dpc = 1;
+    assert(!strcmp(nuc_calibration_begin(), "NUC_DPC_REQUIRED"));
+    assert(!state_balance && !nuc_is_enabled() && !capture_count);
+    fail_dpc = 0;
+    assert(nuc_calibration_begin() == NULL && bpr_on && state_balance == 1);
+    assert(nuc_calibration_phase() == NUC_WAIT_LOW);
+    assert(!strcmp(nuc_calibration_capture(1, raw), "NUC_WRONG_PHASE"));
+    for (int i = 0; i < 4; ++i) {
+        assert(nuc_calibration_capture(0, raw) == NULL);
+        assert(capture_count == i + 1 && raw[0] == 990 + i && raw[1] == 1010 + i);
+        if (i == 0)
+            assert(!strcmp(nuc_calibration_finish_point(0), "NUC_WRONG_PHASE"));
+        assert(nuc_calibration_frame_sent(0) == 0);
+    }
+    assert(nuc_calibration_phase() == NUC_WAIT_LOW);
+    assert(nuc_calibration_finish_point(0) == NULL);
+    assert(nuc_calibration_phase() == NUC_WAIT_HIGH);
+    assert(!strcmp(nuc_calibration_finish_point(1), "NUC_WRONG_PHASE"));
+    assert(nuc_calibration_capture(1, raw) == NULL && capture_count == 5);
+    assert(raw[0] == 1990 && raw[1] == 2010);
+    assert(nuc_calibration_frame_sent(1) == 0);
+    assert(nuc_calibration_finish_point(1) == NULL);
+    assert(nuc_calibration_phase() == NUC_WAIT_PAIR);
+    assert(!nuc_table_is_loaded() && access(NUC_DIR "/K.bin", F_OK) != 0);
+    for (UINT32 i = 0; i < count; ++i) {
+        pair[i] = 128;
+        pair[count + i] = (UINT16)(i & 1 ? -10 : 10);
+    }
+    assert(nuc_write_mem_to_file("pair.bin", pair, 2U * bytes) == 0);
+    assert(nuc_install_table_pair("pair.bin", 1) == NULL);
+    assert(!nuc_calibration_phase() && !state_balance && bpr_on && nuc_is_enabled());
+    assert(nuc_read_file_to_mem(NUC_DIR "/K.bin", saved_k, bytes) == 0);
+    assert(nuc_read_file_to_mem(NUC_DIR "/B.bin", saved_b, bytes) == 0);
+    for (UINT32 i = 0; i < count; i++) {
+        assert(saved_k[i] == 128);
+        assert((INT16)saved_b[i] == (i & 1 ? -10 : 10));
+        assert(((UINT8 *)k)[i] == 128);
+        assert(plus[i] == (i & 1 ? 0 : 10));
+        assert(minus[i] == (i & 1 ? 10 : 0));
+    }
+
+    bpr_on = 0;
+    capture_count = 0;
+    assert(nuc_calibration_begin() == NULL);
+    assert(nuc_calibration_capture(0, raw) == NULL && capture_count == 1);
+    nuc_calibration_cancel();
+    assert(!nuc_calibration_phase() && !state_balance && !bpr_on && nuc_is_enabled());
+
+    capture_count = 0;
+    assert(nuc_calibration_begin() == NULL);
+    assert(nuc_calibration_capture(0, raw) == NULL);
+    assert(nuc_calibration_frame_sent(0) == 0);
+    assert(nuc_calibration_finish_point(0) == NULL);
+    fail_capture = 1;
+    assert(!strcmp(nuc_calibration_capture(1, raw), "NUC_HIGH_CAPTURE_FAILED"));
+    assert(!nuc_calibration_phase() && !state_balance && !bpr_on && nuc_is_enabled());
+    assert(nuc_read_file_to_mem(NUC_DIR "/K.bin", k, bytes) == 0 && !memcmp(k, saved_k, bytes));
+    assert(nuc_read_file_to_mem(NUC_DIR "/B.bin", b, bytes) == 0 && !memcmp(b, saved_b, bytes));
+    puts("PASS: unchanged RAW per request, BPR prerequisite, acknowledged capture, and host pair application");
+
+    /* A partial file-pair installation rolls back both original files. */
+    for (UINT32 i = 0; i < count; i++) k[i] = 129;
+    assert(nuc_stage_tables(k, saved_b) == 0);
+    fail_install = 1;
+    assert(nuc_commit_staged_tables() != 0);
+    assert(nuc_read_file_to_mem(NUC_DIR "/K.bin", k, bytes) == 0);
+    assert(!memcmp(k, saved_k, bytes));
+    assert(nuc_read_file_to_mem(NUC_DIR "/B.bin", b, bytes) == 0);
+    assert(!memcmp(b, saved_b, bytes));
+
+    /* Startup recovers an interrupted replacement using both backups. */
+    assert(rename(NUC_DIR "/K.bin", NUC_DIR "/K.bin.bak") == 0);
+    assert(rename(NUC_DIR "/B.bin", NUC_DIR "/B.bin.bak") == 0);
+    assert(nuc_write_mem_to_file(NUC_DIR "/K.bin", saved_k, bytes) == 0);
+    assert(nuc_write_mem_to_file(NUC_DIR "/B.bin.new", saved_b, bytes) == 0);
+    assert(nuc_reload_table() == 0);
+    assert(access(NUC_DIR "/K.bin.bak", F_OK) != 0);
+    assert(access(NUC_DIR "/B.bin.new", F_OK) != 0);
+
+    /* Invalid gain/truncated B must not partially overwrite runtime buffers. */
+    saved_k[0] = 256;
+    assert(nuc_write_mem_to_file(NUC_DIR "/K.bin", saved_k, bytes) == 0);
+    memset(plus, 0x55, bytes);
+    assert(nuc_reload_table() != 0 && plus[0] == 0x5555);
+    saved_k[0] = 128;
+    assert(nuc_write_mem_to_file(NUC_DIR "/K.bin", saved_k, bytes) == 0);
+    assert(nuc_write_mem_to_file(NUC_DIR "/B.bin", saved_b, 2) == 0);
+    assert(nuc_reload_table() != 0 && plus[0] == 0x5555);
+
+    assert(nuc_write_mem_to_file(NUC_DIR "/B.bin", saved_b, bytes) == 0);
+    assert(nuc_reload_table() == 0);
+    for (UINT32 i = 0; i < count; ++i) {
+        pair[i] = 129;
+        pair[count + i] = (UINT16)(INT16)-17;
+    }
+    assert(nuc_write_mem_to_file("pair.bin", pair, bytes) == 0);
+    assert(!strcmp(nuc_install_table_pair("pair.bin", 0), "NUC_PAIR_READ_FAILED"));
+    pair[0] = 256;
+    assert(nuc_write_mem_to_file("pair.bin", pair, 2U * bytes) == 0);
+    assert(!strcmp(nuc_install_table_pair("pair.bin", 0), "NUC_GAIN_OUT_OF_RANGE"));
+    pair[0] = 129;
+    assert(nuc_write_mem_to_file("pair.bin", pair, 2U * bytes) == 0);
+    fail_install = 1;
+    assert(!strcmp(nuc_install_table_pair("pair.bin", 0), "NUC_SAVE_FAILED"));
+    assert(nuc_read_file_to_mem(NUC_DIR "/K.bin", k, bytes) == 0 && !memcmp(k, saved_k, bytes));
+    assert(nuc_read_file_to_mem(NUC_DIR "/B.bin", b, bytes) == 0 && !memcmp(b, saved_b, bytes));
+    assert(nuc_reload_table() == 0);
+    assert(nuc_install_table_pair("pair.bin", 0) == NULL);
+    assert(((UINT8 *)k)[0] == 128 && plus[0] == 10 && minus[0] == 0);
+    assert(nuc_reload_table() == 0);
+    assert(((UINT8 *)k)[0] == 129 && plus[0] == 0 && minus[0] == 17);
+    free(pair);
+    free(raw);
+    puts("PASS: uploaded pair validation, saved pair rollback, deferred application and reload");
+    free(k); free(b); free(plus); free(minus); free(saved_k); free(saved_b);
+    puts("PASS: Q7 tables, reload validation, rollback and recovery");
+    return 0;
+}
+"""
+
+
+def main():
+    cc = os.environ.get("CC", "gcc")
+    if not shutil.which(cc):
+        raise RuntimeError("A host C compiler is required (CC or gcc)")
+    env = dict(os.environ)
+    env["PATH"] = str(Path(shutil.which(cc)).parent) + os.pathsep + env.get("PATH", "")
+    with tempfile.TemporaryDirectory(prefix="nuc_two_point_") as name:
+        tmp = Path(name)
+        (tmp / "hdal.h").write_text(HDAL, encoding="utf-8")
+        (tmp / "vendor_gfx.h").write_text(GFX, encoding="utf-8")
+        source_path = ROOT / "Correction/NUC/nuc.c"
+        source = source_path.read_text(encoding="utf-8")
+        source = re.sub(
+            r'#include "([^"]+)"',
+            lambda m: '#include "' + (source_path.parent / m[1]).resolve().as_posix() + '"'
+            if (source_path.parent / m[1]).exists() else m[0], source,
+        )
+        unit = tmp / "test.c"
+        unit.write_text('#include <stdio.h>\n' + PREFIX + source + HARNESS, encoding="utf-8")
+        exe = tmp / ("test.exe" if os.name == "nt" else "test")
+        subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(tmp),
+                        f'-DNUC_DIR="{(tmp / "tables").as_posix()}"',
+                        str(unit), "-o", str(exe)], check=True, env=env)
+        subprocess.run([str(exe)], cwd=tmp, check=True, env=env)
+        # Check the real CFG source with only the SDK types stubbed.
+        prefix = tmp / "portability.h"
+        prefix.write_text('#include <stdio.h>\n' + PREFIX, encoding="utf-8")
+        subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                        "-Wno-unused-function", "-Wno-unused-variable",
+                        "-I", str(tmp), "-include", str(prefix), "-fsyntax-only",
+                        str(ROOT / "Config/app_config.c")], check=True, env=env)
+        print("PASS: application CFG syntax")
+
+
+if __name__ == "__main__":
+    main()

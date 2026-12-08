@@ -78,7 +78,7 @@ const VCOM_APP_EXEC vcom_app_operations[] = {
     {"nuc", "CAPTURE", VCOM_OP_NUC_CAPTURE, 1, 1},
     {"nuc", "FINISH", VCOM_OP_NUC_FINISH, 1, 1},
     {"nuc", "CANCEL", VCOM_OP_NUC_CANCEL, 0, 0},
-    {"tdc", "CAPTURE", VCOM_OP_TDC_CAPTURE, 0, 0},
+    {"tdc", "CAPTURE", VCOM_OP_TDC_CAPTURE, 0, 1},
     {"tdc", "RELOAD", VCOM_OP_TDC_RELOAD, 0, 0},
     {"ffc", "RUN RAW", VCOM_OP_FFC_RUN_RAW, 0, 0},
     {"ffc", "RUN", VCOM_OP_FFC_RUN, 0, 0},

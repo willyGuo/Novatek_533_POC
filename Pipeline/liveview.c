@@ -36,7 +36,6 @@
 #include "../Config/app_config.h"
 #include "../Config/config_file.h"
 #include "../Config/hardware_config.h"
-#include "../Device/FOS/fos.h"
 #include "../Driver/I2C/i2c.h"
 #include "vendor_isp.h"
 #include "../Correction/BPR/bpr.h"
@@ -4214,10 +4213,6 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 	nuc_bind_capture_callback(liveview_copy_next_raw);
 	nuc_bind_calibration_state_callback(
 		liveview_on_manual_calibration_state);
-	fos_bind_capture_callback(liveview_copy_next_raw,
-				  RAW_ACTIVE_W, RAW_ACTIVE_H);
-	fos_bind_calibration_state_callback(
-		liveview_on_manual_calibration_state);
 	bpr_bind_calibration_state_callback(
 		liveview_on_manual_calibration_state);
 	nuc_init_table();
@@ -4463,8 +4458,6 @@ static void liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)
 
 	nuc_bind_capture_callback(NULL);
 	nuc_bind_calibration_state_callback(NULL);
-	fos_bind_capture_callback(NULL, 0, 0);
-	fos_bind_calibration_state_callback(NULL);
 	bpr_bind_calibration_state_callback(NULL);
 	nuc_bind_runtime(0, 0, 0, 0, 0, NULL);
 	ffc_bind_runtime(0, 0, 0);

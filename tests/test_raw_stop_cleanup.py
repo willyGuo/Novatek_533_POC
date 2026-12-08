@@ -1,0 +1,236 @@
+"""Execute the real Stop path against failing HDAL adapters and owned RAW slots."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+PREFIX = r'''
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "Pipeline/frame_lease.h"
+#define RAW_INPUT_SLOT_COUNT 2U
+typedef struct { int pending; } RAW_INPUT_SLOT;
+typedef struct { int unused; } VIDEO_OUTPUT;
+typedef struct {
+    unsigned cap_exit, proc_exit;
+    pthread_t cap_thread_id, proc_thread_id;
+    HD_PATH_ID proc_path, cap_path;
+    FRAME_LEASE proc_lease, cap_lease;
+    int vpe_input_held;
+    VIDEO_OUTPUT video_output;
+    RAW_INPUT_SLOT raw_input_slots[RAW_INPUT_SLOT_COUNT];
+    unsigned raw_input_next_slot;
+} VIDEO_LIVEVIEW;
+typedef struct {
+    VIDEO_LIVEVIEW stream[1];
+    int initialized, running, result, common_inited, mem_inited;
+    int modules_inited, isp_inited, thermal_frame_created;
+    int module_open_attempted, cap_thread_created, proc_thread_created;
+    int pseudo_started, snapshot_writer_started, proc_bound;
+    int cap_started, proc_started;
+} LIVEVIEW_CONTEXT;
+static struct { pthread_mutex_t lock; } g_snapshot_writer={PTHREAD_MUTEX_INITIALIZER};
+static pthread_mutex_t g_raw_input_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_raw_input_cond=PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t g_raw_copy_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_raw_copy_cond=PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t g_shutter_calibration_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_manual_calibration_lock=PTHREAD_MUTEX_INITIALIZER;
+static void *g_diagnostic_video_output;
+static int g_raw_copy_pending, g_raw_copy_done, g_raw_copy_result;
+static int g_yuv_stats_pending, g_proc_input_format_logged;
+static unsigned long long g_shutter_next_calibration_ms;
+static int g_manual_calibration_active, g_shutter_reschedule_after_manual_calibration;
+static int fail_output, fail_vpe, fail_cap, fail_rawall, fail_close;
+static int rawall_running, rawall_stops, frees, closes, output_stops;
+static int cap_stops, module_exits, mem_exits, common_exits;
+static int stop_requested, waiter_created, waiter_exited, encoder_quiescent, yuv_releases;
+static pthread_mutex_t waiter_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t waiter_cond=PTHREAD_COND_INITIALIZER;
+static VIDEO_LIVEVIEW *active_stream;
+static void nuc_calibration_cancel(void) {}
+static void raw_recording_stop_locked(const char *reason) { assert(reason); }
+static void liveview_finish_ffc_test(int result) { assert(result==-1); }
+static void video_output_request_stop(VIDEO_OUTPUT *output) {
+    (void)output;
+    pthread_mutex_lock(&waiter_lock);
+    stop_requested=1;
+    pthread_cond_broadcast(&waiter_cond);
+    pthread_mutex_unlock(&waiter_lock);
+}
+static HD_RESULT video_output_stop(VIDEO_OUTPUT *output) {
+    (void)output; ++output_stops;
+    assert(stop_requested && (!waiter_created || waiter_exited));
+    if (fail_output) return -10;
+    encoder_quiescent=1;
+    return HD_OK;
+}
+static HD_RESULT vpe_mirror_stop(void) {
+    assert(encoder_quiescent);
+    return fail_vpe ? -11 : HD_OK;
+}
+static HD_RESULT hd_videoproc_release_out_buf(HD_PATH_ID p,HD_VIDEO_FRAME *f) {
+    (void)p; (void)f; assert(encoder_quiescent); ++yuv_releases; return HD_OK;
+}
+static HD_RESULT hd_videocap_release_out_buf(HD_PATH_ID p,HD_VIDEO_FRAME *f) {
+    (void)p; (void)f; return HD_OK;
+}
+static HD_RESULT Pseudo_Uninit(void) { return HD_OK; }
+static void snapshot_writer_stop(void) {}
+static HD_RESULT hd_videocap_stop(HD_PATH_ID path) {
+    assert(path==2); ++cap_stops; return fail_cap ? -12 : HD_OK;
+}
+static HD_RESULT hd_videoproc_stop(HD_PATH_ID path) {
+    assert(path==1); ++rawall_stops;
+    /* No earlier Stop stage may have cleared hardware ownership. */
+    assert(active_stream->raw_input_slots[0].pending);
+    if (fail_rawall) return -13;
+    rawall_running=0;
+    return HD_OK;
+}
+#define HD_VIDEOPROC_0_OUT_0 0
+static HD_RESULT hd_videoproc_unbind(int path) { (void)path; return HD_OK; }
+static HD_RESULT close_module(VIDEO_LIVEVIEW *s) {
+    (void)s; ++closes; return fail_close ? -14 : HD_OK;
+}
+static void nuc_bind_capture_callback(void *p) { (void)p; }
+static void nuc_bind_calibration_state_callback(void *p) { (void)p; }
+static void bpr_bind_calibration_state_callback(void *p) { (void)p; }
+static void nuc_bind_runtime(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,unsigned size,void *p) {
+    (void)a; (void)b; (void)c; (void)d; (void)size; (void)p;
+}
+static void ffc_bind_runtime(uintptr_t a,uintptr_t b,unsigned size) { (void)a; (void)b; (void)size; }
+static HD_RESULT exit_thermal_frame(VIDEO_LIVEVIEW *s) {
+    assert(!rawall_running);
+    for(unsigned i=0;i<RAW_INPUT_SLOT_COUNT;++i) assert(!s->raw_input_slots[i].pending);
+    ++frees;
+    return HD_OK;
+}
+static HD_RESULT exit_TDC_mem(void) { return HD_OK; }
+static HD_RESULT exit_module(void) { ++module_exits; return HD_OK; }
+static HD_RESULT vendor_isp_uninit(void) { return HD_OK; }
+static HD_RESULT mem_exit(void) { ++mem_exits; return HD_OK; }
+static HD_RESULT hd_common_uninit(void) { ++common_exits; return HD_OK; }
+'''
+
+MAIN = r'''
+static void *waiting_display(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&waiter_lock);
+    while (!stop_requested) pthread_cond_wait(&waiter_cond,&waiter_lock);
+    waiter_exited=1;
+    pthread_mutex_unlock(&waiter_lock);
+    return NULL;
+}
+static void set_running(LIVEVIEW_CONTEXT *ctx) {
+    memset(ctx,0,sizeof(*ctx));
+    ctx->running=ctx->common_inited=ctx->mem_inited=1;
+    ctx->modules_inited=ctx->isp_inited=ctx->thermal_frame_created=1;
+    ctx->module_open_attempted=ctx->pseudo_started=ctx->snapshot_writer_started=1;
+    ctx->cap_started=ctx->proc_started=1;
+    ctx->stream[0].proc_path=1; ctx->stream[0].cap_path=2;
+    ctx->stream[0].raw_input_slots[0].pending=1;
+    ctx->stream[0].raw_input_next_slot=1;
+    active_stream=ctx->stream; rawall_running=1;
+    fail_output=fail_vpe=fail_cap=fail_rawall=fail_close=0;
+    rawall_stops=frees=closes=output_stops=cap_stops=0;
+    module_exits=mem_exits=common_exits=0;
+    stop_requested=waiter_created=waiter_exited=encoder_quiescent=yuv_releases=0;
+}
+static void assert_retained(const LIVEVIEW_CONTEXT *ctx) {
+    assert(!ctx->running && ctx->thermal_frame_created && ctx->proc_started);
+    assert(ctx->stream[0].raw_input_slots[0].pending && rawall_running);
+    assert(!frees && !closes && !module_exits && !mem_exits && !common_exits);
+}
+int main(void) {
+    LIVEVIEW_CONTEXT ctx;
+    set_running(&ctx);
+    ctx.stream[0].proc_lease.held=1;
+    waiter_created=ctx.proc_thread_created=1;
+    assert(pthread_create(&ctx.stream[0].proc_thread_id,NULL,waiting_display,NULL)==0);
+    liveview_stop_pipeline(&ctx);
+    assert(waiter_exited && !ctx.proc_thread_created && yuv_releases==1);
+    assert(!ctx.stream[0].proc_lease.held && frees==1);
+    puts("PASS: actual Stop cancels the display wait before join and stops encoder before releasing held YUV");
+    /* USB/VPE stop failure cannot release or reset the RAWALL input. */
+    set_running(&ctx); fail_output=1;
+    liveview_stop_pipeline(&ctx); assert_retained(&ctx); assert(!rawall_stops);
+    fail_output=0; fail_vpe=1;
+    liveview_stop_pipeline(&ctx); assert_retained(&ctx); assert(!rawall_stops);
+    fail_vpe=0; fail_cap=1;
+    liveview_stop_pipeline(&ctx); assert_retained(&ctx); assert(!rawall_stops);
+    fail_cap=0; fail_rawall=1;
+    liveview_stop_pipeline(&ctx); assert_retained(&ctx);
+    assert(rawall_stops==1 && !ctx.cap_started);
+    /* A second Stop retries the unfinished backend without restarting capture. */
+    fail_rawall=0;
+    liveview_stop_pipeline(&ctx);
+    assert(rawall_stops==2 && !rawall_running && frees==1 && closes==1);
+    assert(!ctx.thermal_frame_created && !ctx.proc_started && !ctx.module_open_attempted);
+    assert(!ctx.stream[0].raw_input_slots[0].pending);
+    assert(module_exits==1 && mem_exits==1 && common_exits==1);
+    liveview_stop_pipeline(&ctx);
+    assert(frees==1 && module_exits==1 && mem_exits==1 && common_exits==1);
+
+    /* Close failure occurs after quiescence: retain allocations for retry,
+       but the already completed hardware Stop is not issued twice. */
+    set_running(&ctx); fail_close=1;
+    liveview_stop_pipeline(&ctx);
+    assert(!rawall_running && rawall_stops==1 && !ctx.proc_started);
+    assert(!ctx.stream[0].raw_input_slots[0].pending && !frees && ctx.thermal_frame_created);
+    fail_close=0;
+    liveview_stop_pipeline(&ctx);
+    assert(rawall_stops==1 && frees==1 && closes==2);
+
+    /* Failed startup can allocate RAW slots without ever starting RAWALL. */
+    memset(&ctx,0,sizeof(ctx));
+    ctx.thermal_frame_created=1; ctx.module_open_attempted=1;
+    active_stream=ctx.stream; rawall_running=0;
+    rawall_stops=frees=closes=0;
+    liveview_stop_pipeline(&ctx);
+    assert(!rawall_stops && frees==1 && closes==1 && !ctx.thermal_frame_created);
+    puts("PASS: real Stop retains pending RAW slots through USB/VPE/capture/RAWALL stop failures and retries");
+    puts("PASS: RAW ownership resets only after quiescence; repeated Stop and partial-start cleanup do not double free");
+}
+'''
+
+
+def section(source, start, end):
+    a = source.index(start)
+    return source[a:source.index(end, a)]
+
+
+def main():
+    compiler = shutil.which(os.environ.get("CC", "gcc"))
+    assert compiler
+    source = (ROOT / "Pipeline/liveview.c").read_text(encoding="utf-8")
+    reset = section(source, "static void raw_input_reset_after_stop(", "static void raw_input_complete(")
+    stop = section(source, "static void liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)\n{", "int liveview_init(")
+    env = dict(os.environ)
+    env["PATH"] = str(Path(compiler).parent) + os.pathsep + env.get("PATH", "")
+    with tempfile.TemporaryDirectory(prefix="raw_stop_") as name:
+        tmp = Path(name)
+        (tmp / "hdal.h").write_text('''#include <stdint.h>
+typedef uint32_t UINT32;
+typedef int HD_RESULT;
+typedef int HD_PATH_ID;
+typedef int INT32;
+typedef struct { uint64_t timestamp, count; } HD_VIDEO_FRAME;
+#define HD_OK 0
+#define HD_ERR_NG (-1)
+''', encoding="utf-8")
+        unit, exe = tmp / "stop.c", tmp / "stop.exe"
+        unit.write_text(PREFIX + reset + stop + MAIN, encoding="utf-8")
+        subprocess.run([compiler, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(tmp),
+                        "-I", str(ROOT), str(unit), "-pthread", "-o", str(exe)], env=env, check=True)
+        subprocess.run([str(exe)], env=env, check=True, timeout=10)
+
+
+if __name__ == "__main__":
+    main()

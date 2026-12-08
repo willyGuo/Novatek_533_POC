@@ -1,0 +1,309 @@
+"""Actual C Application API 2 parsing, dispatch and framing with host adapters."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+import zlib
+
+from test_virtual_com import HARNESS, ROOT, TDC_DIAGNOSTIC_SOURCE
+
+CONFIG = r'''
+#include "Pipeline/command/application_command.h"
+#define CFG_SETTING_COUNT 46
+static APP_CONFIG_SETTING fixture_settings[CFG_SETTING_COUNT];
+static char fixture_values[CFG_SETTING_COUNT][48], last_key[128];
+static int gamma_enabled;
+static const char *shutter_value="open";
+size_t app_config_setting_count(void) { return CFG_SETTING_COUNT; }
+const APP_CONFIG_SETTING *app_config_setting(size_t i) { assert(i<CFG_SETTING_COUNT);return fixture_settings+i; }
+int app_config_get_text(const char *key,char *p,size_t n) {
+    for (size_t i=0;i<CFG_SETTING_COUNT;++i) if (!strcmp(key,fixture_settings[i].key)) {
+        snprintf(p,n,"%s",fixture_values[i]);return 0;
+    }
+    return -1;
+}
+int app_config_set_remote(const char *key,const char *value) {
+    for (size_t i=0;i<CFG_SETTING_COUNT;++i) if (!strcmp(key,fixture_settings[i].key)) {
+        char *end;double parsed=strtod(value,&end);
+        if (end==value || *end || parsed<fixture_settings[i].minimum || parsed>fixture_settings[i].maximum) return -1;
+        snprintf(fixture_values[i],sizeof(fixture_values[i]),"%s",value);
+        snprintf(last_key,sizeof(last_key),"%s",key);return 0;
+    }
+    return -1;
+}
+'''
+STATUS = r'''
+int liveview_remote_status(char *p,size_t n) {
+    snprintf(p,n,"{\"ok\":true,\"liveview\":true,\"fps\":25,\"output_mode\":0,\"liveview_mirror\":0,\"pseudo_color_mode\":0,"
+        "\"agc\":\"weighted\",\"gamma\":%s,\"ffc\":true,\"ffc_ready\":true,\"capture_busy\":false,"
+        "\"nuc_active\":true,\"nuc_table_loaded\":true,\"nuc_phase\":%d,\"recording\":false,"
+        "\"shutter\":\"%s\",\"shutter_calibrating\":false,\"saved\":0,\"skipped\":0,\"target\":30,\"reason\":\"\"}",
+        gamma_enabled ? "true" : "false",nuc_phase,shutter_value);
+    return 0;
+}
+'''
+TEST = r'''
+#include <math.h>
+static int sensor_failure,lens_failure,sensor_reads,lens_reads;
+static float sensor_value=31.125f,lens_value=-5.0625f;
+int sensor_temp_read(float *out) { ++sensor_reads;*out=sensor_value;return sensor_failure; }
+int lens_temp_read(float *out) { ++lens_reads;*out=lens_value;return lens_failure; }
+int main(int argc,char **argv)
+{
+    assert(argc==2 && vcom_app_setting_count==CFG_SETTING_COUNT);
+    for (size_t i=0;i<CFG_SETTING_COUNT;++i) {
+        fixture_settings[i]=(APP_CONFIG_SETTING){vcom_app_settings[i].key,"Test","frame",0,4095,1};
+        if (!strcmp(vcom_app_settings[i].key,"tdc_sensor_reference_temperature_c") ||
+            !strcmp(vcom_app_settings[i].key,"tdc_lens_reference_temperature_c"))
+            fixture_settings[i]=(APP_CONFIG_SETTING){vcom_app_settings[i].key,"TDC","immediate",-40,125,0.1};
+        if (!strcmp(vcom_app_settings[i].key,"tdc_sensor_enable") || !strcmp(vcom_app_settings[i].key,"tdc_lens_enable"))
+            fixture_settings[i]=(APP_CONFIG_SETTING){vcom_app_settings[i].key,"TDC","immediate",0,1,1};
+        strcpy(fixture_values[i],"1");
+    }
+    assert(!virtual_com_start());virtual_com_link_up();
+    rx("@1 GET sensor temperature\r\n");wait_reply(1,"HELLO_REQUIRED");
+    assert(!sensor_reads && !lens_reads);
+    rx("@2 HELLO\r\n");wait_reply(2,"\"protocol\":1");assert(!strstr(reply,"command_api"));
+    assert(strstr(reply,"\"sensor_temperature\":true") && strstr(reply,"\"lens_temperature\":true"));
+    assert(strstr(reply,"\"tdc_raw_calibration\":true") && strstr(reply,"\"tdc_sensor\":"));
+    assert(strstr(reply,"\"tdc_capture_component\":true"));
+    rx("@170 LIST tdc commands\r\n");wait_reply(170,"EXEC tdc CAPTURE");
+    assert(!strstr(reply,"EXEC tdc CAPTURE <LOW|HIGH>"));
+    assert(strstr(reply,"GET tdc diagnostic"));
+    rx("@174 GET tdc diagnostic\r\n");wait_reply(174,"\"passed\":10");
+    rx("@175 GET tdc diagnostic extra\r\n");wait_reply(175,"BAD_REQUEST");
+    mock_gfx_fault=1;
+    rx("@176 GET tdc diagnostic\r\n");wait_reply(176,"\"passed\":9");
+    mock_gfx_fault=0;
+    mock_tdc_ready=0;
+    rx("@177 GET tdc diagnostic\r\n");wait_reply(177,"TDC_DIAGNOSTIC_LIVEVIEW_REQUIRED");
+    mock_tdc_ready=1;
+    rx("@171 GET tdc status\r\n");wait_reply(171,"\"tdc_active\":false");
+    rx("@172 EXEC tdc CAPTURE\r\n");wait_reply(172,"\"sensor_c\":31.125");
+    assert(strstr(reply,"\"lens_c\":-5.0625"));
+    rx("@178 EXEC tdc CAPTURE SENSOR\r\n");wait_reply(178,"\"sensor_c\":31.125");
+    assert(strstr(reply,"\"lens_c\":null"));
+    rx("@179 EXEC tdc CAPTURE LENS\r\n");wait_reply(179,"\"lens_c\":-5.0625");
+    assert(strstr(reply,"\"sensor_c\":null"));
+    rx("@180 EXEC tdc CAPTURE BOTH\r\n");wait_reply(180,"BAD_TDC_REQUEST");
+    rx("@173 EXEC tdc RELOAD\r\n");wait_reply(173,"\"apply\":\"loaded\"");
+    char line[1025],expected[256];uint32_t id=200;
+    for (size_t i=0;i<CFG_SETTING_COUNT;++i) {
+        const VCOM_APP_SETTING *s=&vcom_app_settings[i];
+        snprintf(line,sizeof(line),"@%u SET %s %s 1\r\n",++id,s->module,s->parameter);
+        rx(line);wait_reply(id,"\"persistent\":true");assert(!strcmp(last_key,s->key));
+        snprintf(line,sizeof(line),"@%u GET %s %s\r\n",++id,s->module,s->parameter);
+        snprintf(expected,sizeof(expected),"\"key\":\"%s\"",s->key);
+        rx(line);wait_reply(id,expected);
+    }
+    rx("@152 SET liveview sensor_fps 60\r\n");wait_reply(152,"UNKNOWN_PARAMETER");
+    rx("@153 GET liveview sensor_fps\r\n");wait_reply(153,"UNKNOWN_PARAMETER");
+    rx("@100 LIST system modules\r\n");wait_reply(100,"weighted_mapping");
+    rx("@101 LIST system settings\r\n");wait_reply(101,"\"persistent\":false");
+    rx("@178 SET tdc sensor_reference_temperature_c -10.5\r\n");wait_reply(178,"\"apply\":\"immediate\"");
+    rx("@179 SET tdc lens_reference_temperature_c 32.5\r\n");wait_reply(179,"\"apply\":\"immediate\"");
+    rx("@180 GET tdc sensor_reference_temperature_c\r\n");wait_reply(180,"\"value\":\"-10.5\"");
+    rx("@181 GET tdc lens_reference_temperature_c\r\n");wait_reply(181,"\"value\":\"32.5\"");
+    rx("@182 SET tdc reference_temperature_c 25.0\r\n");wait_reply(182,"UNKNOWN_PARAMETER");
+    rx("@183 SET tdc sensor_enable 0\r\n");wait_reply(183,"\"apply\":\"immediate\"");
+    rx("@184 GET tdc lens_enable\r\n");wait_reply(184,"\"value\":\"1\"");
+    rx("@185 GET tdc enable\r\n");wait_reply(185,"UNKNOWN_PARAMETER");
+    rx("@102 LIST system commands\r\n");wait_reply(102,"EXEC firmware ENTER DFU");
+    assert(strstr(reply,"GET sensor temperature") && !strstr(reply,"TDC TEMPERATURE"));
+    rx("@103 LIST temporal_basic settings\r\n");wait_reply(103,"raw_temporal_denoise_history_shift");
+    assert(!strstr(reply,"spatial_enable"));
+    rx("@104 LIST sensor commands\r\n");wait_reply(104,"GET sensor temperature");
+    assert(!strstr(reply,"GET lens temperature"));
+    assert(strstr(reply,"GET sensor gsk") && strstr(reply,"SET sensor gsk"));
+    rx("@160 GET sensor gsk\r\n");wait_reply(160,"0x0200");
+    rx("@161 SET sensor gsk 0x016d\r\n");wait_reply(161,"0x016D");
+    assert(gsk_writes==1 && gsk_value==0x016D);
+    rx("@162 SET sensor gsk 0x0400\r\n");wait_reply(162,"INVALID_GSK_VALUE");
+    rx("@163 SET sensor gsk 016D\r\n");wait_reply(163,"INVALID_GSK_VALUE");
+    rx("@164 SET sensor gsk 0x\r\n");wait_reply(164,"INVALID_GSK_VALUE");
+    assert(gsk_writes==1);
+    rx("@165 GET sensor gsk\r\n");wait_reply(165,"0x016D");
+    gsk_write_error=1;
+    rx("@166 SET sensor gsk 0x0000\r\n");wait_reply(166,"SENSOR_GSK_WRITE_FAILED");
+    gsk_read_error=1;
+    rx("@167 GET sensor gsk\r\n");wait_reply(167,"SENSOR_GSK_READ_FAILED");
+    rx("@105 GET sensor temperature\r\n");wait_reply(105,"\"value\":31.1250");
+    assert(sensor_reads==1 && !lens_reads);
+    rx("@106 GET lens temperature\r\n");wait_reply(106,"\"value\":-5.0625");
+    assert(sensor_reads==1 && lens_reads==1);
+    sensor_failure=1;
+    rx("@107 GET sensor temperature\r\n");wait_reply(107,"SENSOR_TEMPERATURE_READ_FAILED");
+    assert(lens_reads==1);
+    lens_value=NAN;
+    rx("@108 GET lens temperature\r\n");wait_reply(108,"LENS_TEMPERATURE_READ_FAILED");
+    rx("@109 GET tdc temperatures\r\n");wait_reply(109,"UNKNOWN_PARAMETER");
+    rx("@110 SET sensor temperature 20\r\n");wait_reply(110,"UNKNOWN_PARAMETER");
+    rx("@111 SET gamma enable 1\r\n");wait_reply(111,"runtime_only");assert(gamma_enabled);
+    rx("@112 GET gamma enable\r\n");wait_reply(112,"\"value\":\"1\"");
+    rx("@113 SET shutter state CLOSE\r\n");wait_reply(113,"\"value\":\"closed\"");
+    rx("@114 GET shutter state\r\n");wait_reply(114,"\"value\":\"closed\"");
+    rx("@115 GET liveview status\r\n");wait_reply(115,"\"fps\":25");assert(!strstr(reply,"nuc_phase"));
+    assert(!strstr(reply,"sensor_fps"));
+    rx("@116 GET nuc status\r\n");wait_reply(116,"nuc_phase");assert(!strstr(reply,"fps"));
+    rx("@117 GET ffc status\r\n");wait_reply(117,"ffc_ready");
+    rx("@118 GET raw status\r\n");wait_reply(118,"saved");
+    rx("@119 GET system status\r\n");wait_reply(119,"\"firmware\":\"host-test\"");
+    rx("@120 GET weighted clip_limit\r\n");wait_reply(120,"UNKNOWN_MODULE");
+    rx("@121 GET weighted_mapping clip_limit extra\r\n");wait_reply(121,"BAD_REQUEST");
+    rx("@122 EXEC firmware ENTER DFU extra\r\n");wait_reply(122,"BAD_REQUEST");assert(!dfu_requests);
+    rx("@123 SET liveview fps invalid\r\n");wait_reply(123,"SETTING_REJECTED");
+    rx("@124 EXEC raw SNAPSHOT original\r\n");wait_reply(124,"snapshot");assert(stage==0);
+    rx("@125 EXEC raw RECORD corrected 30\r\n");wait_reply(125,"recording");assert(stage==1 && count==30);
+    rx("@126 EXEC raw RECORD original 12 BPR\r\n");wait_reply(126,"recording");assert(stage==10 && count==12);
+    rx("@127 EXEC raw STOP\r\n");wait_reply(127,"record_stop");assert(stopped==1);
+    rx("@128 EXEC ffc RUN\r\n");wait_reply(128,"completed");assert(stage==0);
+    rx("@129 EXEC ffc SHADING\r\n");wait_reply(129,"completed");assert(stage==1);
+    rx("@130 EXEC liveview RESTART\r\n");wait_reply(130,"reconnect_required");
+    rx("@131 EXEC nuc START\r\n");wait_reply(131,"\"nuc_phase\":1");
+    int reads=sensor_reads;
+    rx("@132 GET sensor temperature\r\n");wait_reply(132,"NUC_BUSY");assert(sensor_reads==reads);
+    rx("@133 SET weighted_mapping enable 1\r\n");wait_reply(133,"NUC_BUSY");
+    rx("@134 GET nuc enable\r\n");wait_reply(134,"\"value\":\"1\"");
+    rx("@135 GET nuc status\r\n");wait_reply(135,"\"nuc_phase\":1");
+    rx("@136 EXEC nuc CAPTURE LOW\r\n");wait_reply(136,"\"nuc_phase\":1");
+    rx("@137 EXEC nuc FINISH LOW\r\n");wait_reply(137,"\"nuc_phase\":2");
+    rx("@138 EXEC nuc CAPTURE HIGH\r\n");wait_reply(138,"\"nuc_phase\":2");
+    rx("@139 EXEC nuc FINISH HIGH\r\n");wait_reply(139,"\"nuc_phase\":3");
+    unsigned char *pair=calloc(2,NUC_TABLE_BYTES);assert(pair);
+    for (size_t i=0;i<NUC_TABLE_BYTES;i+=2) pair[i]=128;
+    upload_table("nuc_kb",pair,2U*NUC_TABLE_BYTES,NUC_DIR,"nuc_kb_upload","loaded");
+    free(pair);assert(nuc_applies==1 && nuc_phase==0);
+    rx("@140 EXEC nuc START\r\n");wait_reply(140,"\"nuc_phase\":1");
+    rx("@141 EXEC nuc CANCEL\r\n");wait_reply(141,"\"nuc_phase\":0");
+    rx("@142 LIST system commands\r\n");wait_reply(142,"GET weighted_mapping clip_limit");
+    ffc_reopen=1;
+    int before_raw=ends;
+    rx("@146 EXEC ffc RUN RAW\r\n");wait_reply(146,"ffc_raw");
+    struct timespec ffc_until;clock_gettime(CLOCK_REALTIME,&ffc_until);ffc_until.tv_sec+=5;
+    pthread_mutex_lock(&lock);
+    while(ffc_raw_event!=146) assert(!pthread_cond_timedwait(&cond,&lock,&ffc_until));
+    assert(ends==before_raw+8);pthread_mutex_unlock(&lock);
+    rx("@147 FILE BEGIN nuc_kb 1228800 1\r\n");wait_reply(147,"upload_id");
+    unsigned upload_token;
+    assert(sscanf(strstr(reply,"\"upload_id\":"),"\"upload_id\":%u",&upload_token)==1);
+    int lens_before=lens_reads;
+    rx("@148 GET lens temperature\r\n");wait_reply(148,"CFG_UPLOAD_BUSY");assert(lens_reads==lens_before);
+    rx("@149 SET liveview fps 30\r\n");wait_reply(149,"CFG_UPLOAD_BUSY");
+    rx("@150 GET liveview fps\r\n");wait_reply(150,"\"value\":\"1\"");
+    snprintf(line,sizeof(line),"@151 FILE ABORT %u\r\n",upload_token);
+    rx(line);wait_reply(151,"upload_abort");
+    /* Retired commands must fail without changing settings or runtime state. */
+    const char *const retired[]={
+        "GET fps", "SET fps 60", "LIST", "HELP", "STATUS", "GAMMA 0", "SHUTTER OPEN",
+        "NUC START", "NUC CAPTURE LOW", "NUC CAPTURE HIGH", "NUC FINISH LOW", "NUC FINISH HIGH", "NUC CANCEL",
+        "FFC RUN", "FFC RUN RAW", "FFC SHADING", "SNAPSHOT all", "RECORD START original 12 BPR",
+        "RECORD STOP", "LIVEVIEW RESTART", "FIRMWARE ENTER_DFU"
+    };
+    int prior_actions=actions,prior_stopped=stopped,prior_reads=sensor_reads+lens_reads;
+    for (size_t i=0;i<sizeof(retired)/sizeof(retired[0]);++i) {
+        snprintf(line,sizeof(line),"@%u %s\r\n",200U+(unsigned)i,retired[i]);
+        rx(line);wait_reply(200U+(unsigned)i,"\"ok\":false");
+        assert(actions==prior_actions && stopped==prior_stopped && !nuc_phase && !dfu_requests);
+        assert(gamma_enabled && sensor_reads+lens_reads==prior_reads);
+        assert(!strcmp(fixture_values[0],"1") && !strcmp(shutter_value,"closed"));
+    }
+    rx("@143 GET liveview fps\r\n");wait_reply(143,"\"value\":\"1\"");
+    rx("@144 GET system status\r\n");wait_reply(144,"liveview");
+    uint32_t prior_session=virtual_com_session();
+    rx("@230 HELLO extra\r\n");wait_reply(230,"BAD_REQUEST");
+    assert(virtual_com_session()==prior_session);
+    rx("@231 FILE\r\n");wait_reply(231,"BAD_FILE_REQUEST");
+    rx("@232 EXEC nuc CAPTURE low\r\n");wait_reply(232,"BAD_NUC_REQUEST");
+    rx("@233 EXEC nuc START 4\r\n");wait_reply(233,"BAD_REQUEST");
+    rx("@234 EXEC raw STOP extra\r\n");wait_reply(234,"BAD_REQUEST");
+    assert(actions==prior_actions && stopped==prior_stopped && !nuc_phase);
+    dfu_available=1;dfu_result=-1;
+    rx("@145 EXEC firmware ENTER DFU\r\n");wait_reply(145,"firmware_dfu");
+    struct timespec until;clock_gettime(CLOCK_REALTIME,&until);until.tv_sec+=3;
+    pthread_mutex_lock(&lock);
+    while(dfu_failed_event!=145) assert(!pthread_cond_timedwait(&cond,&lock,&until));
+    assert(dfu_requests==1);pthread_mutex_unlock(&lock);
+    virtual_com_stop();
+    FILE *out=fopen(argv[1],"wb");assert(out);assert(fwrite(wire,1,used,out)==used);fclose(out);
+    puts("PASS: Application API 2 registry, settings, status, independent temperatures, workflows and rejection of retired commands");
+    return 0;
+}
+'''
+
+
+def main():
+    compiler = shutil.which(os.environ.get("CC", "gcc"))
+    assert compiler
+    env = dict(os.environ)
+    env["PATH"] = str(Path(compiler).parent) + os.pathsep + env.get("PATH", "")
+    harness = HARNESS.split("int main(int argc,char **argv)", 1)[0]
+    harness = harness.replace("wire[8*1024*1024]", "wire[16*1024*1024]")
+    harness = harness.replace('#include "Pipeline/frame_trace.h"', '')
+    harness = harness.replace('int liveview_remote_replay_set(int enabled) { return replay_trace_set(enabled); }', '')
+    a = harness.index('static const APP_CONFIG_SETTING setting=')
+    b = harness.index('int liveview_is_running', a)
+    harness = harness[:a] + CONFIG + harness[b:]
+    a = harness.index('int liveview_remote_status(')
+    b = harness.index('const char *liveview_remote_nuc', a)
+    harness = harness[:a] + STATUS + harness[b:]
+    harness = harness.replace('int liveview_remote_gamma(int enabled) {stage=enabled;++actions;return 0;}',
+                              'int liveview_remote_gamma(int enabled) {gamma_enabled=enabled;stage=enabled;++actions;return 0;}')
+    harness = harness.replace('int liveview_remote_shutter(int open) {stage=open;++actions;return 0;}',
+                              'int liveview_remote_shutter(int open) {shutter_value=open ? "open" : "closed";stage=open;++actions;return 0;}')
+    with tempfile.TemporaryDirectory(prefix="vcom_app_") as directory:
+        tmp = Path(directory)
+        (tmp / "nuc").mkdir()
+        unit, exe, wire = tmp / "application.c", tmp / "application.exe", tmp / "wire.bin"
+        unit.write_text(harness + TDC_DIAGNOSTIC_SOURCE + TEST, encoding="utf-8")
+        sources = ["Pipeline/command/virtual_com.c", "Pipeline/command/application_command.c",
+                   "Pipeline/command/command.c", "Pipeline/command/vcom_protocol.c",
+                   "Pipeline/command/cfg_upload.c", "Config/config_file.c"]
+        subprocess.run([compiler, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                        f'-DNUC_DIR="{tmp.as_posix()}/nuc"', f'-DBPR_DPC_PATH="{tmp.as_posix()}/dpc.bin"',
+                        f'-DFFC_SHADING_DIR="{tmp.as_posix()}"',
+                        "-I", str(ROOT), str(unit), *(str(ROOT / path) for path in sources),
+                        "-pthread", "-lm", "-o", str(exe)], env=env, check=True)
+        subprocess.run([str(exe), str(wire)], env=env, check=True, timeout=20)
+        stream = wire.read_bytes()
+        replies = {}
+        while stream:
+            header = stream[:32]
+            magic, version, kind, flags, request, transfer, sequence, size, crc, header_crc = struct.unpack("<4sBBH6I", header)
+            assert magic == b"NVC1" and version == 1 and flags == 0
+            assert zlib.crc32(header[:28]) == header_crc
+            data, stream = stream[32:32 + size], stream[32 + size:]
+            assert len(data) == size and zlib.crc32(data) == crc
+            if kind == 1:
+                replies[request] = json.loads(data)
+        schema = replies[101]["settings"]
+        assert len(schema) == 48 and sum(item["persistent"] for item in schema) == 46
+        for component in ("sensor", "lens"):
+            reference = next(item for item in schema if item["key"] == f"tdc_{component}_reference_temperature_c")
+            assert (reference["min"], reference["max"], reference["step"], reference["apply"]) == (-40, 125, 0.1, "immediate")
+        source = (ROOT / "Config/app_config.c").read_text(encoding="utf-8")
+        block = source.split("static const APP_CONFIG_SETTING config_settings[] = {", 1)[1].split("};", 1)[0]
+        keys = set(re.findall(r'\{"([^"{}]+)"', block)) | {"raw_temporal_denoise_legacy_enable"}
+        assert keys == {item["key"] for item in schema if item["persistent"]}
+        assert len(replies[103]["settings"]) == 4
+        assert all(replies[request]["error"] == "UNKNOWN_PARAMETER" for request in (152, 153))
+        diagnostic = replies[174]
+        assert diagnostic["synthetic"] and diagnostic["gfx"] and diagnostic["passed"] == diagnostic["total"] == 10
+        assert len(diagnostic["points"]) == 10 and all(point["pass"] for point in diagnostic["points"])
+        sixth = diagnostic["points"][5]
+        assert sixth["drift_dn"] == sixth["expected_drift_dn"] == 4.5
+        assert sixth["correction_dn"] == sixth["expected_dn"] == 5
+        assert sixth["predicted_raw_dn"] == sixth["gfx_raw_dn"] == 1995
+        mismatch = replies[176]["points"][0]
+        assert not mismatch["pass"] and mismatch["predicted_raw_dn"] == 1990 and mismatch["gfx_raw_dn"] == 1991
+        assert replies[105]["module"] == "sensor" and replies[106]["module"] == "lens"
+        assert replies[161] == {"ok": True, "module": "sensor", "parameter": "gsk",
+                                "value": "0x016D", "apply": "runtime_only", "persistent": False}
+        print("PASS: 48 setting descriptors, exact 46-CFG coverage and unchanged binary CRC/header")
+
+
+if __name__ == "__main__":
+    main()

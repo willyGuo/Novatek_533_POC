@@ -10,7 +10,6 @@
 #include "../Correction/NUC/nuc.h"
 #include "../Correction/TDC/tdc.h"
 #include "../Config/app_config.h"
-#include "../Device/FOS/fos.h"
 #include "../Enhancement/AGC/agc_mode.h"
 #include "../ISP/menu.h"
 #include "../app.h"
@@ -125,9 +124,8 @@ int menu_run(void)
 		printf("5. FFC\n");
 		printf("6. TDC\n");
 		printf("7. AGC\n");
-		printf("8. FOS\n");
-		printf("9. ISP\n");
-		printf("10. Lynred GSK\n");
+		printf("8. ISP\n");
+		printf("9. Lynred GSK\n");
 		printf("q. Quit\n");
 		printf("----------------------------------------\n");
 
@@ -162,14 +160,10 @@ int menu_run(void)
 			break;
 
 		case 8:
-			ret = fos_menu_run();
-			break;
-
-		case 9:
 			ret = isp_menu_run();
 			break;
 
-		case 10:
+		case 9:
 			gsk_menu_run();
 			break;
 

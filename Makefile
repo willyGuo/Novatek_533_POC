@@ -78,9 +78,7 @@ SRC += \
 	ISP/menu.c \
 	ISP/videoproc/videoproc_isp.c \
 	Driver/GPIO/gpio_control.c \
-	Driver/SPI/spi.c \
 	Driver/I2C/i2c.c \
-	Device/FOS/fos.c \
 	Device/SensorTemp/sensor_temp.c
 
 ###############################################################################

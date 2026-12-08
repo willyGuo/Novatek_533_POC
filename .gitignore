@@ -1,2 +1,2 @@
 *.o
-tests/
+tests/**/__pycache__/
