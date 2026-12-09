@@ -394,6 +394,21 @@ int main(void)
     assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)==0);
     assert(!liveview_ffc_needs_refresh());
     test_ffc_controls(&stream,&next);
+    fail_cache_after = 2;
+    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)<0);
+    assert(!ffc_table_is_ready() && ffc_refresh_is_required());
+    gfx_calls=0;
+    assert(ffc_apply(&in,&result,(UINTPTR)plus,(UINTPTR)minus,(UINTPTR)intermediate,
+        (UINTPTR)out,(UINTPTR)out,RAW_SIZE_W,RAW_SIZE_H)<0 && !gfx_calls);
+    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)==0);
+    ffc_set_shading_enabled(1);
+    fail_cache_after = 2;
+    assert(ffc_apply(&in,&result,(UINTPTR)plus,(UINTPTR)minus,(UINTPTR)intermediate,
+        (UINTPTR)out,(UINTPTR)out,RAW_SIZE_W,RAW_SIZE_H)<0 && !gfx_calls);
+    assert(!ffc_table_is_ready() && !ffc_shading_is_active() && ffc_refresh_is_required());
+    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)==0);
+    assert(ffc_table_is_ready() && !ffc_refresh_is_required());
+    puts("PASS: partial FFC cache sync blocks GFX until both planes are synchronized");
     ffc_bind_runtime(0,0,0);
     assert(!g_shading_base && !g_shading_correction && !ffc_table_is_ready());
     free(plus); free(minus); free(out); free(intermediate);

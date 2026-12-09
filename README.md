@@ -393,7 +393,7 @@ Liveview 啟動時先準備第一張補償表。之後每隔 `tdc_interval_sec`�
 
 在 Toolkit 的 **Serial Terminal → Device Settings → TDC** 或 UART 的 **TDC setting** 分別調整 Sensor 和 Lens 的參考溫度。當 TDC 啟用時，存檔會立即排程背景重算。影像沿用上一張有效表直到新表完成。`GET tdc status` 顯示補償表的參考溫度及是否等待更新。SoC 各自用實測溫度減去該元件的參考溫度，再和現有係數表計算補償。載入舊 CFG 時，缺少的欄位會先沿用舊共用值，沒有共用值時則使用 25.0°C。
 
-同一選單可切換 **Sensor TDC** 和 **Lens TDC**。新的開關狀態於背景更新後在影格間套用，TDC 更新只讀取已啟用元件的溫度。舊 CFG 內的 `tdc_correction` 會成為缺少個別開關的元件預設值。
+同一選單可切換 **Sensor TDC** 和 **Lens TDC**。新的開關狀態於背景更新後在影格間套用，TDC 更新只讀取已啟用元件的溫度。設定變更遇到讀溫或 cache 同步失敗時，先沿用上一張有效表，並在背景重試，兩次排程至少間隔 1 秒。舊 CFG 內的 `tdc_correction` 會成為缺少個別開關的元件預設值。
 
 UART 的 TDC 選單提供 **Calibrate TDC (Toolkit)** 操作指引、**Reload TDC tables** 與個別溫度讀取。
 Liveview 啟動後，UART 選 `5. Run TDC GFX Diagnostic`，或由 Virtual COM 執行 `GET tdc diagnostic`。
@@ -473,6 +473,8 @@ UVC JPEG 同步試驗：`uvc_output_push_frame()` 送入一張 YUV 後，等待 
 CPU 降噪、AGC、快照與錄製共用固定 RAW block 的既有映射。硬體寫完後，CPU 讀取前執行 FROM_DEVICE cache 同步。DNS 接 CPU AGC 時直接交接同一個 VA。送給 GFX 的最終 CPU 輸出才執行 TO_DEVICE 同步。VCAP RAW 仍由持有 frame 的 RAW worker 暫時映射。
 
 NUC 成功載入 K/B 後增加校正版本。TDC 在第一次建出有效補償表、或後續補償 DN 改變時增加版本。補償值相同時沿用原表。上傳停用元件的 TDC 表只更新係數。上游的有效補償狀態或版本改變後，舊的一般 FFC reference 失效。FFC 開啟時由 RAW worker 重新取得 shutter reference，Denoise／Histogram／Weighted 的歷史也同步重設。Shading C 與一般 FFC reference 是不同的表，更換 NUC／TDC 校正資料後仍應重新做黑體／快門 shading 校正。
+
+NUC 與 FFC 都在各校正平面的 cache 同步成功後標記表格可用。若寫入途中同步失敗，停用受影響的 runtime 表。重新載入 NUC K/B 或重新建立 FFC 快門參考後可恢復補償。
 
 | CFG key | 預設 | 行為 |
 |---|---:|---|

@@ -32,7 +32,9 @@ typedef struct {
 #define HD_OK 0
 #define HD_ERR_NG (-1)
 #define HD_ERR_UNDERRUN (-2)
-static inline int hd_common_mem_flush_cache(void *p, UINT32 n) { (void)p; (void)n; return 0; }
+static int fail_cache_after;
+static inline int hd_common_mem_flush_cache(void *p, UINT32 n)
+{ (void)p; (void)n; return fail_cache_after && --fail_cache_after == 0 ? -7 : 0; }
 #endif
 '''
 GFX = r'''

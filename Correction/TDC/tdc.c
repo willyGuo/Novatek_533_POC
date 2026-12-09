@@ -18,6 +18,7 @@
 
 
 #define TDC_DEFAULT_INTERVAL_SEC 60U
+#define TDC_SETTINGS_RETRY_MS 1000U
 #define TDC_CORRECTION_BANK_BYTES (2U * TDC_RAW_BYTES)
 #define MENU_OPTION_REFRESH (-2)
 
@@ -69,6 +70,7 @@ static struct {
 	int paused;
 	int stopping;
 	int settings_pending;
+	UINT64 settings_retry_after_ms;
 	int ready_changes_dn;
 	unsigned ready_components;
 } g_tdc_update;
@@ -256,6 +258,7 @@ void tdc_set_parameters(int sensor_enabled, int lens_enabled, int sensor_tenths,
 	if (!tdc_same_settings(settings, g_tdc_requested_settings)) {
 		g_tdc_requested_settings = settings;
 		g_tdc_update.settings_pending = 1;
+		g_tdc_update.settings_retry_after_ms = 0;
 		if (g_tdc_update.state == TDC_READY)
 			g_tdc_update.state = TDC_IDLE;
 	}
@@ -489,6 +492,7 @@ static void tdc_publish_correction(TDC_SETTINGS settings, unsigned components, i
 	}
 	g_tdc_applied_settings = settings;
 	g_tdc_update.settings_pending = 0;
+	g_tdc_update.settings_retry_after_ms = 0;
 	__atomic_store_n(&g_tdc_active_components, components, __ATOMIC_RELAXED);
 }
 
@@ -560,14 +564,13 @@ static void *tdc_update_worker(void *unused)
 			printf("TDC background update failed; keeping the current table\n");
 		pthread_mutex_lock(&g_tdc_update_lock);
 		g_tdc_update.state = TDC_IDLE;
-		if (!g_tdc_update.paused && !g_tdc_update.stopping &&
+		if (updated >= 0 && !g_tdc_update.paused && !g_tdc_update.stopping &&
 		    tdc_same_settings(settings, g_tdc_requested_settings)) {
-			if (updated >= 0 && (updated || !tdc_same_settings(settings, g_tdc_applied_settings))) {
+			if (updated || !tdc_same_settings(settings, g_tdc_applied_settings)) {
 				g_tdc_update.ready_changes_dn = updated;
 				g_tdc_update.ready_components = components;
 				g_tdc_update.state = TDC_READY;
 			} else {
-				/* The periodic update will retry failed reads and cache syncs. */
 				g_tdc_update.settings_pending = 0;
 			}
 		}
@@ -584,7 +587,7 @@ static int tdc_settings_change_correction(TDC_SETTINGS settings, unsigned compon
 	       ((components & TDC_COMPONENT_LENS) && settings.lens_tenths != g_tdc_applied_settings.lens_tenths);
 }
 
-int tdc_poll_update(int request)
+int tdc_poll_update(int request, UINT64 now_ms)
 {
 	if (pthread_mutex_trylock(&g_tdc_update_lock) != 0)
 		return 0;
@@ -596,7 +599,9 @@ int tdc_poll_update(int request)
 			                       g_tdc_update.ready_changes_dn);
 			g_tdc_update.state = TDC_IDLE;
 		}
-		if ((request || g_tdc_update.settings_pending) && g_tdc_update.state == TDC_IDLE) {
+		int due = g_tdc_update.settings_pending ?
+			now_ms >= g_tdc_update.settings_retry_after_ms : request;
+		if (due && g_tdc_update.state == TDC_IDLE) {
 			TDC_SETTINGS settings = g_tdc_requested_settings;
 			unsigned components = settings.components & tdc_loaded_components();
 			if (g_tdc_update.settings_pending &&
@@ -604,6 +609,9 @@ int tdc_poll_update(int request)
 				/* Bypass or accept metadata-only edits without rebuilding a table. */
 				tdc_publish_correction(settings, components, 0);
 			} else if (components) {
+				/* Keep failed edits pending. Limit retries without blocking RAW. */
+				if (g_tdc_update.settings_pending)
+					g_tdc_update.settings_retry_after_ms = now_ms + TDC_SETTINGS_RETRY_MS;
 				g_tdc_update.state = TDC_QUEUED;
 				pthread_cond_signal(&g_tdc_update_cond);
 				queued = 1;

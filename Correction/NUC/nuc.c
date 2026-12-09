@@ -27,7 +27,6 @@
 
 typedef struct {
 	UINTPTR k_va;
-	UINTPTR b_va;
 	UINTPTR b_plus_va;
 	UINTPTR b_minus_va;
 	UINT32 table_size;
@@ -521,11 +520,10 @@ rollback:
 	return ret;
 }
 
-void nuc_bind_runtime(UINTPTR k_va, UINTPTR b_va, UINTPTR b_plus_va, UINTPTR b_minus_va, UINT32 table_size,
+void nuc_bind_runtime(UINTPTR k_va, UINTPTR b_plus_va, UINTPTR b_minus_va, UINT32 table_size,
 		      const NUC_IMAGE_LAYOUT *layout)
 {
 	g_nuc.k_va = k_va;
-	g_nuc.b_va = b_va;
 	g_nuc.b_plus_va = b_plus_va;
 	g_nuc.b_minus_va = b_minus_va;
 	g_nuc.table_size = table_size;
@@ -570,8 +568,10 @@ static int nuc_validate_gain_table(const UINT16 *k_table)
     return 0;
 }
 
-static void nuc_load_pair(const UINT16 *k_table, const UINT16 *b_table)
+/* The caller excludes RAW correction while replacing the DMA planes. */
+static int nuc_write_pair(const UINT16 *k_table, const UINT16 *b_table)
 {
+    __atomic_store_n(&g_nuc.table_loaded, 0, __ATOMIC_RELEASE);
     UINT32 count = g_nuc.table_size / sizeof(UINT16);
     for (UINT32 i = 0; i < count; ++i) {
         INT16 value = (INT16)b_table[i];
@@ -579,11 +579,17 @@ static void nuc_load_pair(const UINT16 *k_table, const UINT16 *b_table)
         ((UINT16 *)g_nuc.b_plus_va)[i] = value > 0 ? (UINT16)value : 0;
         ((UINT16 *)g_nuc.b_minus_va)[i] = value < 0 ? (UINT16)(-value) : 0;
     }
-    memcpy((void *)g_nuc.b_va, b_table, g_nuc.table_size);
-    hd_common_mem_flush_cache((void *)g_nuc.k_va, count);
-    hd_common_mem_flush_cache((void *)g_nuc.b_va, g_nuc.table_size);
-    hd_common_mem_flush_cache((void *)g_nuc.b_plus_va, g_nuc.table_size);
-    hd_common_mem_flush_cache((void *)g_nuc.b_minus_va, g_nuc.table_size);
+    if (hd_common_mem_flush_cache((void *)g_nuc.k_va, count) != HD_OK ||
+        hd_common_mem_flush_cache((void *)g_nuc.b_plus_va, g_nuc.table_size) != HD_OK ||
+        hd_common_mem_flush_cache((void *)g_nuc.b_minus_va, g_nuc.table_size) != HD_OK) {
+        printf("NUC table cache sync failed\n");
+        return -1;
+    }
+    return 0;
+}
+
+static void nuc_publish_pair(void)
+{
     __atomic_store_n(&g_nuc.table_loaded, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_nuc_generation, 1U, __ATOMIC_RELAXED);
     printf("Fixed two-point NUC loaded: " NUC_DIR "/K.bin, B.bin\n");
@@ -595,8 +601,8 @@ int nuc_reload_table(void)
     UINT16 *b_table = NULL;
     int ret = -1;
 
-    if (!g_nuc.k_va || !g_nuc.b_va || !g_nuc.b_plus_va ||
-        !g_nuc.b_minus_va || nuc_validate_image_layout() != 0) {
+    if (!g_nuc.k_va || !g_nuc.b_plus_va || !g_nuc.b_minus_va ||
+        nuc_validate_image_layout() != 0) {
         printf("NUC runtime buffer is not ready\n");
         return -1;
     }
@@ -610,12 +616,15 @@ int nuc_reload_table(void)
     if (nuc_read_file_to_mem(NUC_DIR "/K.bin", k_table, g_nuc.table_size) != 0 ||
         nuc_read_file_to_mem(NUC_DIR "/B.bin", b_table, g_nuc.table_size) != 0) goto exit;
     if (nuc_validate_gain_table(k_table) != 0) goto exit;
-    nuc_load_pair(k_table, b_table);
+    if (nuc_write_pair(k_table, b_table) != 0) goto exit;
+    nuc_publish_pair();
     ret = 0;
 exit:
     free(k_table);
     free(b_table);
-    if (ret != 0) printf("NUC reload failed; keep previous runtime tables\n");
+    if (ret != 0)
+        printf("NUC reload failed; %s\n", nuc_table_is_loaded() ?
+               "previous runtime tables retained" : "runtime correction unavailable");
     return ret;
 }
 
@@ -660,18 +669,22 @@ const char *nuc_install_table_pair(const char *path, int activate)
     if (!error && nuc_validate_gain_table(pair) != 0)
         error = "NUC_GAIN_OUT_OF_RANGE";
     UINT16 *offsets = pair + NUC_TABLE_BYTES / sizeof(*pair);
+    if (!error && nuc_recover_tables(NUC_DIR, "fixed two-point NUC") != 0)
+        error = "NUC_STORAGE_FAILED";
     if (!error) {
-        if (nuc_recover_tables(NUC_DIR, "fixed two-point NUC") != 0)
-            error = "NUC_STORAGE_FAILED";
-        else if (nuc_stage_tables(pair, offsets) != 0 ||
-                 nuc_commit_staged_tables() != 0) {
-            nuc_cleanup_staged_tables(NUC_DIR);
+        /* The manual calibration gate keeps the DMA planes out of use until
+         * the write and the on-disk transaction both succeed. */
+        if (nuc_stage_tables(pair, offsets) != 0)
             error = "NUC_SAVE_FAILED";
-        }
+        else if (activate && nuc_write_pair(pair, offsets) != 0)
+            error = "NUC_CACHE_SYNC_FAILED";
+        else if (nuc_commit_staged_tables() != 0)
+            error = "NUC_SAVE_FAILED";
+        if (error)
+            nuc_cleanup_staged_tables(NUC_DIR);
     }
     if (!error && activate) {
-        /* The manual calibration gate has drained RAW and keeps NUC bypassed. */
-        nuc_load_pair(pair, offsets);
+        nuc_publish_pair();
         if (app_config_update_int("nuc_correction", 1) != 0 || !nuc_is_enabled())
             error = "NUC_ENABLE_FAILED";
         nuc_finish_remote(0);
@@ -683,7 +696,7 @@ const char *nuc_install_table_pair(const char *path, int activate)
 const char *nuc_calibration_begin(void)
 {
     if (!g_nuc.capture_raw || !g_nuc.calibration_state ||
-        !g_nuc.k_va || !g_nuc.b_va || !g_nuc.b_plus_va || !g_nuc.b_minus_va)
+        !g_nuc.k_va || !g_nuc.b_plus_va || !g_nuc.b_minus_va)
         return "NUC_LIVEVIEW_REQUIRED";
     if (g_nuc.table_size != NUC_TABLE_BYTES || nuc_validate_image_layout() != 0 ||
         g_nuc.active_width != g_nuc.raw_width || g_nuc.active_height != g_nuc.raw_height)
@@ -768,7 +781,7 @@ void nuc_set_enabled(int enable)
 
 int nuc_is_enabled(void)
 {
-	return __atomic_load_n(&g_nuc.enabled, __ATOMIC_ACQUIRE);
+	return __atomic_load_n(&g_nuc.enabled, __ATOMIC_ACQUIRE) && nuc_table_is_loaded();
 }
 
 static int nuc_reload_table_from_menu(void)

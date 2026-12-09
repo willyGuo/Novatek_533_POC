@@ -270,7 +270,7 @@ static void weighted_interpolate(uint16_t *lut, uint32_t left_pos, uint32_t righ
 
 static int weighted_build_grouped_lut(AGC_WEIGHTED_WORKSPACE *ws,
     const AGC_WEIGHTED_PARAMS *p, uint64_t pixels, uint32_t min_dn, uint32_t max_dn,
-    int fill_tails, FAST_LOCAL_STATS *fast_stats)
+    FAST_LOCAL_STATS *fast_stats)
 {
     enum { shift = 2, width = 1 << shift };
     uint32_t first = min_dn >> shift, last = max_dn >> shift, unique = 0, i;
@@ -278,8 +278,7 @@ static int weighted_build_grouped_lut(AGC_WEIGHTED_WORKSPACE *ws,
     if (fast_stats && first == last)
         *fast_stats = fast_optimize_stats(ws->histogram, NULL, pixels, min_dn, max_dn);
     if (min_dn == max_dn) {
-        if (fill_tails) memset(ws->lut, 0, sizeof(ws->lut));
-        else ws->lut[min_dn] = 0;
+        memset(ws->lut, 0, sizeof(ws->lut));
         return 0;
     }
     if (first == last) {
@@ -311,10 +310,8 @@ static int weighted_build_grouped_lut(AGC_WEIGHTED_WORKSPACE *ws,
             weighted_interpolate(ws->lut, left_pos, right_pos, ws->lut[left], ws->lut[i]);
         }
     }
-    if (fill_tails) {
-        memset(ws->lut, 0, min_dn * sizeof(ws->lut[0]));
-        for (i = max_dn + 1U; i < AGC_WEIGHTED_BINS; i++) ws->lut[i] = 4095U;
-    }
+    memset(ws->lut, 0, min_dn * sizeof(ws->lut[0]));
+    for (i = max_dn + 1U; i < AGC_WEIGHTED_BINS; i++) ws->lut[i] = 4095U;
     return 0;
 }
 
@@ -478,51 +475,38 @@ static float local_grid_position(uint32_t pixel, uint32_t length, uint32_t *lo, 
     return 0.125f + 0.25f * ((pixel + 2U) % 4U);
 }
 
-static inline uint16_t local_fast_pixel(uint16_t input, const uint16_t *lut, const uint16_t *base,
-    float slope, float offset, float center, float gain, int optimized)
+static inline uint16_t local_fast_pixel(uint16_t input, const uint16_t *lut,
+    float slope, float offset)
 {
     const float limit = 32.0f * (4095.0f / 255.0f);
     const float min = 3.0f * (4095.0f / 255.0f), max = 246.0f * (4095.0f / 255.0f);
     uint32_t dn = input > 4095U ? 4095U : input;
-    float correction = optimized ? slope * dn + offset :
-        gain * ((1.0f - slope) * (dn - center) - offset);
+    float correction = slope * dn + offset;
     float mapped;
     if (correction < -limit) correction = -limit;
     if (correction > limit) correction = limit;
-    mapped = (base ? *base : lut[dn]) + correction;
+    mapped = lut[dn] + correction;
     if (mapped < min) mapped = min;
     if (mapped > max) mapped = max;
     return (uint16_t)(mapped + 0.5f);
 }
 
-static inline void local_fast_four(const uint16_t *in, uint16_t *out, const uint16_t *lut, const uint16_t *mapped_row,
-    float al, float ah, float bl, float bh, float center, float gain, int optimized)
+static inline void local_fast_four(const uint16_t *in, uint16_t *out, const uint16_t *lut,
+    float al, float ah, float bl, float bh)
 {
 #if WEIGHTED_FAST_NEON
     const float32x4_t fx = {0.125f, 0.375f, 0.625f, 0.875f};
     const float limit = 32.0f * (4095.0f / 255.0f);
     uint16x4_t dn = vmin_u16(vld1_u16(in), vdup_n_u16(4095U));
     /* NEON has no gather for the RAW12 LUT. */
-    uint16x4_t base;
-    if (mapped_row) {
-        base = vld1_u16(mapped_row);
-    } else {
-        base = vdup_n_u16(lut[vget_lane_u16(dn, 0)]);
-        base = vset_lane_u16(lut[vget_lane_u16(dn, 1)], base, 1);
-        base = vset_lane_u16(lut[vget_lane_u16(dn, 2)], base, 2);
-        base = vset_lane_u16(lut[vget_lane_u16(dn, 3)], base, 3);
-    }
+    uint16x4_t base = vdup_n_u16(lut[vget_lane_u16(dn, 0)]);
+    base = vset_lane_u16(lut[vget_lane_u16(dn, 1)], base, 1);
+    base = vset_lane_u16(lut[vget_lane_u16(dn, 2)], base, 2);
+    base = vset_lane_u16(lut[vget_lane_u16(dn, 3)], base, 3);
     float32x4_t slope = vaddq_f32(vdupq_n_f32(al), vmulq_n_f32(fx, ah - al));
     float32x4_t offset = vaddq_f32(vdupq_n_f32(bl), vmulq_n_f32(fx, bh - bl));
     float32x4_t raw = vcvtq_f32_u32(vmovl_u16(dn));
-    float32x4_t correction;
-    if (optimized) {
-        correction = vmlaq_f32(offset, slope, raw);
-    } else {
-        float32x4_t centered = vsubq_f32(raw, vdupq_n_f32(center));
-        float32x4_t scale = vsubq_f32(vdupq_n_f32(1.0f), slope);
-        correction = vmulq_n_f32(vsubq_f32(vmulq_f32(scale, centered), offset), gain);
-    }
+    float32x4_t correction = vmlaq_f32(offset, slope, raw);
     correction = vmaxq_f32(vdupq_n_f32(-limit), vminq_f32(vdupq_n_f32(limit), correction));
     float32x4_t mapped = vaddq_f32(vcvtq_f32_u32(vmovl_u16(base)), correction);
     mapped = vmaxq_f32(vdupq_n_f32(3.0f * (4095.0f / 255.0f)),
@@ -532,8 +516,7 @@ static inline void local_fast_four(const uint16_t *in, uint16_t *out, const uint
     unsigned int j;
     for (j = 0; j < 4; j++) {
         float fx = 0.125f + 0.25f * j;
-        out[j] = local_fast_pixel(in[j], lut, mapped_row ? mapped_row + j : NULL, al + fx * (ah - al),
-            bl + fx * (bh - bl), center, gain, optimized);
+        out[j] = local_fast_pixel(in[j], lut, al + fx * (ah - al), bl + fx * (bh - bl));
     }
 #endif
 }
@@ -615,13 +598,11 @@ static void local_pool_moments(const uint16_t *input, size_t stride, uint32_t wi
 static inline __attribute__((always_inline)) void local_fast_apply(
     const uint16_t *input, size_t input_stride,
     uint16_t *output, size_t output_stride, uint32_t width, uint32_t height,
-    const uint16_t *lut, const uint16_t *base, size_t base_stride,
-    const float *slope, const float *offset, float center, float gain, int optimized)
+    const uint16_t *lut, const float *slope, const float *offset)
 {
     uint32_t w = local_grid_size(width), h = local_grid_size(height), x, y;
     for (y = 0; y < height; y++) {
         const uint16_t *in = (const uint16_t *)((const uint8_t *)input + y * input_stride);
-        const uint16_t *mapped_row = base ? (const uint16_t *)((const uint8_t *)base + y * base_stride) : NULL;
         uint16_t *out = (uint16_t *)((uint8_t *)output + y * output_stride);
         uint32_t lo, hi;
         float fy = local_grid_position(y, h, &lo, &hi);
@@ -630,14 +611,12 @@ static inline __attribute__((always_inline)) void local_fast_apply(
         float al = a0[0] + fy * (a1[0] - a0[0]);
         float bl = b0[0] + fy * (b1[0] - b0[0]);
         for (x = 0; x < 2U && x < width; x++)
-            out[x] = local_fast_pixel(in[x], lut, mapped_row ? mapped_row + x : NULL,
-                al, bl, center, gain, optimized);
+            out[x] = local_fast_pixel(in[x], lut, al, bl);
         /* Reuse each vertically interpolated endpoint in the next interval. */
         for (hi = 1; hi < w && width - x >= 4U; hi++, x += 4U) {
             float ah = a0[hi] + fy * (a1[hi] - a0[hi]);
             float bh = b0[hi] + fy * (b1[hi] - b0[hi]);
-            local_fast_four(in + x, out + x, lut, mapped_row ? mapped_row + x : NULL,
-                al, ah, bl, bh, center, gain, optimized);
+            local_fast_four(in + x, out + x, lut, al, ah, bl, bh);
             al = ah; bl = bh;
         }
         if (x < width) {
@@ -645,16 +624,14 @@ static inline __attribute__((always_inline)) void local_fast_apply(
             float bh = hi < w ? b0[hi] + fy * (b1[hi] - b0[hi]) : bl;
             float fx = 0.125f;
             for (; x < width; x++, fx += 0.25f)
-                out[x] = local_fast_pixel(in[x], lut, mapped_row ? mapped_row + x : NULL,
-                    al + fx * (ah - al), bl + fx * (bh - bl), center, gain, optimized);
+                out[x] = local_fast_pixel(in[x], lut, al + fx * (ah - al), bl + fx * (bh - bl));
         }
     }
 }
 
 static int output_local_fast(const uint16_t *input, size_t input_stride,
     uint16_t *output, size_t output_stride, uint32_t width, uint32_t height,
-    AGC_WEIGHTED_WORKSPACE *ws, const uint16_t *base, size_t base_stride,
-    const FAST_LOCAL_STATS *fast_stats, uint32_t strength_percent)
+    AGC_WEIGHTED_WORKSPACE *ws, const FAST_LOCAL_STATS *fast_stats, uint32_t strength_percent)
 {
     uint32_t w = local_grid_size(width), h = local_grid_size(height);
     size_t grid_count = (size_t)w * h;
@@ -700,7 +677,7 @@ static int output_local_fast(const uint16_t *input, size_t input_stride,
     }
     local_fast_box_pair(a, b, mean, tmp, w, h, 6);
     local_fast_apply(input, input_stride, output, output_stride, width, height,
-        ws->lut, base, base_stride, a, b, 0.0f, 0.0f, 1);
+        ws->lut, a, b);
 
     return 0;
 }
@@ -827,7 +804,7 @@ static int weighted_apply_frame(const uint16_t *input, size_t input_stride,
         last = i; unique++;
     }
     fast_stats = use_local_detail ? &stats : NULL;
-    if (weighted_build_grouped_lut(ws, p, pixels, first, last, 1, fast_stats)) return -1;
+    if (weighted_build_grouped_lut(ws, p, pixels, first, last, fast_stats)) return -1;
     high_limit_q8 = (uint32_t)round_even((uint64_t)p->gain_limit_tenths * WEIGHTED_RAW12_MAX_Q8, 2550U);
     protection = weighted_span_settings(ws->histogram, first, last, pixels, p, high_limit_q8);
     history_valid = ws->temporal_valid;
@@ -838,7 +815,7 @@ static int weighted_apply_frame(const uint16_t *input, size_t input_stride,
      */
     for (i = 0; i < AGC_WEIGHTED_BINS; i++) {
         uint32_t value = protection.mix ? ws->lut[i] * 256U : brightness_q8;
-        if (history_valid && 90U)
+        if (history_valid)
             value = (value * (100U - 90U) +
                 ws->previous_lut_q8[i] * 90U + 50U) / 100U;
         ws->previous_lut_q8[i] = value;
@@ -851,7 +828,7 @@ static int weighted_apply_frame(const uint16_t *input, size_t input_stride,
     if (p->gain_limit_tenths) {
         offset_q8 = agc_weighted_limit_q8(ws->scratch, ws->histogram,
             AGC_WEIGHTED_BINS, protection.limit_q8, pixels);
-        if (ws->gain_offset_valid && 90U)
+        if (ws->gain_offset_valid)
             offset_q8 = (offset_q8 * (100U - 90U) +
                 ws->gain_offset_q8 * 90U + 50U) / 100U;
         ws->gain_offset_q8 = offset_q8;
@@ -859,7 +836,7 @@ static int weighted_apply_frame(const uint16_t *input, size_t input_stride,
     } else {
         ws->gain_offset_valid = 0;
     }
-    if (64U && protection.mix == 256U)
+    if (protection.mix == 256U)
         brightness_q8 = weighted_brightness_reference(ws->histogram, ws->scratch,
             first, last, pixels, offset_q8, brightness_q8, history_valid);
     ws->brightness_q8 = brightness_q8;
@@ -876,7 +853,7 @@ static int weighted_apply_frame(const uint16_t *input, size_t input_stride,
     }
     if (use_local_detail) {
         return output_local_fast(input, input_stride, output, output_stride, width, height,
-            ws, NULL, 0, fast_stats, p->fast_optimize_strength_percent);
+            ws, fast_stats, p->fast_optimize_strength_percent);
     }
     return output_weighted(input, input_stride, output, output_stride, width, height, ws);
 }

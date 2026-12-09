@@ -23,8 +23,9 @@ typedef int HD_RESULT;
 typedef struct { UINTPTR phy_addr[3]; HD_COMMON_MEM_VB_BLK blk; } HD_VIDEO_FRAME;
 #define HD_OK 0
 #define FALSE 0
+static int fail_cache_after;
 static inline int hd_common_mem_flush_cache(void *p, UINT32 n)
-{ (void)p; (void)n; return 0; }
+{ (void)p; (void)n; return fail_cache_after && --fail_cache_after == 0 ? -7 : 0; }
 #endif
 """
 GFX = r"""
@@ -105,7 +106,7 @@ int main(void) {
     UINT16 *pair = malloc(2U * bytes);
     NUC_IMAGE_LAYOUT layout = {640,480,0,0,640,480};
     assert(k && b && plus && minus && saved_k && saved_b && raw && pair);
-    nuc_bind_runtime((UINTPTR)k, (UINTPTR)b, (UINTPTR)plus, (UINTPTR)minus, bytes, &layout);
+    nuc_bind_runtime((UINTPTR)k, (UINTPTR)plus, (UINTPTR)minus, bytes, &layout);
     nuc_bind_capture_callback(capture);
     nuc_bind_calibration_state_callback(state);
     assert(nuc_init_table() != 0 && !nuc_is_enabled());
@@ -139,6 +140,12 @@ int main(void) {
         pair[count + i] = (UINT16)(i & 1 ? -10 : 10);
     }
     assert(nuc_write_mem_to_file("pair.bin", pair, 2U * bytes) == 0);
+    UINT32 generation = nuc_correction_generation();
+    fail_cache_after = 2;
+    assert(!strcmp(nuc_install_table_pair("pair.bin", 1), "NUC_CACHE_SYNC_FAILED"));
+    assert(!nuc_table_is_loaded() && !nuc_is_enabled() && nuc_correction_generation() == generation);
+    assert(access(NUC_DIR "/K.bin", F_OK) != 0 && access(NUC_DIR "/B.bin", F_OK) != 0);
+    assert(nuc_calibration_phase() == NUC_WAIT_PAIR && state_balance == 1);
     assert(nuc_install_table_pair("pair.bin", 1) == NULL);
     assert(!nuc_calibration_phase() && !state_balance && bpr_on && nuc_is_enabled());
     assert(nuc_read_file_to_mem(NUC_DIR "/K.bin", saved_k, bytes) == 0);
@@ -221,6 +228,12 @@ int main(void) {
     assert(((UINT8 *)k)[0] == 128 && plus[0] == 10 && minus[0] == 0);
     assert(nuc_reload_table() == 0);
     assert(((UINT8 *)k)[0] == 129 && plus[0] == 0 && minus[0] == 17);
+    generation = nuc_correction_generation();
+    fail_cache_after = 3;
+    assert(nuc_reload_table() != 0 && !nuc_table_is_loaded() && !nuc_is_enabled());
+    assert(nuc_correction_generation() == generation);
+    assert(nuc_reload_table() == 0 && nuc_table_is_loaded() && nuc_is_enabled());
+    puts("PASS: partial cache sync blocks activation and save, then a retry restores correction");
     free(pair);
     free(raw);
     puts("PASS: uploaded pair validation, saved pair rollback, deferred application and reload");

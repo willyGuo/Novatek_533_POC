@@ -337,8 +337,8 @@ static HD_RESULT mem_init(void)
     													+VDO_LA_BUF_SIZE(LA_WIN_NUM_W, LA_WIN_NUM_H);
 
 	mem_cfg.pool_info[id].blk_size += VDO_RAW_BUFSIZE(RAW_SIZE_W, RAW_SIZE_H, CAP_OUT_FMT);
-	mem_cfg.pool_info[id].blk_cnt = 2 + 18 + (RAW_INPUT_SLOT_COUNT - 1U);
-	// 18 dedicated RAW blocks, plus one extra final RAWALL input for overlap.
+	mem_cfg.pool_info[id].blk_cnt = 2 + 16 + (RAW_INPUT_SLOT_COUNT - 1U);
+	// 16 dedicated RAW blocks, plus one extra final RAWALL input for overlap.
 	mem_cfg.pool_info[id].ddr_id = DDR_ID0;
 
 	// config common pool (main)
@@ -704,10 +704,6 @@ typedef struct _VIDEO_LIVEVIEW {
 	UINTPTR thermal_k_frame_pa;
 	UINTPTR thermal_k_frame_va;
 
-	HD_COMMON_MEM_VB_BLK thermal_b_frame_blk;
-	UINTPTR thermal_b_frame_pa;
-	UINTPTR thermal_b_frame_va;
-
 	HD_COMMON_MEM_VB_BLK thermal_b_plus_blk;
 	UINTPTR thermal_b_plus_pa;
 	UINTPTR thermal_b_plus_va;
@@ -730,10 +726,6 @@ typedef struct _VIDEO_LIVEVIEW {
 	HD_COMMON_MEM_VB_BLK thermal_ffc_sum_blk;
 	UINTPTR thermal_ffc_sum_pa;
 	UINTPTR thermal_ffc_sum_va;
-	HD_COMMON_MEM_VB_BLK thermal_ffc_zero_blk;		// Tim FFC
-	UINTPTR thermal_ffc_zero_pa;
-	UINTPTR thermal_ffc_zero_va;
-
 	HD_COMMON_MEM_VB_BLK thermal_ffc_b_plus_blk;
 	UINTPTR thermal_ffc_b_plus_pa;
 	UINTPTR thermal_ffc_b_plus_va;
@@ -2099,8 +2091,6 @@ static int liveview_run_ffc_gfx_test(VIDEO_LIVEVIEW *p_stream,
 	if (p_stream == NULL || lineoffset == 0 ||
 	    p_stream->thermal_ffc_out_pa == 0 ||
 	    p_stream->thermal_ffc_out_va == 0 ||
-	    p_stream->thermal_ffc_zero_pa == 0 ||			// Tim FFC
-	    p_stream->thermal_ffc_zero_va == 0 ||
 	    p_stream->thermal_ffc_b_plus_pa == 0 ||
 	    p_stream->thermal_ffc_b_minus_pa == 0 ||
 		p_stream->thermal_ffc_interval_pa == 0 ||
@@ -2147,7 +2137,6 @@ static int liveview_run_ffc_gfx_test(VIDEO_LIVEVIEW *p_stream,
 
 	return ffc_compare_gfx_samples(
 		p_stream->thermal_ffc_out_va,
-		// p_stream->thermal_ffc_k_frame_va,
 		p_stream->thermal_ffc_sum_va,
 		lineoffset,
 		RAW_ACTIVE_X,
@@ -2214,28 +2203,6 @@ static HD_RESULT init_thermal_frame(VIDEO_LIVEVIEW *p_stream)
 			(NUC_GAIN_ONE << 16) | NUC_GAIN_ONE;
 	}
 	hd_common_mem_flush_cache((void *)p_stream->thermal_k_frame_va, blk_size);
-
-	//init b frame
-	p_stream->thermal_b_frame_blk = hd_common_mem_get_block(HD_COMMON_MEM_COMMON_POOL, blk_size, DDR_ID0);
-	if (p_stream->thermal_b_frame_blk == 0) {
-		printf("get b block fail (0x%" PRIu64 ")\r\n", (uint64_t)p_stream->thermal_b_frame_blk);
-		return HD_ERR_NG;
-	}
-
-	p_stream->thermal_b_frame_pa = hd_common_mem_blk2pa(p_stream->thermal_b_frame_blk);
-	if (p_stream->thermal_b_frame_pa == 0) {
-		printf("blk2pa fail, thermal_b_frame_blk = 0x%" PRIu64 "\r\n", (uint64_t)p_stream->thermal_b_frame_blk);
-		return HD_ERR_NG;
-	}
-
-	p_stream->thermal_b_frame_va = (UINTPTR)hd_common_mem_mmap(HD_COMMON_MEM_MEM_TYPE_CACHE, p_stream->thermal_b_frame_pa, blk_size);
-	if (p_stream->thermal_b_frame_va == 0) {
-		printf("Error: mmap b pa fail !\r\n");
-		return HD_ERR_NG;
-	}
-
-	memset((void *)p_stream->thermal_b_frame_va, 0, blk_size);
-	hd_common_mem_flush_cache((void *)p_stream->thermal_b_frame_va, blk_size);
 
 	//init b plus frame
 	p_stream->thermal_b_plus_blk = hd_common_mem_get_block(HD_COMMON_MEM_COMMON_POOL, blk_size, DDR_ID0);
@@ -2497,27 +2464,6 @@ static HD_RESULT init_thermal_frame(VIDEO_LIVEVIEW *p_stream)
 	memset((void *)p_stream->thermal_ffc_sum_va, 0, blk_size);
 	hd_common_mem_flush_cache((void *)p_stream->thermal_ffc_sum_va, blk_size);
 
-	// init ffc zero frame	// Tim FFC
-	p_stream->thermal_ffc_zero_blk = hd_common_mem_get_block(HD_COMMON_MEM_COMMON_POOL, blk_size, DDR_ID0);
-	if (p_stream->thermal_ffc_zero_blk == 0) {
-		printf("get ffc zero block fail (0x%" PRIu64 ")\r\n", (uint64_t)p_stream->thermal_ffc_zero_blk);
-		return HD_ERR_NG;
-	}
-
-	p_stream->thermal_ffc_zero_pa = hd_common_mem_blk2pa(p_stream->thermal_ffc_zero_blk);
-	if (p_stream->thermal_ffc_zero_pa == 0) {
-		printf("blk2pa fail, thermal_ffc_zero_blk = 0x%" PRIu64 "\r\n", (uint64_t)p_stream->thermal_ffc_zero_blk);
-		return HD_ERR_NG;
-	}
-
-	p_stream->thermal_ffc_zero_va = (UINTPTR)hd_common_mem_mmap(HD_COMMON_MEM_MEM_TYPE_CACHE, p_stream->thermal_ffc_zero_pa, blk_size);
-	if (p_stream->thermal_ffc_zero_va == 0) {
-		printf("Error: mmap ffc zero pa fail !\r\n");
-		return HD_ERR_NG;
-	}
-	memset((void *)p_stream->thermal_ffc_zero_va, 0, blk_size);
-	hd_common_mem_flush_cache((void *)p_stream->thermal_ffc_zero_va, blk_size);
-
 	// init shared CPU AGC output frame
 	p_stream->thermal_agc_histogram_p1_p99_out_blk =
 		hd_common_mem_get_block(
@@ -2649,8 +2595,6 @@ static HD_RESULT exit_thermal_frame(VIDEO_LIVEVIEW *p_stream)
 
 	RELEASE_THERMAL_BUFFER(p_stream->thermal_k_frame_va,
 		p_stream->thermal_k_frame_blk, "NUC K");
-	RELEASE_THERMAL_BUFFER(p_stream->thermal_b_frame_va,
-		p_stream->thermal_b_frame_blk, "NUC B");
 	RELEASE_THERMAL_BUFFER(p_stream->thermal_nuc_minus_va,
 		p_stream->thermal_nuc_minus_blk, "NUC minus");
 	RELEASE_THERMAL_BUFFER(p_stream->thermal_nuc_plus_va,
@@ -2680,8 +2624,6 @@ static HD_RESULT exit_thermal_frame(VIDEO_LIVEVIEW *p_stream)
 		p_stream->thermal_ffc_out_blk, "FFC output");
 	RELEASE_THERMAL_BUFFER(p_stream->thermal_ffc_sum_va,
 		p_stream->thermal_ffc_sum_blk, "FFC sum");
-	RELEASE_THERMAL_BUFFER(p_stream->thermal_ffc_zero_va,		// Tim FFC
-		p_stream->thermal_ffc_zero_blk, "FFC zero");
 	RELEASE_THERMAL_BUFFER(p_stream->thermal_agc_histogram_p1_p99_out_va,
 		p_stream->thermal_agc_histogram_p1_p99_out_blk,
 		"shared CPU AGC output");
@@ -2693,7 +2635,6 @@ static HD_RESULT exit_thermal_frame(VIDEO_LIVEVIEW *p_stream)
 #undef RELEASE_THERMAL_BUFFER
 
 	p_stream->thermal_k_frame_pa = 0;
-	p_stream->thermal_b_frame_pa = 0;
 	p_stream->thermal_nuc_minus_pa = 0;
 	p_stream->thermal_nuc_plus_pa = 0;
 	p_stream->thermal_tdc_out_pa = 0;
@@ -2705,7 +2646,6 @@ static HD_RESULT exit_thermal_frame(VIDEO_LIVEVIEW *p_stream)
 	p_stream->thermal_ffc_b_minus_pa = 0;
 	p_stream->thermal_ffc_out_pa = 0;
 	p_stream->thermal_ffc_sum_pa = 0;
-	p_stream->thermal_ffc_zero_pa = 0;					// Tim FFC
 	p_stream->thermal_agc_histogram_p1_p99_out_pa = 0;
 	agc_weighted_workspace_release(p_stream->agc_weighted_workspace);
 	free(p_stream->agc_weighted_workspace);
@@ -2850,7 +2790,7 @@ static void liveview_update_temperature_tables_if_needed(
 	 * Postpone new requests until one full interval after calibration.
 	 */
 	pthread_mutex_lock(&g_manual_calibration_lock);
-	if (g_manual_calibration_active || tdc_poll_update(now_ms >= *tdc_next_update_ms)) {
+	if (g_manual_calibration_active || tdc_poll_update(now_ms >= *tdc_next_update_ms, now_ms)) {
 		*tdc_next_update_ms =
 			now_ms + (UINT64)tdc_get_interval_sec() * 1000U;
 	}
@@ -3405,7 +3345,6 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 	HD_VIDEO_FRAME *current_frame = &vcap_video_frame;
 	HD_VIDEO_FRAME *snapshot_final_frame = NULL;
 	HD_VIDEO_FRAME *snapshot_agc_output_frame = NULL;
-	int current_frame_is_vcap = 1;
 	int snapshot_requested = 0;
 	int snapshot_final_is_input = 0;
 	int snapshot_has_agc_output = 0;
@@ -3493,7 +3432,6 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 		}
 
 		current_frame = &tdc_video_frame;
-		current_frame_is_vcap = 0;
 	}
 
 	if (!g_manual_calibration_active && nuc_is_enabled()) {
@@ -3514,7 +3452,6 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 		}
 
 		current_frame = &nuc_video_frame;
-		current_frame_is_vcap = 0;
 	}
 
     liveview_sync_ffc_upstream();
@@ -3536,12 +3473,11 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 		}
 
 		current_frame = &ffc_video_frame;
-		current_frame_is_vcap = 0;
 	}
 
     /* Corrected RAW remains pre-DNS; DNS always writes a separate frame. */
     snapshot_final_frame = current_frame;
-    snapshot_final_is_input = current_frame_is_vcap;
+    snapshot_final_is_input = current_frame == &vcap_video_frame;
     {
         RAW_TEMPORAL_DENOISE_PARAMS params;
         unsigned generation = __atomic_load_n(&g_weighted_history_generation, __ATOMIC_RELAXED);
@@ -3582,7 +3518,6 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
                 agc_histogram_p1_p99_state_reset(&p_stream0->agc_histogram_p1_p99_state);
             }
             current_frame = snapshot_dns_frame = &dns_video_frame;
-            current_frame_is_vcap = 0;
         } else {
             raw_temporal_denoise_reset(&p_stream0->raw_temporal);
         }
@@ -3594,7 +3529,7 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 	const int weighted_enabled = agc_weighted_is_enabled();
 	/* Weighted can read the independent corrected/denoised RAW after the
 	 * capture lease is returned. Keep the original for pending RAW jobs. */
-	if (weighted_enabled && !current_frame_is_vcap) {
+	if (weighted_enabled && current_frame != &vcap_video_frame) {
 		pthread_mutex_lock(&g_snapshot_writer.lock);
 		int keep_original = __atomic_load_n(&p_stream0->cap_snap, __ATOMIC_ACQUIRE) ||
 			(record_frame && g_raw_recording.active);
@@ -3639,7 +3574,6 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 			}
 
 			current_frame = &agc_histogram_p1_p99_video_frame;
-			current_frame_is_vcap = 0;
 
 			snapshot_agc_output_frame = current_frame;
 			snapshot_has_agc_output = 1;
@@ -3663,7 +3597,6 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
         if (agc_status == 0) {
             ++p_stream0->weighted_frames;
             current_frame = &agc_histogram_p1_p99_video_frame;
-            current_frame_is_vcap = 0;
             snapshot_agc_output_frame = current_frame;
             snapshot_has_agc_output = 1;
             if (p_stream0->weighted_frames == 1)
@@ -3732,7 +3665,6 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 		mul16_video_frame.loff[0] = RAW_SIZE_W * sizeof(UINT16);
 		mul16_video_frame.ph[0] = RAW_SIZE_H;
 		current_frame = &mul16_video_frame;
-		current_frame_is_vcap = 0;
 	}
 
 	/* Defer a newly requested RAW capture if this frame was released early. */
@@ -3754,7 +3686,7 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 				snapshot_agc_output_frame, snapshot_dns_frame);
 
 	/* A processed frame no longer depends on the held VCAP buffer. */
-	if (!current_frame_is_vcap && p_stream0->cap_lease.held) {
+	if (p_stream0->cap_lease.held) {
 		ret = liveview_cap_release(p_stream0, &vcap_video_frame);
 		if (ret != HD_OK) {
 			printf("cap_release error=%d !!\r\n\r\n", ret);
@@ -3788,16 +3720,6 @@ static void liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fr
 	push_ret = hd_videoproc_push_in_buf(
 		p_stream0->proc_path, current_frame, NULL, 0);
 	pthread_mutex_unlock(&g_manual_calibration_lock);
-
-	/* Direct VCAP routing must push before releasing the source buffer. */
-	if (current_frame_is_vcap) {
-		ret = liveview_cap_release(p_stream0, &vcap_video_frame);
-		if (ret != HD_OK) {
-			printf("cap_release error=%d !!\r\n\r\n", ret);
-			return;
-		}
-		RAW_STAGE_RECORD(p_stream0, vcap_hold, vcap_hold_start);
-	}
 
 	if (push_ret != HD_OK) {
         raw_input_cancel(p_stream0, raw_slot_index);
@@ -4172,7 +4094,6 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 		goto exit;
 	}
 	nuc_bind_runtime(stream[0].thermal_k_frame_va,
-			 stream[0].thermal_b_frame_va,
 			 stream[0].thermal_b_plus_va,
 			 stream[0].thermal_b_minus_va,
 			 VDO_RAW_BUFSIZE(RAW_SIZE_W, RAW_SIZE_H, CAP_OUT_FMT),
@@ -4420,7 +4341,7 @@ static void liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)
 	nuc_bind_capture_callback(NULL);
 	nuc_bind_calibration_state_callback(NULL);
 	bpr_bind_calibration_state_callback(NULL);
-	nuc_bind_runtime(0, 0, 0, 0, 0, NULL);
+	nuc_bind_runtime(0, 0, 0, 0, NULL);
 	ffc_bind_runtime(0, 0, 0);
 	pthread_mutex_lock(&g_raw_copy_lock);
 	if (g_raw_copy_pending && !g_raw_copy_done) {

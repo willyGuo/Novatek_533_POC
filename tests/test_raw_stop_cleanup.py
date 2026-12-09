@@ -99,8 +99,8 @@ static HD_RESULT close_module(VIDEO_LIVEVIEW *s) {
 static void nuc_bind_capture_callback(void *p) { (void)p; }
 static void nuc_bind_calibration_state_callback(void *p) { (void)p; }
 static void bpr_bind_calibration_state_callback(void *p) { (void)p; }
-static void nuc_bind_runtime(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,unsigned size,void *p) {
-    (void)a; (void)b; (void)c; (void)d; (void)size; (void)p;
+static void nuc_bind_runtime(uintptr_t k,uintptr_t plus,uintptr_t minus,unsigned size,void *layout) {
+    (void)k; (void)plus; (void)minus; (void)size; (void)layout;
 }
 static void ffc_bind_runtime(uintptr_t a,uintptr_t b,unsigned size) { (void)a; (void)b; (void)size; }
 static HD_RESULT exit_thermal_frame(VIDEO_LIVEVIEW *s) {

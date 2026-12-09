@@ -20,7 +20,7 @@ typedef struct {
 } NUC_IMAGE_LAYOUT;
 
 int nuc_menu_run(void);
-void nuc_bind_runtime(UINTPTR k_va, UINTPTR b_va, UINTPTR b_plus_va, UINTPTR b_minus_va, UINT32 table_size,
+void nuc_bind_runtime(UINTPTR k_va, UINTPTR b_plus_va, UINTPTR b_minus_va, UINT32 table_size,
 		      const NUC_IMAGE_LAYOUT *layout);
 void nuc_bind_capture_callback(NUC_CAPTURE_RAW_CB capture_raw);
 void nuc_bind_calibration_state_callback(

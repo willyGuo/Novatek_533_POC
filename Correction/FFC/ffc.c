@@ -281,18 +281,38 @@ int ffc_shading_calibrate(const UINT16 *open_raw, const UINT16 *shutter_raw,
     return 0;
 }
 
-/* Only the RAW worker writes the DMA table. CFG only marks it dirty.
- * Always rebuild from the unmodified FFC base: never add C repeatedly. */
-static void ffc_refresh_shading(void)
+/* Caller holds g_shading_lock and excludes GFX correction during the write. */
+static int ffc_publish_table_locked(int merged)
+{
+    if (hd_common_mem_flush_cache((void *)g_ffc.b_plus_va, g_ffc.table_size) != HD_OK ||
+        hd_common_mem_flush_cache((void *)g_ffc.b_minus_va, g_ffc.table_size) != HD_OK) {
+        printf("FFC table cache sync failed; refresh required\n");
+        if (g_ffc.table_ready) {
+            ++g_table_generation;
+            ++g_shading_generation;
+        }
+        g_ffc.table_ready = 0;
+        g_refresh_required = 1;
+        g_shading_dirty = 1;
+        g_shading_merged = 0;
+        return -1;
+    }
+    g_ffc.table_ready = 1;
+    g_refresh_required = 0;
+    g_shading_dirty = 0;
+    ++g_shading_generation;
+    ++g_table_generation;
+    if (g_shading_merged != merged)
+        printf("FFC shading compensation %s\n", merged ? "applied" : "inactive");
+    g_shading_merged = merged;
+    return 0;
+}
+
+/* Only the RAW worker writes the DMA table. Rebuild from the ordinary FFC base. */
+static int ffc_write_shading_locked(void)
 {
     size_t i;
-    int merge;
-    pthread_mutex_lock(&g_shading_lock);
-    if (!g_shading_dirty || !g_shading_base || !g_ffc.table_ready) {
-        pthread_mutex_unlock(&g_shading_lock);
-        return;
-    }
-    merge = g_shading_enabled && g_shading_correction && g_shading_input_nuc &&
+    int merge = g_shading_enabled && g_shading_correction && g_shading_input_nuc &&
         !g_shading_input_dynamic && g_shading_input_tdc == g_shading_tdc;
     if (merge) {
         for (i = 0; i < FFC_SHADING_PIXELS; ++i) {
@@ -312,16 +332,7 @@ static void ffc_refresh_shading(void)
         plus[i] = b > 0 ? (UINT16)b : 0;
         minus[i] = b < 0 ? (UINT16)(-b) : 0;
     }
-    hd_common_mem_flush_cache(plus, g_ffc.table_size);
-    hd_common_mem_flush_cache(minus, g_ffc.table_size);
-    g_shading_dirty = 0;
-    /* Publish the epoch with the DMA map, not when CFG merely requests it. */
-    ++g_shading_generation;
-    ++g_table_generation;
-    if (g_shading_merged != merge)
-        printf("FFC shading compensation %s\n", merge ? "applied" : "inactive");
-    g_shading_merged = merge;
-    pthread_mutex_unlock(&g_shading_lock);
+    return ffc_publish_table_locked(merge);
 }
 
 static int ffc_read_option(void)
@@ -424,12 +435,7 @@ int ffc_init_table(void)
 		return -1;
 	}
 
-	memset((void *)g_ffc.b_plus_va, 0, g_ffc.table_size);
-	memset((void *)g_ffc.b_minus_va, 0, g_ffc.table_size);
-
-	hd_common_mem_flush_cache((void *)g_ffc.b_plus_va, g_ffc.table_size);
-	hd_common_mem_flush_cache((void *)g_ffc.b_minus_va, g_ffc.table_size);
-
+    /* An invalid table is never applied. A calibration fills both planes. */
     pthread_mutex_lock(&g_shading_lock);
     g_ffc.table_ready = 0;
     ++g_table_generation;
@@ -487,11 +493,15 @@ int ffc_update_table_from_raw(UINTPTR raw_va,
 	mean = (UINT32)(sum / active_w / active_h);
 	printf("FFC dark frame mean=%u\n", mean);
 
-	memset((void *)g_ffc.b_plus_va, 0, g_ffc.table_size);
-	memset((void *)g_ffc.b_minus_va, 0, g_ffc.table_size);
-	if (g_shading_base) memset(g_shading_base, 0, g_ffc.table_size);
+	pthread_mutex_lock(&g_shading_lock);
 	b_plus_tbl = (UINT16 *)g_ffc.b_plus_va;
 	b_minus_tbl = (UINT16 *)g_ffc.b_minus_va;
+	if (g_shading_base) {
+		memset(g_shading_base, 0, g_ffc.table_size);
+	} else {
+		memset(b_plus_tbl, 0, g_ffc.table_size);
+		memset(b_minus_tbl, 0, g_ffc.table_size);
+	}
 	for (i = 0; i < active_h; i++) {
 		row = (UINT16 *)(raw_va + lineoffset * (i + active_y));
 		table_y = i + active_y;
@@ -502,10 +512,10 @@ int ffc_update_table_from_raw(UINTPTR raw_va,
 
 			pixel = table_y * raw_width + table_x;
 			b_value = (INT16)ffc_store_b(offset);
-            if (g_shading_base) g_shading_base[pixel] = (INT16)b_value;
-
 			/* GFX subtracts positive offsets and adds negative magnitudes. */
-			if (b_value > 0) {
+			if (g_shading_base) {
+				g_shading_base[pixel] = (INT16)b_value;
+			} else if (b_value > 0) {
 				b_plus_tbl[pixel] = (UINT16)b_value;
 			} else if (b_value < 0) {
 				b_minus_tbl[pixel] = (UINT16)(-b_value);
@@ -513,16 +523,10 @@ int ffc_update_table_from_raw(UINTPTR raw_va,
 		}
 	}
 
-	hd_common_mem_flush_cache((void *)g_ffc.b_plus_va, g_ffc.table_size);
-	hd_common_mem_flush_cache((void *)g_ffc.b_minus_va, g_ffc.table_size);
-    pthread_mutex_lock(&g_shading_lock);
-    g_ffc.table_ready = 1;
-    g_refresh_required = 0;
-    ++g_table_generation;
-    g_shading_dirty = 1;
-    ++g_shading_generation;
-    pthread_mutex_unlock(&g_shading_lock);
-    ffc_refresh_shading();
+	int ret = g_shading_base ? ffc_write_shading_locked() : ffc_publish_table_locked(0);
+	pthread_mutex_unlock(&g_shading_lock);
+	if (ret != 0)
+		return ret;
 	printf("FFC table updated\n");
 	return 0;
 }
@@ -562,7 +566,10 @@ UINT32 ffc_get_shutter_interval_sec(void)
 
 int ffc_table_is_ready(void)
 {
-	return g_ffc.table_ready;
+	pthread_mutex_lock(&g_shading_lock);
+	int ready = g_ffc.table_ready;
+	pthread_mutex_unlock(&g_shading_lock);
+	return ready;
 }
 
 int ffc_compare_gfx_samples(UINTPTR input_va,
@@ -592,7 +599,7 @@ int ffc_compare_gfx_samples(UINTPTR input_va,
 		return -1;
 	}
 	if (g_ffc.b_plus_va == 0 || g_ffc.b_minus_va == 0 || g_ffc.table_size == 0 ||
-	    !g_ffc.table_ready) {
+	    !ffc_table_is_ready()) {
 		printf("FFC table is not ready for GFX sample compare\n");
 		return -1;
 	}
@@ -735,7 +742,7 @@ int ffc_menu_run(void)
 		printf("----------------------------------------\n");
 		printf("runtime: %s, table=%s, shutter interval=%u sec\n",
 		       g_ffc.enabled ? "on" : "off",
-		       g_ffc.table_ready ? "ready" : "not ready",
+		       ffc_table_is_ready() ? "ready" : "not ready",
 		       g_ffc.shutter_interval_sec);
 		printf("Settings: CFG Setting -> Shutter / FFC setting\n");
 
@@ -793,7 +800,13 @@ HD_RESULT ffc_apply(HD_VIDEO_FRAME *in_frame,
 	VENDOR_GFX_GRPH_TRIGGER_PARAM param_plus = {0};
 	HD_RESULT ret;
 
-    ffc_refresh_shading();
+	pthread_mutex_lock(&g_shading_lock);
+	ret = g_ffc.table_ready ? HD_OK : HD_ERR_NG;
+	if (ret == HD_OK && g_shading_dirty && g_shading_base)
+		ret = ffc_write_shading_locked() == 0 ? HD_OK : HD_ERR_NG;
+	pthread_mutex_unlock(&g_shading_lock);
+	if (ret != HD_OK)
+		return ret;
 	memcpy(out_frame, in_frame, sizeof(HD_VIDEO_FRAME));
 
 	// (x-b) = x- (+b)

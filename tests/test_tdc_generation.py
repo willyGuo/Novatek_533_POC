@@ -387,28 +387,28 @@ int main(void) {
     puts("PASS: blocked temperature read leaves the active table available and only RAW polling swaps the completed bank");
 
     unsigned previous_flushes = cache_flushes;
-    assert(tdc_poll_update(1));
+    assert(tdc_poll_update(1, time_ms));
     wait_for_job(0);
     assert(cache_flushes==previous_flushes && g_tdc_generation==epoch+1);
     lens = 30;
     cache_fail = 1;
-    assert(tdc_poll_update(1));
+    assert(tdc_poll_update(1, time_ms));
     wait_for_job(0);
-    assert(!tdc_poll_update(0) && g_tdc_generation==epoch+1 && plus[0]==4 && minus[1]==8);
+    assert(!tdc_poll_update(0, time_ms) && g_tdc_generation==epoch+1 && plus[0]==4 && minus[1]==8);
     cache_fail = 0;
-    assert(tdc_poll_update(1));
+    assert(tdc_poll_update(1, time_ms));
     wait_for_job(1);
     tdc_pause_updates();
-    assert(!tdc_poll_update(1) && g_tdc_generation==epoch+1 && plus[0]==4 && minus[1]==8);
+    assert(!tdc_poll_update(1, time_ms) && g_tdc_generation==epoch+1 && plus[0]==4 && minus[1]==8);
     tdc_resume_updates();
-    assert(tdc_poll_update(1));
+    assert(tdc_poll_update(1, time_ms));
     wait_for_job(1);
-    assert(!tdc_poll_update(0) && g_tdc_generation==epoch+2 && plus[0]==5 && minus[1]==10);
+    assert(!tdc_poll_update(0, time_ms) && g_tdc_generation==epoch+2 && plus[0]==5 && minus[1]==10);
     puts("PASS: equal values skip publication, cache failures retain the active bank and pause discards superseded work");
     float sensor_reference, lens_reference;
     unsigned prior_lens_reads_for_reference = lens_reads;
     tdc_set_reference_temperatures_tenths(270, 250);
-    assert(!tdc_poll_update(0) && g_tdc_generation == epoch+2);
+    assert(!tdc_poll_update(0, time_ms) && g_tdc_generation == epoch+2);
     assert(!tdc_get_reference_temperatures(&sensor_reference, &lens_reference));
     assert(sensor_reference == 27.0f && lens_reference == 25.0f && lens_reads == prior_lens_reads_for_reference);
     puts("PASS: changing a reference for a missing component updates readback without reading temperatures or refreshing FFC");
@@ -432,9 +432,9 @@ int main(void) {
     assert(strstr(status, "\"sensor_reference_temperature_c\":26.5"));
     assert(strstr(status, "\"lens_reference_temperature_c\":28.0"));
     lens = 31;
-    while (!tdc_poll_update(1)) {}
+    while (!tdc_poll_update(1, time_ms)) {}
     wait_for_job(1);
-    assert(!tdc_poll_update(0) && plus[0]==8 && minus[1]==14);
+    assert(!tdc_poll_update(0, time_ms) && plus[0]==8 && minus[1]==14);
 
     epoch = g_tdc_generation;
     tdc_set_reference_temperatures_tenths(275, 280);
@@ -445,18 +445,18 @@ int main(void) {
     hold_lens_read = 1;
     lens_read_started = 0;
     pthread_mutex_unlock(&read_lock);
-    assert(tdc_poll_update(0));
+    assert(tdc_poll_update(0, time_ms));
     pthread_mutex_lock(&read_lock);
     while (!lens_read_started) pthread_cond_wait(&read_cond, &read_lock);
     tdc_set_reference_temperatures_tenths(280, 290);
-    assert(!tdc_poll_update(0) && g_tdc_generation == epoch && plus[0] == 8);
+    assert(!tdc_poll_update(0, time_ms) && g_tdc_generation == epoch && plus[0] == 8);
     hold_lens_read = 0;
     pthread_cond_signal(&read_cond);
     pthread_mutex_unlock(&read_lock);
     wait_for_job(0);
-    assert(tdc_poll_update(0) && g_tdc_generation == epoch && plus[0] == 8);
+    assert(tdc_poll_update(0, time_ms) && g_tdc_generation == epoch && plus[0] == 8);
     wait_for_job(1);
-    assert(!tdc_poll_update(0) && g_tdc_generation == epoch+1 && plus[0] == 4 && minus[1] == 7);
+    assert(!tdc_poll_update(0, time_ms) && g_tdc_generation == epoch+1 && plus[0] == 4 && minus[1] == 7);
     assert(!liveview_tdc_status(status, sizeof(status)));
     assert(strstr(status, "\"sensor_reference_temperature_c\":28.0"));
     assert(strstr(status, "\"lens_reference_temperature_c\":29.0"));
@@ -464,24 +464,45 @@ int main(void) {
 
     lens_read_fail = 1;
     tdc_set_reference_temperatures_tenths(290, 290);
-    assert(tdc_poll_update(0));
+    assert(tdc_poll_update(0, time_ms));
     wait_for_job(0);
-    assert(!tdc_poll_update(0) && g_tdc_generation == epoch+1);
+    assert(!tdc_poll_update(0, time_ms) && g_tdc_generation == epoch+1);
     assert(tdc_get_reference_temperatures(&sensor_reference, &lens_reference));
     assert(sensor_reference == 28.0f && lens_reference == 29.0f);
     lens_read_fail = 0;
-    assert(tdc_poll_update(1));
+    time_ms += 999;
+    assert(!tdc_poll_update(1, time_ms));
+    ++time_ms;
+    assert(tdc_poll_update(0, time_ms));
     wait_for_job(1);
-    assert(!tdc_poll_update(0) && g_tdc_generation == epoch+2 && plus[0] == 2 && minus[1] == 4);
-    puts("PASS: live reference edits bypass the interval, reject stale work and retry failed reads on schedule");
+    assert(!tdc_poll_update(0, time_ms) && g_tdc_generation == epoch+2 && plus[0] == 2 && minus[1] == 4);
+    puts("PASS: live reference edits bypass the interval, reject stale work and retry failed reads after 1 s");
+
+    lens_read_fail = 1;
+    tdc_set_parameters(0, 1, 290, 290);
+    assert(tdc_poll_update(0, time_ms));
+    wait_for_job(0);
+    assert(!tdc_poll_update(0, time_ms));
+    assert(tdc_active_components() == (TDC_COMPONENT_SENSOR | TDC_COMPONENT_LENS));
+    lens_read_fail = 0;
+    time_ms += 1000;
+    assert(tdc_poll_update(0, time_ms));
+    wait_for_job(1);
+    assert(!tdc_poll_update(0, time_ms) && tdc_active_components() == TDC_COMPONENT_LENS);
+    tdc_set_reference_temperatures_tenths(290, 290);
+    assert(tdc_poll_update(0, time_ms));
+    wait_for_job(1);
+    assert(!tdc_poll_update(0, time_ms));
+    assert(tdc_active_components() == (TDC_COMPONENT_SENSOR | TDC_COMPONENT_LENS));
+    puts("PASS: disabling Sensor remains pending after a Lens sensor read failure");
 
     prior_lens_reads = lens_reads;
     lens_read_fail = 1;
     tdc_set_parameters(1, 0, 265, 280);
-    assert(tdc_poll_update(0));
+    assert(tdc_poll_update(0, time_ms));
     wait_for_job(1);
     assert(tdc_active_components() == (TDC_COMPONENT_SENSOR | TDC_COMPONENT_LENS));
-    assert(!tdc_poll_update(0) && tdc_active_components() == TDC_COMPONENT_SENSOR);
+    assert(!tdc_poll_update(0, time_ms) && tdc_active_components() == TDC_COMPONENT_SENSOR);
     assert(plus[0] == 5 && minus[1] == 8 && lens_reads == prior_lens_reads);
     assert(!liveview_tdc_status(status, sizeof(status)) && strstr(status, "\"sensor_active\":true"));
     assert(strstr(status, "\"lens_active\":false"));
@@ -490,9 +511,9 @@ int main(void) {
     read_fail = 1;
     lens_read_fail = 0;
     tdc_set_parameters(0, 1, 265, 280);
-    assert(tdc_poll_update(0));
+    assert(tdc_poll_update(0, time_ms));
     wait_for_job(1);
-    assert(!tdc_poll_update(0) && tdc_active_components() == TDC_COMPONENT_LENS);
+    assert(!tdc_poll_update(0, time_ms) && tdc_active_components() == TDC_COMPONENT_LENS);
     assert(plus[0] == 3 && minus[1] == 6 && sensor_reads == prior_sensor_reads);
 
     prior_lens_reads = lens_reads;
@@ -505,7 +526,7 @@ int main(void) {
     assert(sensor_reads == prior_sensor_reads && lens_reads == prior_lens_reads);
     assert(g_tdc_generation == prior_generation && tdc_active_components() == TDC_COMPONENT_LENS);
     tdc_set_parameters(0, 0, 265, 280);
-    assert(!tdc_poll_update(0) && !tdc_is_active() && !tdc_poll_update(1));
+    assert(!tdc_poll_update(0, time_ms) && !tdc_is_active() && !tdc_poll_update(1, time_ms));
     assert(sensor_reads == prior_sensor_reads && lens_reads == prior_lens_reads);
     uploaded[0] = 7;
     write_slopes(uploaded);
@@ -516,9 +537,9 @@ int main(void) {
     assert(sensor_reads == prior_sensor_reads && lens_reads == prior_lens_reads);
     lens_read_fail = 0;
     tdc_set_parameters(0, 1, 265, 280);
-    assert(tdc_poll_update(0));
+    assert(tdc_poll_update(0, time_ms));
     wait_for_job(1);
-    assert(!tdc_poll_update(0) && tdc_active_components() == TDC_COMPONENT_LENS && plus[0] == 21);
+    assert(!tdc_poll_update(0, time_ms) && tdc_active_components() == TDC_COMPONENT_LENS && plus[0] == 21);
     assert(exit_TDC_mem() == HD_OK && !mock_blocks && !mock_maps);
     puts("PASS: Sensor and Lens switch independently, bypass disabled reads and retain uploaded coefficients");
 }
@@ -538,6 +559,7 @@ def main():
     enable = source[source.index('static unsigned tdc_active_components'):source.index('HD_RESULT init_thermal_TDC_mem')]
     enable = 'static UINT32 g_tdc_interval_sec = 60U;\n' + enable
     storage = source[source.index('typedef struct {'):source.index('static UINT32 g_tdc_generation;')]
+    retry_interval = next(line for line in source.splitlines() if line.startswith('#define TDC_SETTINGS_RETRY_MS'))
     lifecycle = source[source.index('HD_RESULT init_thermal_TDC_mem'):a]
     liveview = (ROOT / "Pipeline/liveview.c").read_text(encoding="utf-8")
     start = liveview.index("static void liveview_update_temperature_tables_if_needed")
@@ -551,7 +573,7 @@ def main():
         tmp = Path(name)
         unit = tmp / "tdc.c"
         unit.write_text(PREFIX + GFX_MOCK + '\n' + REFERENCE_DEFAULT + '\n' + COMPONENT_DEFINES + '\n' +
-                        storage + wrapper + loaded + reader + enable + lifecycle +
+                         retry_interval + '\n' + storage + wrapper + loaded + reader + enable + lifecycle +
                         source[a:b] + '\n#undef TDC_RAW_WIDTH\n#define TDC_RAW_WIDTH 4U\n#define TDC_RAW_HEIGHT 2U\n' +
                         source[b:] + scheduler + status + MAIN, encoding="utf-8")
         exe = tmp / "tdc.exe"
