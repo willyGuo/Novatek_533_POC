@@ -5,12 +5,12 @@
 1. 使用 UVC output 模式啟動韌體；CDC 與 UVC 一起列舉，不需要先在 PC 開啟 UVC 視窗。
 2. 開啟 Toolkit 的 **Serial Terminal**，選擇 USB CDC COM，按 **Connect**。
 3. Toolkit 自動送 `HELLO` → `LIST system settings`／`GET system status`。Device Settings 依韌體回報的 schema 建立控制項。
-4. 選擇設定後按 **Write**。`GET`／`LIST` 是保存的 CFG 值；介面會提示立即、下一張 frame 或重啟才套用。`GET system status` 回傳部分目前 runtime 狀態。
+4. 選擇設定後按 **Write**。讀取 CFG 參數時，介面會顯示保存值和生效時機。`GET system status` 可查詢目前運行狀態，`GET liveview performance` 可查詢裝置端效能。
 5. **RAW Capture to PC** 可選 Snapshot 階段，或選 Recording 階段與張數後開始。接收成功後使用既有 **Open Last Result Folder**。
 
 預設輸出：`Thermal_RAW_Results/virtual_com/<timestamp>/`。沿用 Toolkit 全域 output root，不另設 Serial Terminal 專用資料夾欄位。每次 snapshot／recording session 各用一個資料夾，同一次 snapshot 的多個階段放在一起。
 
-正常 Snapshot／Recording 不建立 SoC RAW 輸出目錄、不寫 SD，也不在失敗時退回 SoC 存檔。CFG、校正表仍保存在 SoC；UART 的 **Show current YUV statistics** 是既有獨立診斷，Y8/JPEG 診斷檔仍存在 SoC，不屬於 RAW Capture。
+正常 Snapshot／Recording 不建立 SoC RAW 輸出目錄、不寫 SD，也不在失敗時退回 SoC 存檔。CFG、校正表仍保存在 SoC。
 
 ## 分層
 
@@ -30,17 +30,18 @@ RAW owner copies a valid frame → fixed RAM capture slot
                                saved count / event
 ```
 
-`Driver/CDC` 負責 USB、DMA/cache、接收執行緒與同步傳送。`Pipeline/command` 負責指令、封包與服務生命週期。RAW owner 不執行 USB 或磁碟寫入；只有來源仍有效時的 copy，最多一個 RAW job。單一快照預留四個 UINT16 RAM buffer，錄影共用 input copy buffer。
+`Driver/CDC` 負責 USB、DMA/cache、接收執行緒與同步傳送。`Pipeline/command` 負責指令、封包與服務生命週期。RAW owner 不執行 USB 或磁碟寫入；只有來源仍有效時的 copy，最多一個 RAW job。單一快照預留三個 UINT16 RAM buffer，錄影共用 input copy buffer。
 
 命令 worker 不屬於 CDC RX thread，所以 `EXEC liveview RESTART` 不會從 RX thread join 自己。PC 存檔 ACK 直接由 RX handler 處理，不排在 FFC 等較慢控制命令後面。TX frame 鎖保證 header／payload 不會被其他回覆插入；不同 frame 之間可以交錯傳送控制回覆。
 
 ## Application Command API 2
 
-韌體使用 Application Command API 2，HELLO 回報 Sensor／Lens 各自的溫度讀取能力，封包使用 Framing v1。完整指令、46 項參數對照和操作說明見 [Application Command API 2](application_command_api.md)。
+韌體使用 Application Command API 2，HELLO 回報 Sensor／Lens 各自的溫度讀取能力，封包使用 Framing v1。完整指令、30 項 CFG 參數對照和操作說明見 [Application Command API 2](application_command_api.md)。
 
 ```text
 GET weighted_mapping clip_limit
-SET spatial_mean kernel_size 5
+SET percentile_linear percentile_low 1
+GET liveview performance
 GET sensor temperature
 GET lens temperature
 EXEC nuc CAPTURE LOW
@@ -62,8 +63,9 @@ request_id 為非零 UINT32，由 PC 遞增；同時等待的要求最多 8 個�
 | 指令 | 行為 |
 |---|---|
 | `HELLO` | 回報 `protocol:1`、RAW 尺寸與位元格式、`chunk`、`link_session` 及裝置能力。每次重新連線時重新握手，結束舊 RAW session。 |
-| `LIST system settings` | 回傳全部 46 個 CFG 及 Gamma／快門兩個 runtime 設定，共 48 項。 |
+| `LIST system settings` | 回傳全部 30 個 CFG 及 Gamma／快門兩個 runtime 設定，共 32 項。 |
 | `GET <module> <parameter>` | 讀取設定或狀態。 |
+| `GET liveview performance` | 唯讀查詢，使用單一 RESPONSE 回傳完整 JSON 物件，包含影格計數與分段耗時。詳見 [Liveview 效能量測](liveview_performance.md)。 |
 | `SET <module> <parameter> <value>` | 驗證、保存 CFG 或套用 runtime 控制，回覆 value、apply 與 persistent。 |
 | `EXEC <module> <operation> [arguments...]` | 直接執行 RAW 擷取、NUC、TDC、FFC、Liveview restart 或 DFU。完整名稱與參數見 [API 2 指令表](application_command_api.md)。 |
 | `LIST <module> commands` / `LIST <module> settings` | 列出該模組的指令或設定；system 代表全部模組。 |
@@ -72,7 +74,7 @@ request_id 為非零 UINT32，由 PC 遞增；同時等待的要求最多 8 個�
 
 韌體沒有舊版 Application 指令入口，也不將 API 2 轉換成舊指令。舊版指令會回覆 `ok:false`。
 
-Snapshot 與 Recording 開始前共用 RAW 階段檢查。指定 `agc` 時需要 Histogram 或 Weighted Mapping 正在生效，否則回 `RAW_AGC_DISABLED`。指定 `dns` 時需要啟用 RAW denoise，否則回 `RAW_DENOISE_DISABLED`。Original 與 Corrected 可在 AGC／降噪關閉時擷取。
+Snapshot 與 Recording 支援 `original`、`corrected`、`agc`。指定 `agc` 時需要 Histogram 或 Weighted Mapping 正在生效，否則回 `RAW_AGC_DISABLED`。Snapshot 的 `all` 會傳送 Original 和 Corrected，並在 AGC 生效時加上 AGC output。
 
 範例（Toolkit console 可直接輸入不含 `@id` 的已知指令，會自動補 ID）：
 
@@ -81,10 +83,11 @@ Snapshot 與 Recording 開始前共用 RAW 階段檢查。指定 `agc` 時需要
 @2 LIST system settings
 @3 SET weighted_mapping enable 1
 @4 SET weighted_mapping clip_limit 2.3
-@5 SET spatial_mean enable 1
+@5 GET weighted_mapping enable
 @6 EXEC raw SNAPSHOT all
 @7 EXEC raw RECORD corrected 30
 @8 EXEC raw STOP
+@9 GET liveview performance
 ```
 
 一般文字，例如 `hello`，維持 `[CDC Echo] hello` 測試用途。正式回覆、事件及 RAW 全部使用以下 binary frame，不能用純文字終端直接解碼 RAW。
@@ -218,7 +221,7 @@ RAW_DATA 每包最多 16384 bytes。640×480 RAW 共 614400 bytes，38 包 DATA�
 
 crc32 是整張 RAW 的實際 CRC。PC 檢查每包 CRC、transfer／request／sequence、總長度與整張 CRC。Snapshot 與 Recording 會寫 `.raw.part`、同步寫入磁碟、保存 `frames.jsonl`、改名為 `.raw`，更新 `manifest.json` 後回 ACK OK。NUC 擷取在 Toolkit 記憶體確認整張 RAW 後回 ACK OK，並將數值累加至當前溫點。
 
-SoC 只在收到 RAW_END 之後的有效 ACK OK 才計數。提前 OK 會被忽略，ERROR 可提早取消。RAW_END 後等待 ACK 最多 10 秒。PC 有固定大小背景佇列，佇列滿、磁碟失敗或 20 秒無資料會取消傳輸。錄影使用 `skipped` 記錄因 PC 尚在接收或存檔而略過的影格。
+SoC 只在收到 RAW_END 之後的有效 ACK OK 才計數。提前 OK 會被忽略，ERROR 可提早取消。RAW_END 後等待 ACK 最多 10 秒。PC 有固定大小背景佇列，佇列滿、磁碟失敗或 20 秒無資料會取消傳輸。錄影在產生 RAW 擷取資料前先預留緩衝區，PC 尚在接收或存檔時會跳過這張擷取並增加 `skipped`，預覽繼續運作。
 
 HELLO 回覆包含 `record_crc_retry:true` 時，由 Toolkit 啟動的一般錄影可在目前影格的 RAW_DATA 或 RAW_END payload CRC 錯誤時回覆 `@0 ACK <transfer_id> RETRY`。Toolkit 會先清除該張的 `.raw.part`。533 中止該 transfer，使用新的 `transfer_id` 重送同一張 RAW，保留原本的 capture session、影格編號與檔名。每張最多重送一次。其他錯誤使用 ACK ERROR。收到停止指令、斷線或重送失敗時，結束本次擷取。
 
@@ -232,7 +235,7 @@ FFC 到期時會先完成正在傳送的錄影 RAW，再執行快門校正。校
 
 `frame` 於下一張相關 frame 套用，`immediate` 立即要求套用，`next_start` 於下一次啟動套用，`restart` 需重啟。FFC enable 在沒有可用 table 時先排程校正，完成校正後才會套用補償。
 
-Histogram 與 Weighted enable 互斥；SET 後重新 LIST 取得連動的新值。Histogram 必須 low < high；Spatial kernel 只允許 3／5／9；動態保護 hysteresis 必須小於 motion threshold。小數設定只接受一位有效小數。無效值或保存失敗回覆 rejected，沿用既有 rollback。
+Histogram 與 Weighted enable 互斥；SET 後重新 LIST 取得連動的新值。Histogram 必須 low < high。小數設定只接受一位有效小數。無效值或保存失敗回覆 rejected，沿用既有 rollback。
 
 完整清單如下；實際程式介面以 LIST 為準。
 
@@ -261,34 +264,19 @@ Histogram 與 Weighted enable 互斥；SET 後重新 LIST 取得連動的新值�
 | `agc_histogram_p1_p99_percentile_low` | Histogram | 0..99 / 1 | frame |
 | `agc_histogram_p1_p99_percentile_high` | Histogram | 1..100 / 1 | frame |
 | `agc_histogram_p1_p99_minimum_span_dn` | Histogram | 0..4095 / 1 | frame |
+| `agc_histogram_p1_p99_lut_apply_mode` | Histogram | 0 CPU LUT／1 ISP Tone Curve | frame |
 | `agc_weighted_enable` | AGC | 0..1 / 1 | frame |
 | `agc_weighted_clip_limit` | Weighted | 0..100 / 0.1 | frame |
-| `agc_weighted_gain_limit` | Weighted | 0..4 / 0.1 | frame |
-| `agc_weighted_gain_limit_low` | Weighted | 0..4 / 0.1 | frame |
+| `agc_weighted_gain_limit` | Weighted | 0..429496729.5 / 0.1 | frame |
+| `agc_weighted_gain_limit_low` | Weighted | 0..429496729.5 / 0.1 | frame |
 | `agc_weighted_gain_limit_high_span_dn` | Weighted | 0..4095 / 1 | frame |
-| `agc_weighted_fast_optimize_enable` | Weighted | 0..1 / 1 | frame |
-| `agc_weighted_fast_optimize_strength_percent` | Weighted | 0..200 / 1 | frame |
-| `agc_weighted_band_weight` | Weighted | 1..4 / 0.1 | frame |
-| `agc_weighted_band_low_percentile` | Weighted | 0..99 / 1 | frame |
-| `agc_weighted_band_high_percentile` | Weighted | 1..100 / 1 | frame |
-| `raw_temporal_denoise_spatial_enable` | Denoise | 0..1 / 1 | frame |
-| `raw_temporal_denoise_spatial_kernel_size` | Denoise | 3..9 / 1 | frame |
-| `raw_temporal_denoise_legacy_enable` | Denoise | 0..1 / 1 | frame |
-| `raw_temporal_denoise_threshold_dn` | Denoise | 1..16383 / 1 | frame |
-| `raw_temporal_denoise_history_shift` | Denoise | 1..3 / 1 | frame |
-| `raw_temporal_denoise_legacy_history_limit_dn` | Denoise | 0..16383 / 1 | frame |
-| `raw_temporal_denoise_motion_protection_enable` | Denoise | 0..1 / 1 | frame |
-| `raw_temporal_denoise_motion_history_permille` | Denoise | 0..990 / 1 | frame |
-| `raw_temporal_denoise_motion_strong_threshold_dn` | Denoise | 2..16383 / 1 | frame |
-| `raw_temporal_denoise_motion_hysteresis_dn` | Denoise | 0..16383 / 1 | frame |
-| `raw_temporal_denoise_motion_hold_frames` | Denoise | 0..255 / 1 | frame |
-| `raw_temporal_denoise_motion_history_limit_dn` | Denoise | 0..16383 / 1 | frame |
+| `agc_weighted_lut_apply_mode` | Weighted | 0 CPU LUT, 1 ISP Tone Curve | frame |
 
 ## 驗證邊界
 
 - `python tests/test_virtual_com.py`：實際 C service 的指令分流、CRC/chunk、PC ACK、早期 NACK、提前／缺少 ACK、斷線、舊 session、停止取消；另用 Python struct/zlib 驗證完整 614400-byte RAW。
-- `python tests/test_virtual_com_capture.py`：實際背景 writer thread、copy buffer、busy 跳幀、Stop 完成當前張、PC failure 不計數、四種階段。
-- `python tests/test_raw_denoise_config.py` 驗證 46 項 CFG 設定、保存與回復、數值和跨欄位限制。
+- `python tests/test_virtual_com_capture.py`：實際背景 writer thread、copy buffer、busy 跳幀、Stop 完成當前張、PC failure 不計數、三種階段。
+- `python tests/test_app_config.py` 驗證 30 項 CFG 設定、保存與回復、數值和跨欄位限制。
 - `python tests/test_cfg_upload.py`：上傳位元組一致性、上一版備份、CRC／序號與暫存清理。Toolkit 有同名測試，涵蓋兩種 CFG、進度、取消與逾時。
 - Toolkit：`python -m unittest discover -s tests -p test_virtual_com.py -v` 與 `test_serial_terminal.py`，涵蓋 Qt fake COM、自動握手、設定、RAW 存檔與結果路徑、CRC、磁碟錯誤、重連 ACK 隔離。
 

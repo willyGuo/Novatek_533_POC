@@ -44,6 +44,11 @@ int main(void) {
     }
     fclose(fp); assert(count >= 15);
     assert(c.fps == 30 && c.nuc_correction == 1);
+    AGC_WEIGHTED_PARAMS defaults;
+    agc_weighted_get_params(&defaults);
+    assert(defaults.gain_limit_tenths == 10 && defaults.gain_limit_high_span_dn == 0);
+    assert(c.weighted.gain_limit_tenths == defaults.gain_limit_tenths);
+    assert(c.weighted.gain_limit_high_span_dn == defaults.gain_limit_high_span_dn);
     assert(cfg_store_pair(&c, "agc_histogram_p1_p99_enable", "1") == 0);
     assert(c.agc_histogram_p1_p99_enable == 1);
     assert(cfg_store_pair(&c, "agc_weighted_enable", "1") == 0);
@@ -57,10 +62,18 @@ int main(void) {
     assert(cfg_store_pair(&c, "agc_weighted_clip_limit", "2.55") == -1);
     assert(c.weighted.clip_tenths == 25);
     assert(cfg_store_pair(&c, "agc_weighted_gain_limit", "nan") == -1);
-    assert(cfg_store_pair(&c, "agc_weighted_gain_limit", "4.1") == -1);
+    assert(cfg_store_pair(&c, "agc_weighted_gain_limit", "4.1") == 0);
+    assert(c.weighted.gain_limit_tenths == 41);
+    assert(cfg_store_pair(&c, "agc_weighted_gain_limit_low", "8.5") == 0);
+    assert(c.weighted.gain_limit_low_tenths == 85);
+    assert(cfg_store_pair(&c, "agc_weighted_gain_limit", "429496729.5") == 0);
+    assert(c.weighted.gain_limit_tenths == UINT32_MAX);
+    assert(cfg_store_pair(&c, "agc_weighted_gain_limit", "429496729.6") == -1);
+    assert(cfg_store_pair(&c, "agc_weighted_gain_limit_low", "8.55") == -1);
+    assert(c.weighted.gain_limit_tenths == UINT32_MAX && c.weighted.gain_limit_low_tenths == 85);
     assert(cfg_store_pair(&c, "agc_weighted_gain_limit_high_span_dn", "4096") == -1);
-    assert(cfg_store_pair(&c, "agc_weighted_fast_optimize_enable", "2") == -1);
-    assert(cfg_store_pair(&c, "agc_weighted_fast_optimize_strength_percent", "201") == -1);
+    assert(cfg_store_pair(&c, "agc_weighted_fast_optimize_enable", "1") == 1);
+    assert(cfg_store_pair(&c, "agc_weighted_fast_optimize_strength_percent", "100") == 1);
     assert(cfg_store_pair(&c, "agc_weighted_redistribute", "0") == 1);
     assert(cfg_store_pair(&c, "agc_weighted_histogram_mode", "0") == 1);
     assert(cfg_store_pair(&c, "agc_histogram_p1_p99_temporal_previous_percent", "99") == 0);
@@ -87,6 +100,7 @@ int main(void) {
         subprocess.run([compiler, "-std=c11", "-O2", "-D__LINUX", "-pthread", "-Wall", "-Wextra", "-Werror",
                         "-Wno-unused-function", "-Wno-unused-variable", "-ffunction-sections",
                         "-Wl,--gc-sections", "-I", str(tmp), str(unit),
+                        str(ROOT / "Pipeline/menu_input.c"),
                         str(ROOT / "Enhancement/AGC/agc_histogram_p1_p99.c"),
                         str(ROOT / "Enhancement/AGC/agc_mode.c"),
                         str(ROOT / "Enhancement/AGC/agc_weighted.c"), "-lm", "-o", str(exe)],
@@ -96,7 +110,6 @@ int main(void) {
 #include <assert.h>
 #include <stdio.h>
 #include "Enhancement/AGC/agc_mode.h"
-int agc_histogram_p1_p99_menu_run(void) { return 0; }
 int main(void) {
     assert(agc_mode_set((AGC_MODE)3) == -1);
     assert(agc_mode_set(AGC_MODE_HISTOGRAM_P1_P99_CPU) == 0);
@@ -107,8 +120,8 @@ int main(void) {
     assert(agc_mode_set(AGC_MODE_OFF) == 0);
     assert(agc_mode_request(AGC_MODE_HISTOGRAM_P1_P99_CPU) == 0);
     assert(agc_mode_take_request() == AGC_MODE_HISTOGRAM_P1_P99_CPU);
-    assert(agc_mode_request(AGC_MODE_WEIGHTED_CPU)==0);
-    assert(agc_mode_take_request()==AGC_MODE_WEIGHTED_CPU);
+    assert(agc_mode_request(AGC_MODE_WEIGHTED)==0);
+    assert(agc_mode_take_request()==AGC_MODE_WEIGHTED);
     assert(agc_mode_request(AGC_MODE_OFF)==0);
     assert(agc_mode_request(AGC_MODE_HISTOGRAM_P1_P99_CPU)==0);
     assert(agc_mode_take_request()==AGC_MODE_HISTOGRAM_P1_P99_CPU);
@@ -117,8 +130,10 @@ int main(void) {
     return 0;
 }
 ''', encoding="utf-8")
-        subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
+        subprocess.run([compiler, "-std=c11", "-D__LINUX", "-Wall", "-Wextra", "-Werror", "-pthread",
                         "-I", str(ROOT), str(unit), str(ROOT / "Enhancement/AGC/agc_mode.c"),
+                        str(ROOT / "Pipeline/menu_input.c"),
+                        str(ROOT / "Enhancement/AGC/agc_histogram_p1_p99.c"),
                         str(ROOT / "Enhancement/AGC/agc_weighted.c"), "-lm", "-o", str(exe)], env=env, check=True)
         subprocess.run([str(exe)], env=env, check=True)
 

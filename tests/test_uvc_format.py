@@ -91,6 +91,9 @@ int main(void)
     stream.strmFps = 60;
     assert(uvc_start_video_cb(0, &stream) == E_OK);
     assert(output.host_streaming && output.host_session == 2);
+    output.host_session = UINT32_MAX;
+    assert(uvc_start_video_cb(0, &stream) == E_OK);
+    assert(output.host_streaming && output.host_session == 1); /* Never assign the idle token. */
     puts("PASS: UVC advertises MJPEG only at the configured size/FPS; callback accepts exactly that stream");
     return 0;
 }
@@ -106,7 +109,7 @@ def main():
     declarations = source[source.index("static UVAC_VID_RESO g_uvc_mjpg_resolution"):
                           source.index("static UINT32 g_uvc_audio_sample_rates")]
     callback = source[source.index("static UINT32 uvc_start_video_cb"):
-                      source.index("static UINT32 uvc_stop_video_cb")]
+                      source.index("static void uvc_stop_video_cb")]
     start = source.index("\tg_uvc_mjpg_resolution[0].width = width;")
     end = source.index("\taudio_rate_array.aryCnt", start)
     setup = "static void configure_formats(UINT32 width, UINT32 height, UINT32 fps)\n{\n"

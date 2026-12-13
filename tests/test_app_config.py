@@ -1,4 +1,4 @@
-"""Real RAW CFG parser/save/load/live update; host filesystem and runtime adapters.
+"""Application CFG parsing, persistence and live updates with host adapters.
 
 Linux fsync and unrelated runtime controls are outside this host test.
 """
@@ -9,8 +9,6 @@ import runpy
 import shutil
 import subprocess
 import tempfile
-
-from raw_denoise_sources import RAW_DENOISE_SOURCES
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,6 +63,9 @@ void liveview_set_runtime_skip_frames(unsigned frames) {
     host_runtime_skip_frames=frames;
     ++host_runtime_skip_updates;
 }
+unsigned liveview_get_fps(void) { return host_fps; }
+unsigned liveview_get_startup_skip_frames(void) { return 0; }
+unsigned liveview_get_runtime_skip_frames(void) { return host_runtime_skip_frames; }
 static unsigned shutter_interval, shutter_wait;
 void ffc_set_startup_enabled(int enabled) { startup_requested=enabled; }
 int liveview_set_ffc_enabled(int enabled) { ffc_requested=enabled; return enabled ? 2 : 0; }
@@ -80,18 +81,17 @@ void tdc_set_parameters(int sensor_enabled, int lens_enabled, int sensor, int le
     host_tdc_sensor_reference_temperature_tenths = sensor;
     host_tdc_lens_reference_temperature_tenths = lens;
 }
-static void load_denoise_profile(const char *profile) {
+static void load_profile(const char *profile) {
     FILE *fp = fopen(APP_CONFIG_PATH,"w");
     assert(fp && fputs(profile,fp) != EOF && fclose(fp)==0);
     assert(app_config_load()==0);
 }
 int main(void) {
     int value;
-    RAW_TEMPORAL_DENOISE_PARAMS defaults = RAW_TEMPORAL_DENOISE_DEFAULTS, current;
     cfg_initialize_from_runtime();
     assert(app_config_load()==0);
     assert(app_config_startup_gsk()==-1);
-    assert(!memcmp(&g_app_config.raw_temporal, &defaults, sizeof(defaults)));
+    assert(g_app_config.histogram_p1_p99.temporal_previous_percent==90);
     assert(remove(APP_CONFIG_PATH)==0);
     const char legacy_profile[]="\xef\xbb\xbf" "fps=27\r\nsensor_fps=60\r\n";
     FILE *legacy=fopen(APP_CONFIG_LEGACY_PATH,"wb");assert(legacy);
@@ -104,7 +104,7 @@ int main(void) {
     fclose(migrated);
     assert(!memcmp(migrated_profile,legacy_profile,sizeof(legacy_profile)-1));
     assert(app_config_startup_gsk()==-1);
-    load_denoise_profile("fps=27\nsensor_gsk=0x016d\n");
+    load_profile("fps=27\nsensor_gsk=0x016d\n");
     assert(app_config_startup_gsk()==0x016D);
     assert(app_config_set_remote("fps","28")==0);
     assert(app_config_load()==0 && app_config_startup_gsk()==0x016D);
@@ -119,21 +119,21 @@ int main(void) {
     assert(!strcmp(app_config_set_sensor_gsk(0x03FF), "SENSOR_GSK_WRITE_FAILED"));
     assert(host_gsk==0x0123 && app_config_startup_gsk()==0x02AB);
     fail_gsk_value=-1;
-    load_denoise_profile("sensor_gsk=0x0000\n");
+    load_profile("sensor_gsk=0x0000\n");
     assert(app_config_startup_gsk()==0);
-    load_denoise_profile("sensor_gsk=0x03FF\n");
+    load_profile("sensor_gsk=0x03FF\n");
     assert(app_config_startup_gsk()==0x03FF);
-    load_denoise_profile("sensor_gsk=0x0400\n");
+    load_profile("sensor_gsk=0x0400\n");
     assert(app_config_startup_gsk()==-1);
-    load_denoise_profile("sensor_gsk=0x\n");
+    load_profile("sensor_gsk=0x\n");
     assert(app_config_startup_gsk()==-1);
-    load_denoise_profile("sensor_gsk=0x016D\n");
+    load_profile("sensor_gsk=0x016D\n");
     assert(app_config_startup_gsk()==0x016D);
     assert(host_tdc_sensor_enable && host_tdc_lens_enable);
-    load_denoise_profile("fps=27\ntdc_correction=0\n");
+    load_profile("fps=27\ntdc_correction=0\n");
     assert(app_config_startup_gsk()==-1);
     assert(!host_tdc_sensor_enable && !host_tdc_lens_enable);
-    load_denoise_profile("fps=27\ntdc_sensor_enable=1\ntdc_correction=0\n");
+    load_profile("fps=27\ntdc_sensor_enable=1\ntdc_correction=0\n");
     assert(host_tdc_sensor_enable && !host_tdc_lens_enable);
     fail_rename=1;
     assert(app_config_set_remote("tdc_sensor_enable","0")<0 && host_tdc_sensor_enable);
@@ -147,11 +147,11 @@ int main(void) {
     const char *lens_reference_key="tdc_lens_reference_temperature_c";
     char reference_value[32];
     assert(host_tdc_sensor_reference_temperature_tenths==250 && host_tdc_lens_reference_temperature_tenths==250);
-    load_denoise_profile("fps=27\ntdc_reference_temperature_c=27.5\n");
+    load_profile("fps=27\ntdc_reference_temperature_c=27.5\n");
     assert(host_tdc_sensor_reference_temperature_tenths==275 && host_tdc_lens_reference_temperature_tenths==275);
-    load_denoise_profile("fps=27\ntdc_sensor_reference_temperature_c=28.5\ntdc_reference_temperature_c=27.5\n");
+    load_profile("fps=27\ntdc_sensor_reference_temperature_c=28.5\ntdc_reference_temperature_c=27.5\n");
     assert(host_tdc_sensor_reference_temperature_tenths==285 && host_tdc_lens_reference_temperature_tenths==275);
-    load_denoise_profile("fps=27\ntdc_reference_temperature_c=27.5\ntdc_lens_reference_temperature_c=30.5\n");
+    load_profile("fps=27\ntdc_reference_temperature_c=27.5\ntdc_lens_reference_temperature_c=30.5\n");
     assert(host_tdc_sensor_reference_temperature_tenths==275 && host_tdc_lens_reference_temperature_tenths==305);
     fail_rename=1;
     assert(app_config_set_remote(sensor_reference_key,"-10.5")<0);
@@ -177,7 +177,7 @@ int main(void) {
         assert(!strstr(reference_line, "tdc_correction="));
     }
     fclose(references);
-    load_denoise_profile("fps=27\n");
+    load_profile("fps=27\n");
     assert(host_tdc_sensor_reference_temperature_tenths==250 && host_tdc_lens_reference_temperature_tenths==250);
     puts("PASS: successful TDC saves request an immediate update and persist, with legacy and default fallback");
     assert(app_config_set_remote("fps","30")==0);
@@ -187,6 +187,18 @@ int main(void) {
     assert(app_config_load()==0 && host_fps==60);
     assert(app_config_set_remote("fps","30")==0);
     assert(app_config_load()==0 && host_fps==30);
+    load_profile("fps=61\n");
+    assert(g_app_config.fps==30 && host_fps==30);
+    load_profile("fps=0\n");
+    assert(g_app_config.fps==30 && host_fps==30);
+    assert(app_config_update_int("fps",61)<0 && g_app_config.fps==30);
+    assert(app_config_liveview_menu_run()<0 && g_app_config.fps==30);
+    assert(app_config_liveview_menu_run()==0 && g_app_config.fps==60 && host_fps==30);
+    assert(app_config_load()==0 && host_fps==60);
+    load_profile("fps=1\n");
+    assert(g_app_config.fps==1 && host_fps==1);
+    load_profile("fps=30\n");
+    puts("PASS: CFG load, direct update and UART menu reject 61 FPS and preserve valid restart settings");
     const unsigned runtime_skips[] = {1, 3, 0};
     int before_skip_apply = host_apply_calls;
     unsigned before_skip_updates = host_runtime_skip_updates;
@@ -207,12 +219,8 @@ int main(void) {
     assert(host_apply_calls==before_skip_apply && access(APP_CONFIG_TEMP_PATH,F_OK)!=0);
     assert(app_config_set_remote("sensor_fps","60")<0);
     assert(app_config_get_int("sensor_fps", &value)<0);
-    load_denoise_profile("fps=30\nsensor_fps=0\n");
+    load_profile("fps=30\nsensor_fps=0\n");
     assert(host_fps==30);
-    for (unsigned i=0; i<RAW_CFG_COUNT; ++i) {
-        assert(app_config_get_int(raw_items[i].key, &value)==0);
-        assert((uint32_t)value==*cfg_raw_value(&defaults,i));
-    }
     assert(app_config_get_int("ffc_startup_enable", &value)==0 && value==1);
     assert(app_config_update_int("ffc_startup_enable",0)==0 && !startup_requested);
     assert(app_config_update_int("shutter_interval_sec",0)==0 && shutter_interval==0);
@@ -226,101 +234,69 @@ int main(void) {
     AGC_HISTOGRAM_P1_P99_PARAMS histogram;
     agc_histogram_p1_p99_get_params(&histogram);
     assert(histogram.percentile_low==5 && histogram.percentile_high==95 && histogram.minimum_span_dn==100);
+    assert(histogram.lut_apply_mode==0);
+    assert(app_config_update_int("agc_histogram_p1_p99_lut_apply_mode",2)<0);
+    assert(app_config_set_remote("agc_histogram_p1_p99_lut_update_interval_frames","8")<0);
+    assert(app_config_get_int("agc_histogram_p1_p99_lut_update_interval_frames",&value)<0);
+    assert(app_config_update_int("agc_histogram_p1_p99_lut_apply_mode",1)==0);
+    assert(app_config_load()==0);
+    agc_histogram_p1_p99_get_params(&histogram);
+    assert(histogram.lut_apply_mode==1);
     assert(app_config_get_int("ffc_shading_enable", &value)==0 && value==0);
     assert(app_config_update_int("ffc_shading_enable",1)==0 && shading_requested==1);
     assert(app_config_update_int("ffc_shading_enable",2)<0);
     assert(app_config_get_int("ffc_shading_enable", &value)==0 && value==1);
-    assert(app_config_set_remote("raw_temporal_denoise_enable","1")<0);
-    assert(app_config_set_remote("raw_temporal_denoise_spatial_enable","1")==0);
-    assert(app_config_set_remote("raw_temporal_denoise_legacy_enable","1")==0);
-    assert(app_config_set_remote("raw_temporal_denoise_motion_protection_enable","1")==0);
-    assert(app_config_update_int("raw_temporal_denoise_spatial_kernel_size",9)==0);
-    raw_temporal_denoise_get_params(&current);
-    assert(current.spatial_enable && current.legacy_enable && current.motion_protection_enable);
-    assert(current.spatial_kernel_size==9);
-    assert(app_config_update_int("raw_temporal_denoise_spatial_kernel_size",4)<0);
-    assert(app_config_update_int("raw_temporal_denoise_motion_hysteresis_dn",8)<0);
-    assert(app_config_update_int("raw_temporal_denoise_motion_history_permille",991)<0);
-    assert(!memcmp(&current,&g_app_config.raw_temporal,sizeof(current)));
-    /* Real save/load roundtrip retains all 12 settings. */
-    g_app_config.raw_temporal=defaults;
-    assert(app_config_load()==0);
-    assert(g_app_config.ffc_shading_enable==1);
-    assert(!memcmp(&current,&g_app_config.raw_temporal,sizeof(current)));
-    fail_rename=1;
-    assert(app_config_update_int("raw_temporal_denoise_history_shift",3)<0);
-    raw_temporal_denoise_get_params(&current);
-    assert(current.history_shift==2 && g_app_config.raw_temporal.history_shift==2);
-    assert(access(APP_CONFIG_TEMP_PATH,F_OK)!=0);
+    assert(app_config_load()==0 && g_app_config.ffc_shading_enable==1);
+    const char *retired_raw_keys[] = {
+        "raw_temporal_denoise_enable", "raw_temporal_denoise_dual_speed_enable",
+        "raw_temporal_denoise_spatial_enable", "raw_temporal_denoise_legacy_enable",
+        "raw_temporal_denoise_motion_protection_enable"
+    };
     FILE *fp=fopen(APP_CONFIG_PATH,"w"); assert(fp);
-    fprintf(fp,"raw_temporal_denoise_motion_hysteresis_dn=9\n");
-    fprintf(fp,"raw_temporal_denoise_motion_strong_threshold_dn=12\n");
-    fclose(fp);
-    assert(app_config_load()==0);
-    assert(g_app_config.raw_temporal.motion_hysteresis_dn==9);
-    assert(g_app_config.raw_temporal.motion_strong_threshold_dn==12);
-    raw_temporal_denoise_get_params(&current);
-    assert(!memcmp(&current,&g_app_config.raw_temporal,sizeof(current)));
-    fp=fopen(APP_CONFIG_PATH,"w"); assert(fp);
-    fprintf(fp,"raw_temporal_denoise_legacy_enable=0\n");
-    fprintf(fp,"raw_temporal_denoise_motion_strong_threshold_dn=8\n");
-    fclose(fp);
-    assert(app_config_load()==0); /* Invalid combination rolls back entire RAW group. */
-    assert(!memcmp(&current,&g_app_config.raw_temporal,sizeof(current)));
-    raw_temporal_denoise_get_params(&defaults);
-    assert(!memcmp(&current,&defaults,sizeof(current)));
-    assert(app_config_update_int("raw_temporal_denoise_dual_speed_enable",0)==0);
-    raw_temporal_denoise_get_params(&current);
-    assert(current.spatial_enable && current.legacy_enable && !current.motion_protection_enable);
-    load_denoise_profile("raw_temporal_denoise_spatial_enable=1\n"
-                         "raw_temporal_denoise_motion_protection_enable=1\n"
-                         "raw_temporal_denoise_enable=0\n");
-    raw_temporal_denoise_get_params(&current);
-    assert(!raw_temporal_denoise_enabled(&current));
-    assert(current.spatial_kernel_size==9 && current.motion_hysteresis_dn==9);
-    load_denoise_profile("raw_temporal_denoise_enable=1\n"
-                         "raw_temporal_denoise_dual_speed_enable=0\n"
-                         "raw_temporal_denoise_spatial_enable=0\n");
-    raw_temporal_denoise_get_params(&current);
-    assert(!current.spatial_enable && current.legacy_enable && !current.motion_protection_enable);
-    load_denoise_profile("raw_temporal_denoise_enable=1\n");
-    raw_temporal_denoise_get_params(&current);
-    assert(current.spatial_enable && !current.legacy_enable && current.motion_protection_enable);
-    load_denoise_profile("raw_temporal_denoise_legacy_enable=1\n"
-                         "raw_temporal_denoise_enable=0\n"
-                         "raw_temporal_denoise_spatial_enable=1\n"
-                         "raw_temporal_denoise_motion_protection_enable=1\n");
-    raw_temporal_denoise_get_params(&current);
-    assert(current.spatial_enable && current.legacy_enable && current.motion_protection_enable);
-    AGC_HISTOGRAM_P1_P99_PARAMS old_histogram=g_app_config.histogram_p1_p99;
+    for (size_t i=0; i<sizeof(retired_raw_keys)/sizeof(retired_raw_keys[0]); ++i) {
+        const char *key=retired_raw_keys[i];
+        assert(app_config_get_int(key,&value)<0);
+        assert(app_config_set_remote(key,"1")<0);
+        assert(app_config_update_int(key,1)<0);
+        fprintf(fp,"%s=1\n",key);
+    }
+    fprintf(fp,"agc_histogram_p1_p99_temporal_previous_percent=83\n");
+    assert(!fclose(fp) && app_config_load()==0);
+    agc_histogram_p1_p99_get_params(&histogram);
+    assert(histogram.temporal_previous_percent==83);
+    assert(app_config_save()==0);
+    fp=fopen(APP_CONFIG_PATH,"r"); assert(fp);
+    char saved_line[512];
+    while (fgets(saved_line,sizeof(saved_line),fp))
+        assert(!strstr(saved_line,"raw_temporal_denoise_"));
+    assert(!ferror(fp) && !fclose(fp));
     fp=fopen(APP_CONFIG_PATH,"w"); assert(fp);
     fprintf(fp,"agc_histogram_p1_p99_percentile_low=96\n");
     fprintf(fp,"agc_histogram_p1_p99_percentile_high=99\n"); fclose(fp);
     assert(app_config_load()==0 && g_app_config.histogram_p1_p99.percentile_low==96);
     assert(g_app_config.histogram_p1_p99.percentile_high==99);
-    old_histogram=g_app_config.histogram_p1_p99;
+    AGC_HISTOGRAM_P1_P99_PARAMS old_histogram=g_app_config.histogram_p1_p99;
     fp=fopen(APP_CONFIG_PATH,"w"); assert(fp);
     fprintf(fp,"agc_histogram_p1_p99_percentile_high=90\n"); fclose(fp);
     assert(app_config_load()==0);
     assert(!memcmp(&old_histogram,&g_app_config.histogram_p1_p99,sizeof(old_histogram)));
     char value_text[48];
-    assert(app_config_setting_count()==45);
+    assert(app_config_setting_count()==30);
     const APP_CONFIG_SETTING *fps_setting=NULL, *runtime_skip_setting=NULL;
     unsigned required_settings=0;
     for (size_t i=0; i<app_config_setting_count(); ++i) {
         const APP_CONFIG_SETTING *setting=app_config_setting(i);
         assert(strcmp(setting->key,"sensor_fps") && strncmp(setting->key,"runtime_bpr_",12));
-        assert(strcmp(setting->key,"raw_temporal_denoise_enable"));
+        assert(!strstr(setting->key,"raw_temporal_denoise_"));
         if (!strcmp(setting->key,"bpr_correction")) required_settings|=1;
         if (!strcmp(setting->key,"bpr_threshold")) required_settings|=2;
-        if (!strcmp(setting->key,"raw_temporal_denoise_motion_hold_frames")) required_settings|=4;
-        if (!strcmp(setting->key,"raw_temporal_denoise_legacy_enable")) required_settings|=8;
         if (!strcmp(setting->key,"fps")) fps_setting=setting;
         if (!strcmp(setting->key,"runtime_skip_frames")) runtime_skip_setting=setting;
     }
     assert(fps_setting && !strcmp(fps_setting->apply,"restart"));
+    assert(fps_setting->minimum==1 && fps_setting->maximum==LIVEVIEW_MAX_UVC_FPS);
     assert(runtime_skip_setting && !strcmp(runtime_skip_setting->apply,"frame"));
-    assert(required_settings==15);
+    assert(required_settings==3);
     assert(app_config_set_remote("runtime_bpr_enable","1")<0);
     assert(app_config_set_remote("runtime_bpr_threshold","15")<0);
     assert(app_config_get_text("runtime_bpr_enable",value_text,sizeof(value_text))<0);
@@ -332,35 +308,46 @@ int main(void) {
     assert(app_config_get_text("agc_weighted_clip_limit",value_text,sizeof(value_text))==0);
     assert(!strcmp(value_text,"2.3"));
     assert(app_config_set_remote("agc_weighted_clip_limit","2.35")<0);
-    assert(app_config_set_remote("raw_temporal_denoise_spatial_kernel_size","7")<0);
-    assert(app_config_set_remote("agc_weighted_band_weight","0.9")<0);
-    assert(app_config_set_remote("agc_weighted_band_weight","4.1")<0);
-    assert(app_config_set_remote("agc_weighted_band_weight","1.5")==0);
-    assert(app_config_set_remote("agc_weighted_band_low_percentile","99")<0);
+    assert(g_app_config.weighted.lut_apply_mode==AGC_WEIGHTED_APPLY_ISP_TONE);
+    assert(app_config_set_remote("agc_weighted_lut_apply_mode","2")<0);
+    assert(app_config_set_remote("agc_weighted_lut_apply_mode","0")==0);
+    AGC_WEIGHTED_PARAMS live_weighted;
+    agc_weighted_get_params(&live_weighted);
+    assert(live_weighted.lut_apply_mode==AGC_WEIGHTED_APPLY_CPU_LUT);
+    assert(app_config_get_text("agc_weighted_lut_apply_mode",value_text,sizeof(value_text))==0);
+    assert(!strcmp(value_text,"0"));
+    assert(app_config_set_remote("agc_weighted_lut_update_interval_frames","8")<0);
+    assert(app_config_get_text("agc_weighted_lut_update_interval_frames",value_text,sizeof(value_text))<0);
+    const char *retired_band_keys[] = {"agc_weighted_band_weight",
+        "agc_weighted_band_low_percentile", "agc_weighted_band_high_percentile"};
+    for (size_t i=0;i<sizeof(retired_band_keys)/sizeof(retired_band_keys[0]);++i) {
+        assert(app_config_set_remote(retired_band_keys[i],"1")<0);
+        assert(app_config_get_text(retired_band_keys[i],value_text,sizeof(value_text))<0);
+    }
     fp=fopen(APP_CONFIG_PATH,"w"); assert(fp);
+    fprintf(fp,"agc_weighted_band_weight=1.5\n");
     fprintf(fp,"agc_weighted_band_low_percentile=99\n");
+    fprintf(fp,"agc_weighted_fast_optimize_enable=1\nagc_weighted_fast_optimize_strength_percent=100\n");
     fprintf(fp,"agc_weighted_clip_limit=2.5\n");
+    fprintf(fp,"agc_weighted_lut_apply_mode=1\n");
+    fprintf(fp,"agc_weighted_lut_update_interval_frames=12\n");
+    fprintf(fp,"agc_histogram_p1_p99_lut_update_interval_frames=4\n");
     fprintf(fp,"agc_weighted_band_high_percentile=100\n");
     fclose(fp);
     assert(app_config_load()==0);
-    assert(g_app_config.weighted.band_low_percentile==99);
-    assert(g_app_config.weighted.band_high_percentile==100);
     assert(g_app_config.weighted.clip_tenths==25);
-    assert(app_config_set_remote("agc_weighted_band_low_percentile","90")==0);
-    assert(app_config_set_remote("agc_weighted_band_high_percentile","99")==0);
-    assert(app_config_load()==0);
-    assert(app_config_get_text("agc_weighted_band_weight",value_text,sizeof(value_text))==0);
-    assert(!strcmp(value_text,"1.5"));
-    assert(g_app_config.weighted.band_low_percentile==90 && g_app_config.weighted.band_high_percentile==99);
-    puts("PASS: CDF band SET validation, persistent readback and CFG order independence");
+    assert(g_app_config.weighted.lut_apply_mode==AGC_WEIGHTED_APPLY_ISP_TONE);
     /* Import a partial legacy CFG verbatim; the normal startup loader owns parsing. */
     assert(app_config_save()==0);
     char old_file[16384],current_file[16384];
     FILE *original=fopen(APP_CONFIG_PATH,"rb");assert(original);
     size_t old_size=fread(old_file,1,sizeof(old_file)-1,original);fclose(original);old_file[old_size]=0;
-    assert(strstr(old_file,"raw_temporal_denoise_legacy_enable=1"));
-    assert(!strstr(old_file,"raw_temporal_denoise_enable="));
+    assert(!strstr(old_file,"raw_temporal_denoise_"));
+    assert(strstr(old_file,"agc_histogram_p1_p99_temporal_previous_percent=83"));
     assert(!strstr(old_file,"sensor_fps="));
+    assert(!strstr(old_file,"agc_weighted_fast_optimize_"));
+    assert(!strstr(old_file,"agc_weighted_band_"));
+    assert(!strstr(old_file,"_lut_update_interval_frames="));
     const char profile[]="\xef\xbb\xbf" "fps=25\r\nruntime_skip_frames=2\r\noutput_mode=1\r\n# old profile\r\nunknown_setting=1\r\n";
     char staged[512];snprintf(staged,sizeof(staged),"%s/import.cfg",APP_CONFIG_DIR);
     FILE *incoming=fopen(staged,"wb");assert(incoming);
@@ -391,13 +378,11 @@ int main(void) {
     assert(strstr(current_file,"fps=21") && !strstr(current_file,"output_mode="));
     puts("PASS: application CFG migrates once, remote SET replaces values, and restart prefers new path");
     puts("PASS: whole-file CFG upload, byte-exact backup, protection until restart and normal CFG loading");
-    puts("PASS: 45-setting Virtual COM schema, retired keys rejected, remote bounds and CFG persistence");
+    puts("PASS: 30 persistent Virtual COM settings, retired keys ignored on load and omitted on save");
     puts("PASS: legacy sensor_fps loads safely, is omitted on save and is unavailable for GET or SET");
     puts("PASS: runtime skip SET applies only after save; full CFG uploads and FPS still require reload");
     puts("PASS: startup/interval/wait/FFC immediate CFG controls and Histogram cross-field bounds");
-    puts("PASS: 12 RAW CFG defaults/roundtrip, next-frame settings, invalid ranges/combinations and save failure rollback");
-    puts("PASS: old master CFG migration keeps the former active filters and saves independent switches");
-    puts("PASS: load key order independence, invalid group rollback and legacy key alias");
+    puts("PASS: previous RAW filter keys ignored, Histogram smoothing preserved across save and reload");
 }
 '''
 
@@ -407,7 +392,7 @@ def main():
     assert cc
     env = dict(os.environ)
     env["PATH"] = str(Path(cc).parent) + os.pathsep + env.get("PATH", "")
-    with tempfile.TemporaryDirectory(prefix="dns_cfg_") as name:
+    with tempfile.TemporaryDirectory(prefix="app_cfg_") as name:
         tmp = Path(name)
         (tmp / "hdal.h").write_text(runpy.run_path(str(ROOT / "tests/test_nuc_two_point.py"))["HDAL"], encoding="utf-8")
         path = ROOT / "Config/app_config.c"
@@ -424,7 +409,6 @@ def main():
         b = source.index('static APP_CONFIG_VALUES cfg_snapshot(', a)
         source = source[:a] + '''static void cfg_initialize_from_runtime(void) {
             if (g_app_config.initialized) return;
-            raw_temporal_denoise_get_params(&g_app_config.raw_temporal);
             agc_weighted_get_params(&g_app_config.weighted);
             agc_histogram_p1_p99_get_params(&g_app_config.histogram_p1_p99);
             g_app_config.initialized=1;
@@ -438,13 +422,17 @@ def main():
             cfg_apply_tdc_parameters(c);
             liveview_set_runtime_skip_frames(c->runtime_skip_frames);
             if (agc_histogram_p1_p99_set_params(&c->histogram_p1_p99)) return -1;
-            return raw_temporal_denoise_set_params(&c->raw_temporal);
+            return agc_weighted_set_params(&c->weighted);
         }
         ''' + source[b:]
-        # The UART menus are syntax checked separately; retain CFG I/O/update only.
+        # Exercise the actual Liveview UART menu and input parser.
         a = source.index('static int app_config_show_file(')
+        prompt = source.index('static int app_config_prompt_int(', a)
+        prompt_end = source.index('static int app_config_prompt_bool(', prompt)
+        menu = source.index('static int app_config_liveview_menu_run(', prompt_end)
+        menu_end = source.index('static int app_config_bpr_menu_run(', menu)
         b = source.index('static int app_config_save_impl(', a)
-        source = source[:a] + source[b:]
+        source = source[:a] + source[prompt:prompt_end] + source[menu:menu_end] + source[b:]
         source = re.sub(r'#include "([^"]+)"', lambda m:
                         '#include "' + (path.parent / m[1]).resolve().as_posix() + '"'
                         if (path.parent / m[1]).exists() else m[0], source)
@@ -454,13 +442,15 @@ def main():
         exe = tmp / "cfg.exe"
         subprocess.run([cc, "-std=c11", "-D__LINUX", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-Wno-unused-function", "-Wno-unused-variable", "-ffunction-sections",
-                        "-Wl,--gc-sections", "-I", str(tmp), str(unit), *RAW_DENOISE_SOURCES,
+                        "-Wl,--gc-sections", "-I", str(tmp), str(unit),
+                        str(ROOT / "Pipeline/menu_input.c"),
                         str(ROOT / "Enhancement/AGC/agc_histogram_p1_p99.c"),
                         str(ROOT / "Enhancement/AGC/agc_weighted.c"),
                         str(ROOT / "Config/config_file.c"),
                         str(ROOT / "Enhancement/AGC/agc_mode.c"), "-pthread", "-lm", "-o", str(exe)],
                        env=env, check=True)
-        subprocess.run([str(exe)], env=env, check=True)
+        # FPS 61 and Back, then FPS 60 and Back.
+        subprocess.run([str(exe)], input=b"1\n61\n0\n1\n60\n0\n", env=env, check=True)
 
 
 if __name__ == "__main__":

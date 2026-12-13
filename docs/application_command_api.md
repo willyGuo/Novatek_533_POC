@@ -13,7 +13,7 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 
 ## 設定參數
 
-下表 46 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 46 項及 Gamma、快門兩項 runtime-only 設定，共 48 項。
+下表 30 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 30 項及 Gamma、快門兩項 runtime-only 設定，共 32 項。
 
 | Module | Parameter | CFG key | apply |
 |---|---|---|---|
@@ -27,28 +27,13 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 | `weighted_mapping` | `gain_limit` | `agc_weighted_gain_limit` | `frame` |
 | `weighted_mapping` | `gain_limit_low` | `agc_weighted_gain_limit_low` | `frame` |
 | `weighted_mapping` | `gain_limit_high_span_dn` | `agc_weighted_gain_limit_high_span_dn` | `frame` |
-| `weighted_mapping` | `fast_optimize_enable` | `agc_weighted_fast_optimize_enable` | `frame` |
-| `weighted_mapping` | `fast_optimize_strength_percent` | `agc_weighted_fast_optimize_strength_percent` | `frame` |
-| `weighted_mapping` | `band_weight` | `agc_weighted_band_weight` | `frame` |
-| `weighted_mapping` | `band_low_percentile` | `agc_weighted_band_low_percentile` | `frame` |
-| `weighted_mapping` | `band_high_percentile` | `agc_weighted_band_high_percentile` | `frame` |
+| `weighted_mapping` | `lut_apply_mode` (0 CPU LUT, 1 ISP Tone Curve) | `agc_weighted_lut_apply_mode` | `frame` |
 | `percentile_linear` | `enable` | `agc_histogram_p1_p99_enable` | `frame` |
 | `percentile_linear` | `percentile_low` | `agc_histogram_p1_p99_percentile_low` | `frame` |
 | `percentile_linear` | `percentile_high` | `agc_histogram_p1_p99_percentile_high` | `frame` |
 | `percentile_linear` | `temporal_previous_percent` | `agc_histogram_p1_p99_temporal_previous_percent` | `frame` |
 | `percentile_linear` | `minimum_span_dn` | `agc_histogram_p1_p99_minimum_span_dn` | `frame` |
-| `spatial_mean` | `enable` | `raw_temporal_denoise_spatial_enable` | `frame` |
-| `spatial_mean` | `kernel_size` | `raw_temporal_denoise_spatial_kernel_size` | `frame` |
-| `temporal_basic` | `enable` | `raw_temporal_denoise_legacy_enable` | `frame` |
-| `temporal_basic` | `threshold_dn` | `raw_temporal_denoise_threshold_dn` | `frame` |
-| `temporal_basic` | `history_shift` | `raw_temporal_denoise_history_shift` | `frame` |
-| `temporal_basic` | `history_limit_dn` | `raw_temporal_denoise_legacy_history_limit_dn` | `frame` |
-| `temporal_motion` | `enable` | `raw_temporal_denoise_motion_protection_enable` | `frame` |
-| `temporal_motion` | `history_permille` | `raw_temporal_denoise_motion_history_permille` | `frame` |
-| `temporal_motion` | `strong_threshold_dn` | `raw_temporal_denoise_motion_strong_threshold_dn` | `frame` |
-| `temporal_motion` | `hysteresis_dn` | `raw_temporal_denoise_motion_hysteresis_dn` | `frame` |
-| `temporal_motion` | `hold_frames` | `raw_temporal_denoise_motion_hold_frames` | `frame` |
-| `temporal_motion` | `history_limit_dn` | `raw_temporal_denoise_motion_history_limit_dn` | `frame` |
+| `percentile_linear` | `lut_apply_mode` (0 CPU LUT, 1 ISP Tone Curve) | `agc_histogram_p1_p99_lut_apply_mode` | `frame` |
 | `bpr` | `enable` | `bpr_correction` | `immediate` |
 | `bpr` | `threshold` | `bpr_threshold` | `restart` |
 | `nuc` | `enable` | `nuc_correction` | `immediate` |
@@ -63,18 +48,14 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 | `tdc` | `sensor_reference_temperature_c` | `tdc_sensor_reference_temperature_c` | `immediate` |
 | `tdc` | `lens_reference_temperature_c` | `tdc_lens_reference_temperature_c` | `immediate` |
 
-Weighted Mapping 與 Percentile Linear 維持互斥。三種降噪可依既有設計組合。`spatial_mean kernel_size` 支援 3、5、9；Percentile Linear 預設 P1／P99，可調整百分位，`temporal_previous_percent` 平滑的是映射上下限。
+Weighted Mapping 與 Percentile Linear 維持互斥。Percentile Linear 預設 P1／P99，可調整百分位，`temporal_previous_percent` 平滑的是映射上下限。
 
 ```text
 GET weighted_mapping clip_limit
 SET weighted_mapping clip_limit 2.3
-SET weighted_mapping band_weight 1.5
-GET weighted_mapping band_weight
 SET percentile_linear percentile_low 1
 SET percentile_linear percentile_high 99
-SET spatial_mean kernel_size 5
-SET temporal_basic threshold_dn 12
-SET temporal_motion history_permille 900
+SET percentile_linear lut_apply_mode 1
 ```
 
 設定回覆保留 `key` 與字串 `value`，並提供 `module`、`parameter`、`apply`、`persistent`。Schema 另提供 `group`、`min`、`max`、`step`。目前生效方式包含 `frame`、`immediate`、`next_start` 和 `restart`。
@@ -128,16 +109,36 @@ SET 接受 `0x0000` 到 `0x03FF`，寫入後回讀驗證，並將 `sensor_gsk` �
 |---|---|
 | `GET system status` | 整體狀態與 firmware，包含目前 AGC 模式 |
 | `GET liveview status` | liveview、fps、liveview_mirror、pseudo_color_mode |
+| `GET liveview performance` | 讀取裝置端各階段的影格計數、JPEG 位元組數與處理耗時 |
+| `GET liveview tone_curve` | ISP API 讀回 Tone Curve 開關、模式、Y/V 混合及手動節點 |
 | `GET nuc status` | nuc_active、nuc_table_loaded、nuc_phase |
 | `GET tdc status` | tdc_active、sensor_active、lens_active、sensor_table_loaded、lens_table_loaded、interval_sec、sensor_reference_temperature_c、lens_reference_temperature_c、reference_update_pending |
 | `GET tdc diagnostic` | 10 點虛擬 TDC CPU 與 GFX 比對診斷 |
 | `GET ffc status` | ffc、ffc_ready、shutter_calibrating |
 | `GET raw status` | capture_busy、recording、saved、skipped、target、reason |
 
+### Liveview 效能
+
+開啟 UVC 預覽後，在 Toolkit 的 **Communication → Serial Terminal** 輸入 `GET liveview performance`。若要在切換功能時保留預覽，先雙擊 UVC 影像開啟獨立視窗。Toolkit 自動加入 request ID，Console 會顯示裝置回傳的 JSON。
+
+`GET liveview status` 中的 `fps` 是目前設定的目標幀率。評估實際輸出時，請比對 `GET liveview performance` 的 `elapsed_ms`、`captured`、`submitted`、`processed`、`queue_full`、`usb_done` 和 PC 端的 RX、Preview。各計數器與 `timing_us` 的定義見 [Liveview 效能量測](liveview_performance.md)。
+
+這項唯讀指令不接受額外參數，不會寫入 CFG。`LIST liveview commands` 和 `LIST system commands` 會列出它。若韌體無法產生完整回覆，會傳回 `PERFORMANCE_RESPONSE_FAILED`。
+
+### Tone Curve 讀回
+
+在 Toolkit Serial Terminal 輸入 `GET liveview tone_curve`。Toolkit 自動加入 request ID，線上指令例如 `@25 GET liveview tone_curve\r\n`。UART 可使用 **Liveview → 7. Read current Tone Curve**，兩者都透過 `vendor_isp_get_iq(IQT_ITEM_TONE_PARAM)` 讀回目前 SDK 設定。讀取期間與曲線更新、停止串流互斥，複製完成後即釋放鎖，再組合與傳送表格。
+
+回覆包含 `readback:"isp_api"`、`pipeline_id`、`agc`、`revision`、`enabled`、`mode`、`manual_lut_active`、`auto_select`、`input_scale`、`normalization_offset_dn`、`normalization_gain`、`input_yv_blend`、`manual_left` 及 `manual_right`。`revision` 是 APP 最近成功提交的 LUT 版本，為 64-bit 整數。`mode` 的 0 代表 Auto，1 代表 Manual。`manual_lut_active` 只在 Tone Curve 開啟且為 Manual 時為 true。APP 正在套用 AGC 手動曲線時 `input_scale` 為固定的 RAWALL 格式倍率 16，其餘狀態為 null。`normalization_offset_dn` 與 `normalization_gain` 是該 APP 結果配對的動態前級展開參數，計算 `u=clamp((RAW12-offset)*gain,0,4095)`，再以 `u*16` 寫入 RAWALL。沒有可用的 APP LUT 版本時，這兩欄分別為 0、1。
+
+`manual_left` 是 65 組 `[X,Y]`，X 為 0、32、…、2048。`manual_right` 是 17 組 `[X,Y]`，X 為 2048、2176、…、4096。`x_domain` 為 `normalized_raw12_before_x16`，X 使用展開後、乘以 16 前的 RAW12 座標，對應原始 RAW 約為 `offset+X/gain`。4096 是曲線端點，最後一個有效輸入座標是 4095。Y 為 0～4095。兩表共用 X=2048，合計 81 個不重複節點。`input_yv_blend` 是 9 個混合設定值，0 代表 Y，63 代表 V。
+
+這是 SDK 參數讀回，並非硬體暫存器或像素輸出量測。Tone Curve 關閉或處於 Auto 時，回覆中的手動表可能未被使用，不能視為當時的有效映射。讀取不修改 CFG、Gamma 或 ISP 設定。串流未啟動時回覆 `TONE_CURVE_LIVEVIEW_REQUIRED`，SDK 讀取失敗時回覆 `TONE_CURVE_READ_FAILED`。
+
 `tdc_active` 表示至少一個元件正在套用補償，`sensor_active` 與 `lens_active` 顯示各自的套用狀態。`SET tdc sensor_enable 0` 或 `SET tdc lens_enable 0` 各自關閉該元件，存檔後排程背景更新。後續溫度讀取失敗時沿用最近一次有效補償表。
 `SET tdc sensor_reference_temperature_c 26.5` 和 `SET tdc lens_reference_temperature_c 30.0` 分別保存兩個元件的參考溫度。在 TDC 啟用時，存檔成功後就要求背景重算，完成後於影格間切換。兩者的範圍皆為 −40.0 至 125.0°C，步進 0.1°C，預設 25.0°C。`GET tdc status` 回傳目前補償表使用的值，有有效表且已保存的值仍待套用時，`reference_update_pending` 為 `true`。
 
-`GET liveview fps` 讀取保存值，`GET liveview status` 回報現在套用的 FPS。保存值在 Liveview 重啟後生效。VCAP 固定以 60 FPS 設定擷取，`fps=30` 時 APP 在 RAW 運算前依擷取時間戳取樣到約 30 FPS。
+`SET liveview fps` 接受 1～60 的整數。`GET liveview fps` 讀取保存值，`GET liveview status` 回報現在套用的 FPS。保存值在 Liveview 重啟後生效。VCAP 固定以 60 FPS 設定擷取，`fps=30` 時 APP 在 RAW 運算前依擷取時間戳取樣到約 30 FPS。
 
 `SET liveview runtime_skip_frames 1` 表示每處理一張，略過下一張通過 FPS 取樣的影格。指令成功儲存設定後，APP 從下一張影格套用。以 60→30 FPS 為例，設 `1` 後 RAWALL 輸入約為 15 FPS，UVC 仍宣告 30 FPS。舊版在此設定下以 `3` 達到約 15 FPS，更新後請改為 `1`。
 
@@ -181,7 +182,7 @@ Liveview 啟動後，`GET tdc diagnostic` 回傳 `diagnostic:"tdc_math"`、`synt
 `pass` 同時檢查 CPU 漂移及補償量與預期相符，且 GFX 讀回值和推算 RAW 一致。
 Liveview 停止時回覆 `TDC_DIAGNOSTIC_LIVEVIEW_REQUIRED`。
 
-Snapshot stage 為 all／original／corrected／dns／agc；錄影 stage 為 original／corrected／dns／agc。NUC／BPR 的取樣、PC 計算、FILE 上傳及裝置提交確認流程維持不變。NUC 校正與檔案交易期間，依既有互斥規則拒絕不允許的操作；狀態、設定讀取與列舉可使用。溫度讀取不列入校正期間允許的查詢。
+Snapshot 和 Recording 支援 `original`、`corrected`、`agc`。Snapshot 另支援 `all`，會傳回所有可用階段。NUC／BPR 的取樣、PC 計算、FILE 上傳及裝置提交確認流程維持不變。NUC 校正與檔案交易期間，依既有互斥規則拒絕不允許的操作；狀態、設定讀取與列舉可使用。溫度讀取不列入校正期間允許的查詢。
 
 ## 列舉
 
@@ -218,8 +219,8 @@ FILE 指令仍需一般的非零 request ID。type 為 app_cfg／isp_cfg／dpc�
 
 Application 指令只有 GET／SET／EXEC／LIST 格式。舊版 GET key／SET key value、單獨的 LIST／HELP／STATUS，以及 GAMMA／SHUTTER／NUC／FFC／SNAPSHOT／RECORD／LIVEVIEW／FIRMWARE 入口均已移除，會回覆 `ok:false`。HELLO、FILE 及 ACK 為上節列出的特殊協定。
 
-- `Pipeline/command/application_command.c/.h` 提供 46 項設定對照、模組與 EXEC 註冊表，以及 Action／Module 解析。
+- `Pipeline/command/application_command.c/.h` 提供 30 項設定對照、模組與 EXEC 註冊表，以及 Action／Module 解析。
 - `Pipeline/command/virtual_com.c` 依解析結果直接呼叫 CFG、runtime、狀態、溫度、RAW、校正與 DFU 功能，不重建或重新解析舊指令字串。
 - PC 使用 API 2 指令，並讀取 HELLO 回覆的裝置能力。Framing v1 定義封包格式。
 
-主機驗證：`python -B tests/test_application_commands.py`、`python -B tests/test_virtual_com.py`、`python -B tests/test_raw_denoise_config.py`。SDK build、燒錄與實機 USB／溫度驗證需另外執行。
+主機驗證：`python -B tests/test_application_commands.py`、`python -B tests/test_virtual_com.py`、`python -B tests/test_app_config.py`。SDK build、燒錄與實機 USB／溫度驗證需另外執行。

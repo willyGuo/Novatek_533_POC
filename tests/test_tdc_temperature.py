@@ -27,8 +27,6 @@ static unsigned gsk_reads, gsk_writes, fail_gsk_write;
 static int fail_gsk_read;
 static int startup_gsk = -1;
 
-#define ATTO_640 0
-#define RESOLUTION_SET ATTO_640
 static int app_config_startup_gsk(void) { return startup_gsk; }
 
 /* Startup GSK implementation */
@@ -156,7 +154,10 @@ def main():
         liveview = (ROOT / "Pipeline/liveview.c").read_text(encoding="utf-8")
         startup = extract_function(liveview, "liveview_start_pipeline", "int")
         assert startup.index("ctx->cap_started = 1;") < startup.index("liveview_apply_startup_gsk();")
-        assert startup.index("liveview_apply_startup_gsk();") < startup.index("stream[0].cap_enter = 1;")
+        display = startup.index("pthread_create(&stream[0].proc_thread_id")
+        capture = startup.index("pthread_create(&stream[0].cap_thread_id")
+        assert startup.index("liveview_apply_startup_gsk();") < startup.index("uvc_output_start(")
+        assert startup.index("uvc_output_start(") < display < capture
         gsk = extract_function(liveview, "liveview_apply_startup_gsk", "void")
         unit.write_text(TEST.replace("/* Startup GSK implementation */", gsk), encoding="utf-8")
         sources = [ROOT / "Device/SensorTemp/sensor_temp.c", ROOT / "Driver/I2C/i2c.c"]

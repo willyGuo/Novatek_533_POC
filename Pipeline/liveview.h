@@ -11,14 +11,13 @@ void liveview_control_unlock(void);
 /* Call under the control lock after the upload is committed.
  * Returns 0 when loaded, 1 when stopped, or -1 on reload failure. */
 int liveview_reload_uploaded_table(int is_bpr);
-/* Remote RAW stages: -1 all (snapshot), 0 original, 1 corrected, 2 agc, 3 dns. */
+/* Remote RAW stages: -1 all (snapshot), 0 original, 1 corrected, 2 agc. */
 enum {
 	LIVEVIEW_RAW_START_OK = 0,
 	LIVEVIEW_RAW_START_INVALID = -1,
 	LIVEVIEW_RAW_START_UNAVAILABLE = -2,
 	LIVEVIEW_RAW_START_BUSY = -3,
 	LIVEVIEW_RAW_START_AGC_DISABLED = -4,
-	LIVEVIEW_RAW_START_DENOISE_DISABLED = -5,
 	LIVEVIEW_RAW_START_SHUTTER_CLOSED = -6,
 	LIVEVIEW_RAW_START_DPC_BYPASS_FAILED = -7,
 };
@@ -29,6 +28,19 @@ void liveview_remote_bpr_cancel(void);
 void liveview_remote_record_stop(void);
 int liveview_remote_capture_busy(void);
 int liveview_remote_status(char *out,size_t capacity);
+/* Read-only counters since the current pipeline start. */
+int liveview_format_performance(char *buffer, size_t size);
+/* SDK parameter readback, serialized with live frame curve updates and Stop. */
+typedef struct {
+    uint32_t pipeline_id;
+    uint64_t revision;
+    const char *agc;
+    unsigned enabled, mode, manual, auto_select;
+    unsigned normalization_offset_dn, normalization_gain;
+    uint16_t left[65], right[17];
+    uint8_t input_yv_blend[9];
+} LIVEVIEW_TONE_CURVE;
+const char *liveview_read_tone_curve(LIVEVIEW_TONE_CURVE *out);
 typedef enum {
 	LIVEVIEW_NUC_START, LIVEVIEW_NUC_LOW, LIVEVIEW_NUC_HIGH,
 	LIVEVIEW_NUC_FINISH_LOW, LIVEVIEW_NUC_FINISH_HIGH, LIVEVIEW_NUC_CANCEL
@@ -58,7 +70,8 @@ int liveview_read_gsk(uint16_t *value);
 int liveview_write_gsk(uint16_t value);
 int liveview_init(void);
 int liveview_start(void);
-void liveview_stop(void);
+/* Nonzero means cleanup is incomplete and Stop can be retried. */
+int liveview_stop(void);
 int liveview_restart(void);
 int liveview_is_running(void);
 int liveview_get_result(void);

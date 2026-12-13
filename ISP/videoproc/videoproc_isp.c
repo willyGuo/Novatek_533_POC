@@ -1,53 +1,18 @@
 #include "videoproc_isp.h"
+#include "../../Pipeline/menu.h"
 
-#include <limits.h>
 #include <stdio.h>
-#include <stdlib.h>
 
 #include "../../Config/app_config.h"
 #include "../../Enhancement/Gamma/gamma.h"
 #include "../../Pipeline/liveview.h"
 #include "../Pseudo/pseudo.h"
 
-#define MENU_OPTION_REFRESH (-2)
-
 typedef struct {
 
 	int liveview_mirror;
 	int pseudo_color_mode;
 } VIDEOPROC_ISP_SETTINGS;
-
-static int videoproc_isp_read_option(void)
-{
-	char buf[32];
-	char *end;
-	unsigned long value;
-
-	printf(">> ");
-	if (fgets(buf, sizeof(buf), stdin) == NULL) {
-		return -1;
-	}
-	if (buf[0] == 'q' || buf[0] == 'Q') {
-		return -1;
-	}
-
-	value = strtoul(buf, &end, 0);
-	if (end == buf) {
-		if (buf[0] != '\n' && buf[0] != '\r') {
-			printf("Invalid option\n");
-		}
-		return MENU_OPTION_REFRESH;
-	}
-	while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') {
-		end++;
-	}
-	if (*end != '\0' || value > INT_MAX) {
-		printf("Invalid option\n");
-		return MENU_OPTION_REFRESH;
-	}
-
-	return (int)value;
-}
 
 static int videoproc_isp_load_pending(VIDEOPROC_ISP_SETTINGS *pending)
 {
@@ -70,7 +35,7 @@ static int videoproc_isp_prompt_bool(const char *label, const char *key,
 
 	printf("%s (0: off, 1: on, pending CFG: %s)\n",
 	       label, current ? "on" : "off");
-	value = videoproc_isp_read_option();
+	value = menu_read_option();
 	if (value == -1 || value == MENU_OPTION_REFRESH) {
 		return 0;
 	}
@@ -90,7 +55,7 @@ static int videoproc_isp_prompt_pseudo_color(int current)
 	printf("0: Black/White, 1: White/Black, 2: Color (Jet), 3: Iron\n");
 	printf("Pseudo color mode (pending CFG: %s)\n",
 	       pseudo_mode_name(current));
-	value = videoproc_isp_read_option();
+	value = menu_read_option();
 	if (value == -1 || value == MENU_OPTION_REFRESH) {
 		return 0;
 	}
@@ -129,7 +94,7 @@ int videoproc_isp_menu_run(void)
 		       pseudo_mode_name(pseudo_get_mode()),
 		       pseudo_mode_name(pending.pseudo_color_mode));
 
-		option = videoproc_isp_read_option();
+		option = menu_read_option();
 		switch (option) {
 		case 1:
 			ret = gamma_menu_run();

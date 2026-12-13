@@ -68,10 +68,11 @@ def main():
         source = (ROOT / "Pipeline/liveview.c").read_text(encoding="utf-8")
         a = source.index('/* Call under g_manual_calibration_lock')
         b = source.index('static void raw_cpu_output_frame', a)
-        (tmp / "worker.inc").write_text(source[a:b], encoding="utf-8")
+        copy_start = source.index('static const uint16_t *raw_active_row(')
+        copy_end = source.index('static int snapshot_get_next_id(', copy_start)
+        (tmp / "worker.inc").write_text(source[copy_start:copy_end] + source[a:b], encoding="utf-8")
         controller = []
         for start, end in [
-            ('static void liveview_schedule_next_shutter_calibration', 'static HD_RESULT mem_init'),
             ('static void liveview_finish_ffc_test', 'static void liveview_set_ffc_test_worker_active'),
             ('static int liveview_prepare_shutter_interval', 'typedef struct {\n\tconst uint16_t *data;'),
             ('int liveview_set_ffc_enabled', 'int liveview_get_result'),
@@ -91,6 +92,7 @@ def main():
                         f'-DFFC_WORKER_SOURCE="{(tmp / "worker.inc").as_posix()}"',
                         f'-DFFC_CONTROL_SOURCE="{(tmp / "controls.inc").as_posix()}"',
                         str(ROOT / "tests/test_ffc_shading.c"), str(ROOT / "Config/config_file.c"),
+                        str(ROOT / "Pipeline/menu_input.c"),
                         "-pthread", "-o", str(exe)],
                        check=True, env=env)
         subprocess.run([str(exe)], check=True, env=env)

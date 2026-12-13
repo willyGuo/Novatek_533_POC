@@ -1,25 +1,35 @@
 #include "vpe_mirror.h"
 #include "vendor_vpe.h"
+#include "../../Pipeline/frame_lease.h"
 #include <stdio.h>
-#include <string.h>
 
 /* Device 0 remains RAWALL. Vendor VPE channel 0 is independent of RAW ISP id. */
 #define MIRROR_VPE_ID 0
-static HD_PATH_ID control, path;
-static HD_COMMON_MEM_VB_BLK output_block;
-static UINT32 output_size;
-static int vendor_ready, started, input_pending;
 
-int vpe_mirror_input_pending(void) { return input_pending; }
+typedef struct {
+ HD_COMMON_MEM_VB_BLK block;
+ FRAME_LEASE output;
+ int reserved;
+} VPE_MIRROR_SLOT;
+
+static HD_PATH_ID control, path;
+static VPE_MIRROR_SLOT output_slots[VPE_MIRROR_BUFFER_COUNT];
+static UINT32 output_size;
+static int vendor_ready, started, output_failed;
 
 HD_RESULT vpe_mirror_stop(void)
 {
  HD_RESULT ret;
  if (started) {
+  /* Liveview has already stopped JPEG. Retry any VPE descriptors still held. */
+  for (unsigned int i = 0; i < VPE_MIRROR_BUFFER_COUNT; ++i) {
+   ret = frame_lease_release(&output_slots[i].output, hd_videoproc_release_out_buf, path);
+   if (ret != HD_OK)
+    printf("VPE release during Stop failed=%d; closing path\n", ret);
+  }
   ret = hd_videoproc_stop(path);
   if (ret != HD_OK) return ret;
   started = 0;
-  input_pending = 0;
  }
  if (path) {
   ret = hd_videoproc_close(path);
@@ -36,11 +46,15 @@ HD_RESULT vpe_mirror_stop(void)
   if (ret != HD_OK) return ret;
   vendor_ready = 0;
  }
- if (output_block && output_block != HD_COMMON_MEM_VB_INVALID_BLK) {
-  ret = hd_common_mem_release_block(output_block);
-  if (ret != HD_OK) return ret;
-  output_block = 0;
+ for (unsigned int i = 0; i < VPE_MIRROR_BUFFER_COUNT; ++i) {
+  VPE_MIRROR_SLOT *slot = &output_slots[i];
+  if (slot->block) {
+   ret = hd_common_mem_release_block(slot->block);
+   if (ret != HD_OK) return ret;
+  }
+  *slot = (VPE_MIRROR_SLOT){0};
  }
+ output_failed = 0;
  return HD_OK;
 }
 
@@ -53,7 +67,9 @@ HD_RESULT vpe_mirror_start(UINT32 width, UINT32 height, UINT32 buffer_size)
  VPET_FLIP_ROT_PARAM flip = {0};
  HD_RESULT ret;
  const char *step = "vendor init";
- if (path || control || vendor_ready || output_block) return HD_ERR_NG;
+ if (path || control || vendor_ready) return HD_ERR_NG;
+ for (unsigned int i = 0; i < VPE_MIRROR_BUFFER_COUNT; ++i)
+  if (output_slots[i].block) return HD_ERR_NG;
  ret = vendor_vpe_init();
  if (ret != HD_OK) goto fail;
  vendor_ready = 1;
@@ -110,49 +126,77 @@ fail:
  return ret;
 }
 
-HD_RESULT vpe_mirror_process(HD_VIDEO_FRAME *input, HD_VIDEO_FRAME *output)
+HD_RESULT vpe_mirror_process(HD_VIDEO_FRAME *input, HD_VIDEO_FRAME **output,
+ int *separate_output)
 {
- HD_VIDEO_FRAME requested = {0};
- HD_RESULT ret, stop_ret;
- if (!started || input_pending || output_block) return HD_ERR_NG;
- output_block = hd_common_mem_get_block(HD_COMMON_MEM_COMMON_POOL, output_size, DDR_ID0);
- if (!output_block || output_block == HD_COMMON_MEM_VB_INVALID_BLK) {
-  output_block = 0;
-  return HD_ERR_NG;
+ HD_VIDEO_FRAME requested = {0}, completed = {0};
+ VPE_MIRROR_SLOT *slot = NULL;
+ HD_RESULT ret;
+
+ if (!started || output_failed) return HD_ERR_NG;
+ for (unsigned int i = 0; i < VPE_MIRROR_BUFFER_COUNT; ++i) {
+  if (output_slots[i].output.held) return HD_ERR_NG;
+  if (!slot && !output_slots[i].reserved) slot = &output_slots[i];
+ }
+ if (!slot) return HD_ERR_NG;
+
+ /* Keep both application references until Liveview Stop. */
+ if (!slot->block) {
+  HD_COMMON_MEM_VB_BLK block =
+   hd_common_mem_get_block(HD_COMMON_MEM_COMMON_POOL, output_size, DDR_ID0);
+  if (block == 0 || block == HD_COMMON_MEM_VB_INVALID_BLK) return HD_ERR_NG;
+  slot->block = block;
  }
  requested.sign = MAKEFOURCC('V','F','R','M');
- requested.blk = output_block;
+ requested.blk = slot->block;
  requested.reserved[0] = output_size;
+ slot->reserved = 1;
  ret = hd_videoproc_push_in_buf(path, input, &requested, 0);
- if (ret != HD_OK) {
-  hd_common_mem_release_block(output_block);
-  output_block = 0;
-  return ret;
+ if (ret != HD_OK) goto fail;
+
+ ret = frame_lease_pull(&slot->output, hd_videoproc_pull_out_buf, path, &completed, 1000);
+ if (ret != HD_OK) goto fail;
+
+ /* An outstanding JPEG must own a different block and planes. */
+ for (unsigned int i = 0; i < VPE_MIRROR_BUFFER_COUNT; ++i) {
+  const VPE_MIRROR_SLOT *other = &output_slots[i];
+  if (other == slot || !other->reserved) continue;
+  if (completed.blk == other->output.frame.blk ||
+      completed.phy_addr[0] == other->output.frame.phy_addr[0] ||
+      completed.phy_addr[1] == other->output.frame.phy_addr[1]) {
+   ret = HD_ERR_NG;
+   goto fail;
+  }
  }
- input_pending = 1;
- ret = hd_videoproc_pull_out_buf(path, output, 1000);
- if (ret == HD_OK) {
-  input_pending = 0;
-  return HD_OK;
+
+ *separate_output = completed.blk == slot->block && completed.blk != input->blk &&
+  completed.phy_addr[0] && completed.phy_addr[0] != input->phy_addr[0] &&
+  completed.phy_addr[1] && completed.phy_addr[1] != input->phy_addr[1];
+ if (*separate_output) {
+  /* The application reference pins the pixels for JPEG. Return the VPE
+   * descriptor now so the next mirror can use the same pull queue. */
+  ret = frame_lease_release(&slot->output, hd_videoproc_release_out_buf, path);
+  if (ret != HD_OK) goto fail;
  }
- /* Never return a still-in-use source buffer to RAWALL after a timeout. */
- stop_ret = hd_videoproc_stop(path);
- if (stop_ret == HD_OK) {
-  started = 0;
-  input_pending = 0;
- } else {
-  printf("VPE stop after pull error failed=%d; retaining source buffer\n", stop_ret);
- }
- printf("VPE mirror pull failed=%d; restart Liveview required\n", ret);
+ *output = &slot->output.frame;
+ return HD_OK;
+fail:
+ /* Stop keeps all reserved blocks, even if an error arrived after push. */
+ output_failed = 1;
  return ret;
 }
 
 HD_RESULT vpe_mirror_release(HD_VIDEO_FRAME *output)
 {
- HD_RESULT ret = hd_videoproc_release_out_buf(path, output);
- if (ret != HD_OK) return ret;
- /* Drop our reference; encoder references prevent premature pool reuse. */
- ret = hd_common_mem_release_block(output_block);
- if (ret == HD_OK) output_block = 0;
- return ret;
+ for (unsigned int i = 0; i < VPE_MIRROR_BUFFER_COUNT; ++i) {
+  VPE_MIRROR_SLOT *slot = &output_slots[i];
+  if (output != &slot->output.frame || !slot->reserved) continue;
+  HD_RESULT ret = frame_lease_release(&slot->output, hd_videoproc_release_out_buf, path);
+  if (ret == HD_OK)
+   slot->reserved = 0;
+  else
+   output_failed = 1;
+  return ret;
+ }
+ return HD_ERR_NG;
 }

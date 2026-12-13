@@ -19,7 +19,8 @@ typedef struct {
 } VCOM_APP_EXEC;
 typedef enum {
     VCOM_APP_INVALID, VCOM_APP_HELLO, VCOM_APP_FILE, VCOM_APP_CFG_GET, VCOM_APP_CFG_SET,
-    VCOM_APP_STATUS, VCOM_APP_TDC_DIAGNOSTIC, VCOM_APP_GAMMA_GET, VCOM_APP_GAMMA_SET,
+    VCOM_APP_STATUS, VCOM_APP_PERFORMANCE, VCOM_APP_TONE_CURVE, VCOM_APP_TDC_DIAGNOSTIC,
+    VCOM_APP_GAMMA_GET, VCOM_APP_GAMMA_SET,
     VCOM_APP_SHUTTER_GET, VCOM_APP_SHUTTER_SET,
     VCOM_APP_SENSOR_TEMPERATURE, VCOM_APP_LENS_TEMPERATURE,
     VCOM_APP_GSK_GET, VCOM_APP_GSK_SET,
@@ -31,7 +32,6 @@ typedef struct {
     const VCOM_APP_SETTING *setting;
     const char *module, *parameter, *value, *error;
     const VCOM_APP_EXEC *operation;
-    unsigned argument_count;
     char *arguments[3];
 } VCOM_APP_COMMAND;
 
@@ -41,7 +41,6 @@ extern const VCOM_APP_EXEC vcom_app_operations[];
 extern const size_t vcom_app_operation_count;
 extern const char *const vcom_app_modules[];
 extern const size_t vcom_app_module_count;
-int vcom_app_module_exists(const char *module);
 int parse_gsk_hex(const char *text, uint16_t *value);
 /* Mutates body; decoded token pointers remain valid while body exists. */
 void vcom_app_parse(char *body, VCOM_APP_COMMAND *command);

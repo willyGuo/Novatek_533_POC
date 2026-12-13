@@ -42,30 +42,3 @@ int command_receive_lines(COMMAND_STATE *state, const unsigned char *data,
 	}
 	return 0;
 }
-
-typedef struct {
-	COMMAND_SEND_CB send;
-	void *context;
-} ECHO_TARGET;
-
-static int echo_line(void *context, const char *line, size_t length)
-{
-	ECHO_TARGET *target = context;
-	unsigned char reply[COMMAND_LINE_MAX + sizeof(COMMAND_ECHO_PREFIX) + 1U];
-	const size_t prefix_length = sizeof(COMMAND_ECHO_PREFIX) - 1U;
-
-	memcpy(reply, COMMAND_ECHO_PREFIX, prefix_length);
-	memcpy(reply + prefix_length, line, length);
-	memcpy(reply + prefix_length + length, "\r\n", 2U);
-	return target->send(target->context, reply, prefix_length + length + 2U);
-}
-
-int command_receive(COMMAND_STATE *state, const unsigned char *data,
-	size_t size, COMMAND_SEND_CB send, void *context)
-{
-	ECHO_TARGET target = {send, context};
-
-	if (!send)
-		return -1;
-	return command_receive_lines(state, data, size, echo_line, &target);
-}

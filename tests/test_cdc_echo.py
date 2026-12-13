@@ -61,49 +61,49 @@ static int collect(void *ctx, const unsigned char *p, size_t n) {
     memcpy(output + used, p, n); used += n;
     return 0;
 }
+static int collect_line(void *ctx, const char *line, size_t length) {
+    int result = collect(ctx, (const unsigned char *)line, length);
+    return result ? result : collect(ctx, (const unsigned char *)"\r\n", 2);
+}
 static void parser_tests(void) {
     COMMAND_STATE s;
     const unsigned char input[] = "hello\r\nworld\r\n\r\ntest\r\n";
-    const char expected[] = COMMAND_ECHO_PREFIX "hello\r\n"
-        COMMAND_ECHO_PREFIX "world\r\n" COMMAND_ECHO_PREFIX "\r\n"
-        COMMAND_ECHO_PREFIX "test\r\n";
-    const size_t prefix_length = sizeof(COMMAND_ECHO_PREFIX)-1;
+    const char expected[] = "hello\r\nworld\r\n\r\ntest\r\n";
     unsigned char large[COMMAND_LINE_MAX + 1];
     /* Every possible two-chunk split, including the middle of CRLF. */
     for (size_t split = 0; split < sizeof(input); ++split) {
         used = 0; command_reset(&s);
-        assert(!command_receive(&s, input, split, collect, NULL));
-        assert(!command_receive(&s, input + split, sizeof(input)-1-split, collect, NULL));
+        assert(!command_receive_lines(&s, input, split, collect_line, NULL));
+        assert(!command_receive_lines(&s, input + split, sizeof(input)-1-split, collect_line, NULL));
         assert(used == sizeof(expected)-1 && !memcmp(output, expected, used));
     }
     command_reset(&s); used = 0;
     memset(large, 'x', sizeof(large));
-    assert(!command_receive(&s, large, COMMAND_LINE_MAX, collect, NULL));
+    assert(!command_receive_lines(&s, large, COMMAND_LINE_MAX, collect_line, NULL));
     assert(used == 0);
-    assert(!command_receive(&s, (const unsigned char *)"\r", 1, collect, NULL));
+    assert(!command_receive_lines(&s, (const unsigned char *)"\r", 1, collect_line, NULL));
     assert(used == 0);
-    assert(!command_receive(&s, (const unsigned char *)"\n", 1, collect, NULL));
-    assert(used == prefix_length + COMMAND_LINE_MAX + 2);
-    assert(!memcmp(output, COMMAND_ECHO_PREFIX, prefix_length));
-    assert(!memcmp(output + prefix_length, large, COMMAND_LINE_MAX));
+    assert(!command_receive_lines(&s, (const unsigned char *)"\n", 1, collect_line, NULL));
+    assert(used == COMMAND_LINE_MAX + 2);
+    assert(!memcmp(output, large, COMMAND_LINE_MAX));
     assert(output[used-2] == '\r' && output[used-1] == '\n');
     command_reset(&s); used = 0;
-    assert(!command_receive(&s, large, sizeof(large), collect, NULL));
-    assert(!command_receive(&s, (const unsigned char *)"\r\nok\r\n", 6, collect, NULL));
-    assert(used == prefix_length + 4 &&
-        !memcmp(output, COMMAND_ECHO_PREFIX "ok\r\n", used));
+    assert(!command_receive_lines(&s, large, sizeof(large), collect_line, NULL));
+    assert(!command_receive_lines(&s, (const unsigned char *)"\r\nok\r\n", 6, collect_line, NULL));
+    assert(used == 4 &&
+        !memcmp(output, "ok\r\n", used));
     command_reset(&s); used = 0;
     const unsigned char invalid[] = "bad\0tail\r\nonlyLF\n\r\nbare\rCR\r\nrepeated\r\r\nOK\r\n";
-    assert(!command_receive(&s, invalid, sizeof(invalid) - 1, collect, NULL));
-    assert(used == prefix_length + 4 &&
-        !memcmp(output, COMMAND_ECHO_PREFIX "OK\r\n", used));
+    assert(!command_receive_lines(&s, invalid, sizeof(invalid) - 1, collect_line, NULL));
+    assert(used == 4 &&
+        !memcmp(output, "OK\r\n", used));
     command_reset(&s); used = 0; send_fail = 1;
-    assert(command_receive(&s, (const unsigned char *)"fail\r\n", 6, collect, NULL) == -1);
+    assert(command_receive_lines(&s, (const unsigned char *)"fail\r\n", 6, collect_line, NULL) == -1);
     send_fail = 0;
-    assert(!command_receive(&s, (const unsigned char *)"next\r\n", 6, collect, NULL));
-    assert(used == prefix_length + 6 &&
-        !memcmp(output, COMMAND_ECHO_PREFIX "next\r\n", used));
-    puts("PASS: CRLF-only echo, fragmented line endings, malformed framing, NUL and overflow recovery");
+    assert(!command_receive_lines(&s, (const unsigned char *)"next\r\n", 6, collect_line, NULL));
+    assert(used == 6 &&
+        !memcmp(output, "next\r\n", used));
+    puts("PASS: CRLF line parsing, fragmented line endings, malformed framing, NUL and overflow recovery");
 }
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -162,11 +162,12 @@ void UVAC_AbortCdcRead(CDC_COM_ID id) {
     pthread_mutex_lock(&lock); aborted = 1;
     pthread_cond_broadcast(&cond); pthread_mutex_unlock(&lock);
 }
-static int driver_send(void *ctx, const unsigned char *p, size_t n) {
-    (void)ctx; return cdc_write(p, n);
+static int send_line(void *ctx, const char *line, size_t length) {
+    (void)ctx;
+    return cdc_write((const unsigned char *)line, length);
 }
 static int receive(void *ctx, const unsigned char *p, size_t n) {
-    return command_receive(ctx, p, n, driver_send, NULL);
+    return command_receive_lines(ctx, p, n, send_line, NULL);
 }
 static void driver_tests(void) {
     COMMAND_STATE s;
@@ -193,15 +194,14 @@ static void driver_tests(void) {
             if (!done) vos_util_delay_ms(1);
         }
         assert(done); assert(!cdc_stop()); assert(!cdc_stop());
-        const char expected[] = COMMAND_ECHO_PREFIX "hello\r\n"
-            COMMAND_ECHO_PREFIX "second\r\n";
+        const char expected[] = "hellosecond";
         assert(used == sizeof(expected)-1 && !memcmp(output, expected, used));
         assert(synced == 2 && flushed == 2);
         assert(cdc_write((const unsigned char *)"x", 1) == -1);
         assert(!cdc_release()); assert(!cdc_release());
         assert(!buffers[0] && !buffers[1]);
     }
-    puts("PASS: CDC allocation rollback, line coding, PA/cache path, threaded echo, abort/join and reopen");
+    puts("PASS: CDC allocation rollback, line coding, PA/cache path, threaded line I/O, abort/join and reopen");
 }
 int main(void) { parser_tests(); driver_tests(); return 0; }
 """

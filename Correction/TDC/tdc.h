@@ -12,12 +12,15 @@
 HD_RESULT init_thermal_TDC_mem(void);
 /* Build the initial table before RAW begins. Periodic updates use tdc_poll_update(). */
 HD_RESULT tdc_update_correction_table(void);
+/* Configured components or a settings change that still needs service. */
+int tdc_update_needed(void);
 /* Call between frames under the correction lock with a monotonic time in ms.
  * Returns 1 if a job was queued. */
 int tdc_poll_update(int request, UINT64 now_ms);
 /* Upload and reload must quiesce the worker before replacing coefficients. */
 void tdc_pause_updates(void);
 void tdc_resume_updates(void);
+/* With zero correction, out_frame aliases the input buffer and its lease. */
 HD_RESULT tdc_apply(HD_VIDEO_FRAME *in_frame,
 		    HD_VIDEO_FRAME *out_frame,
 		    UINTPTR out_pa,

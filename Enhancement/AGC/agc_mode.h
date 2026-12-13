@@ -4,7 +4,7 @@
 typedef enum {
 	AGC_MODE_OFF = 0,
 	AGC_MODE_HISTOGRAM_P1_P99_CPU,
-	AGC_MODE_WEIGHTED_CPU
+	AGC_MODE_WEIGHTED
 } AGC_MODE;
 
 void agc_mode_begin_session(void);

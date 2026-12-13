@@ -1,9 +1,9 @@
 #include "nuc.h"
+#include "../../Pipeline/menu.h"
 #include "nuc_files.h"
 
 #include <errno.h>
 #include <inttypes.h>
-#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,8 +22,6 @@
 #define NUC_TABLE_FILE_COUNT 2U
 #define NUC_TABLE_STAGE_SUFFIX ".new"
 #define NUC_TABLE_BACKUP_SUFFIX ".bak"
-#define MENU_OPTION_REFRESH (-2)
-
 
 typedef struct {
 	UINTPTR k_va;
@@ -38,6 +36,8 @@ typedef struct {
 	UINT32 active_height;
 	int enabled;
 	int table_loaded;
+	int b_plus_is_zero;
+	int b_minus_is_zero;
 	NUC_CAPTURE_RAW_CB capture_raw;
 	NUC_CALIBRATION_STATE_CB calibration_state;
 } NUC_CONTEXT;
@@ -77,39 +77,6 @@ static void nuc_sync_table_dir(const char *dir)
 #else
 	(void)dir;
 #endif
-}
-
-static int nuc_read_option(void)
-{
-	char buf[32];
-	char *end;
-	unsigned long value;
-
-	printf(">> ");
-	if (fgets(buf, sizeof(buf), stdin) == 0) {
-		return -1;
-	}
-
-	if (buf[0] == 'q' || buf[0] == 'Q') {
-		return -1;
-	}
-
-	value = strtoul(buf, &end, 0);
-	if (end == buf) {
-		if (buf[0] != '\n' && buf[0] != '\r') {
-			printf("Invalid option\n");
-		}
-		return MENU_OPTION_REFRESH;
-	}
-	while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') {
-		end++;
-	}
-	if (*end != '\0' || value > INT_MAX) {
-		printf("Invalid option\n");
-		return MENU_OPTION_REFRESH;
-	}
-
-	return (int)value;
 }
 
 static int nuc_read_file_to_mem_internal(const char *path, void *addr,
@@ -527,6 +494,8 @@ void nuc_bind_runtime(UINTPTR k_va, UINTPTR b_plus_va, UINTPTR b_minus_va, UINT3
 	g_nuc.b_plus_va = b_plus_va;
 	g_nuc.b_minus_va = b_minus_va;
 	g_nuc.table_size = table_size;
+	g_nuc.b_plus_is_zero = 0;
+	g_nuc.b_minus_is_zero = 0;
 	if (layout != NULL) {
 		g_nuc.raw_width = layout->raw_width;
 		g_nuc.raw_height = layout->raw_height;
@@ -573,11 +542,16 @@ static int nuc_write_pair(const UINT16 *k_table, const UINT16 *b_table)
 {
     __atomic_store_n(&g_nuc.table_loaded, 0, __ATOMIC_RELEASE);
     UINT32 count = g_nuc.table_size / sizeof(UINT16);
+    UINT16 plus_bits = 0, minus_bits = 0;
     for (UINT32 i = 0; i < count; ++i) {
         INT16 value = (INT16)b_table[i];
+        UINT16 plus = value > 0 ? (UINT16)value : 0;
+        UINT16 minus = value < 0 ? (UINT16)(-value) : 0;
         ((UINT8 *)g_nuc.k_va)[i] = (UINT8)k_table[i];
-        ((UINT16 *)g_nuc.b_plus_va)[i] = value > 0 ? (UINT16)value : 0;
-        ((UINT16 *)g_nuc.b_minus_va)[i] = value < 0 ? (UINT16)(-value) : 0;
+        ((UINT16 *)g_nuc.b_plus_va)[i] = plus;
+        ((UINT16 *)g_nuc.b_minus_va)[i] = minus;
+        plus_bits |= plus;
+        minus_bits |= minus;
     }
     if (hd_common_mem_flush_cache((void *)g_nuc.k_va, count) != HD_OK ||
         hd_common_mem_flush_cache((void *)g_nuc.b_plus_va, g_nuc.table_size) != HD_OK ||
@@ -585,6 +559,8 @@ static int nuc_write_pair(const UINT16 *k_table, const UINT16 *b_table)
         printf("NUC table cache sync failed\n");
         return -1;
     }
+    g_nuc.b_plus_is_zero = plus_bits == 0;
+    g_nuc.b_minus_is_zero = minus_bits == 0;
     return 0;
 }
 
@@ -814,7 +790,7 @@ int nuc_menu_run(void)
                nuc_table_is_loaded() ? "loaded" : "not loaded");
         printf("Tables: " NUC_DIR "/K.bin, B.bin\n");
         printf("Settings: CFG Setting -> NUC setting\n");
-        option = nuc_read_option();
+        option = menu_read_option();
         switch (option) {
         case 2: ret = nuc_reload_table_from_menu(); break;
         case 0:
@@ -823,6 +799,11 @@ int nuc_menu_run(void)
         default: printf("Invalid option\n"); break;
         }
     }
+}
+
+int nuc_has_negative_offset(void)
+{
+	return !g_nuc.b_minus_is_zero;
 }
 
 HD_RESULT nuc_apply(HD_VIDEO_FRAME *in_frame,
@@ -837,28 +818,25 @@ HD_RESULT nuc_apply(HD_VIDEO_FRAME *in_frame,
 		    UINT32 raw_width,
 		    UINT32 raw_height)
 {
-	VENDOR_GFX_GRPH_TRIGGER_PARAM param_minus = {0};
-	VENDOR_GFX_GRPH_TRIGGER_PARAM param_plus = {0};
 	VENDOR_GFX_GRPH_TRIGGER_PARAM param_mul = {0};
+	const int add_offset = !g_nuc.b_plus_is_zero;
+	const int subtract_offset = b_minus_pa && nuc_has_negative_offset();
 	HD_RESULT ret;
 
-	memcpy(out_frame, in_frame, sizeof(HD_VIDEO_FRAME));
-
-	// NUC apply: (K*x >> 7) + b = Kx + b
-	
-
-	// Once: Multiplication setting adjustment 
+	/* The NT533 driver's 8-bit multiply programs the Q7 shift register.
+	 * The following 16-bit multiply reuses it and overwrites the scratch
+	 * output, so programming the shift only needs one row. */
 	param_mul.command = VENDOR_GFX_GRPH_CMD_MULTIPLY_DIV;
 	param_mul.format = VENDOR_GFX_GRPH_FORMAT_8BITS;
 	param_mul.property[0].en = 1;
 	param_mul.property[0].id = VENDOR_GFX_GRPH_PROPERTY_ID_NORMAL;
-	param_mul.property[0].data.property = VENDOR_GFX_GRPH_MULT_PROPTY(FALSE, 0, 0, NUC_GAIN_SHIFT);			// NUC_GAIN_SHIFT
+	param_mul.property[0].data.property = VENDOR_GFX_GRPH_MULT_PROPTY(FALSE, 0, 0, NUC_GAIN_SHIFT);
 
 	param_mul.images[0].img_id = VENDOR_GFX_GRPH_IMG_ID_A;
 	param_mul.images[0].dram_addr = in_frame->phy_addr[0];
 	param_mul.images[0].lineoffset = raw_width * 2;
-	param_mul.images[0].width = raw_width * 2;
-	param_mul.images[0].height = raw_height;
+	param_mul.images[0].width = raw_width;
+	param_mul.images[0].height = 1;
 
 	param_mul.images[1].img_id = VENDOR_GFX_GRPH_IMG_ID_B;
 	param_mul.images[1].dram_addr = k_frame_pa;
@@ -870,90 +848,64 @@ HD_RESULT nuc_apply(HD_VIDEO_FRAME *in_frame,
 
 	ret = vendor_gfx_grph_trigger(0, &param_mul);
 	if (ret != HD_OK) {
-		printf("NUC minus frame fail=%d\n", ret);
+		printf("NUC gain shift setup failed=%d\n", ret);
+		return ret;
 	}
 
-	// K*()>>7
-	param_mul.command = VENDOR_GFX_GRPH_CMD_MULTIPLY_DIV;
+	/* Apply the Q7 gain across the full RAW frame. */
 	param_mul.format = VENDOR_GFX_GRPH_FORMAT_16BITS;
-	param_mul.property[0].en = 1;
-	param_mul.property[0].id = VENDOR_GFX_GRPH_PROPERTY_ID_NORMAL;
-	param_mul.property[0].data.property = VENDOR_GFX_GRPH_MULT_PROPTY(FALSE, 0, 0, NUC_GAIN_SHIFT);			// NUC_GAIN_SHIFT has no effect.
-
-	param_mul.images[0].img_id = VENDOR_GFX_GRPH_IMG_ID_A;
-	param_mul.images[0].dram_addr = in_frame->phy_addr[0];
-	param_mul.images[0].lineoffset = raw_width * 2;
 	param_mul.images[0].width = raw_width * 2;
 	param_mul.images[0].height = raw_height;
-
-	param_mul.images[1].img_id = VENDOR_GFX_GRPH_IMG_ID_B;
-	param_mul.images[1].dram_addr = k_frame_pa;
-	param_mul.images[1].lineoffset = raw_width;
-
-	param_mul.images[2].img_id = VENDOR_GFX_GRPH_IMG_ID_C;
-	param_mul.images[2].dram_addr = nuc_minus_pa;
-	param_mul.images[2].lineoffset = raw_width * 2;
+	if (!add_offset && !subtract_offset)
+		param_mul.images[2].dram_addr = out_pa;
 
 	ret = vendor_gfx_grph_trigger(0, &param_mul);
 	if (ret != HD_OK) {
-		printf("NUC minus frame fail=%d\n", ret);
+		printf("NUC gain failed=%d\n", ret);
+		return ret;
 	}
 
-	// (x-b)
-	param_minus.command = VENDOR_GFX_GRPH_CMD_MINUS_SHF;
-	param_minus.format = VENDOR_GFX_GRPH_FORMAT_16BITS;
-	param_minus.property[0].en = 1;
-	param_minus.property[0].id = VENDOR_GFX_GRPH_PROPERTY_ID_NORMAL;
-	param_minus.property[0].data.property = 0;
+	if (subtract_offset || add_offset) {
+		VENDOR_GFX_GRPH_TRIGGER_PARAM offset = {0};
+		offset.format = VENDOR_GFX_GRPH_FORMAT_16BITS;
+		offset.property[0].en = 1;
+		offset.property[0].id = VENDOR_GFX_GRPH_PROPERTY_ID_NORMAL;
+		offset.images[0].img_id = VENDOR_GFX_GRPH_IMG_ID_A;
+		offset.images[0].dram_addr = nuc_minus_pa;
+		offset.images[0].lineoffset = raw_width * 2;
+		offset.images[0].width = raw_width * 2;
+		offset.images[0].height = raw_height;
+		offset.images[1].img_id = VENDOR_GFX_GRPH_IMG_ID_B;
+		offset.images[1].lineoffset = raw_width * 2;
+		offset.images[2].img_id = VENDOR_GFX_GRPH_IMG_ID_C;
+		offset.images[2].lineoffset = raw_width * 2;
 
-	param_minus.images[0].img_id = VENDOR_GFX_GRPH_IMG_ID_A;
-	param_minus.images[0].dram_addr = nuc_minus_pa;
-	param_minus.images[0].lineoffset = raw_width * 2;
-	param_minus.images[0].width = raw_width * 2;
-	param_minus.images[0].height = raw_height;
-
-	param_minus.images[1].img_id = VENDOR_GFX_GRPH_IMG_ID_B;
-	param_minus.images[1].dram_addr = b_minus_pa;
-	param_minus.images[1].lineoffset = raw_width * 2;
-
-	param_minus.images[2].img_id = VENDOR_GFX_GRPH_IMG_ID_C;
-	param_minus.images[2].dram_addr = nuc_plus_pa;
-	param_minus.images[2].lineoffset = raw_width * 2;
-
-	ret = vendor_gfx_grph_trigger(0, &param_minus);
-	if (ret != HD_OK) {
-		printf("NUC minus frame fail=%d\n", ret);
+		if (subtract_offset) {
+			offset.command = VENDOR_GFX_GRPH_CMD_MINUS_SHF;
+			offset.images[1].dram_addr = b_minus_pa;
+			offset.images[2].dram_addr = add_offset ? nuc_plus_pa : out_pa;
+			ret = vendor_gfx_grph_trigger(0, &offset);
+			if (ret != HD_OK) {
+				printf("NUC negative offset failed=%d\n", ret);
+				return ret;
+			}
+		}
+		if (add_offset) {
+			offset.command = VENDOR_GFX_GRPH_CMD_PLUS_SHF;
+			offset.images[0].dram_addr = subtract_offset ? nuc_plus_pa : nuc_minus_pa;
+			offset.images[1].dram_addr = b_plus_pa;
+			offset.images[2].dram_addr = out_pa;
+			ret = vendor_gfx_grph_trigger(0, &offset);
+			if (ret != HD_OK) {
+				printf("NUC positive offset failed=%d\n", ret);
+				return ret;
+			}
+		}
 	}
 
-	// (x+b)
-	param_plus.command = VENDOR_GFX_GRPH_CMD_PLUS_SHF;
-	param_plus.format = VENDOR_GFX_GRPH_FORMAT_16BITS;
-	param_plus.property[0].en = 1;
-	param_plus.property[0].id = VENDOR_GFX_GRPH_PROPERTY_ID_NORMAL;
-	param_plus.property[0].data.property = 0;
-
-	param_plus.images[0].img_id = VENDOR_GFX_GRPH_IMG_ID_A;
-	param_plus.images[0].dram_addr = nuc_plus_pa;
-	param_plus.images[0].lineoffset = raw_width * 2;
-	param_plus.images[0].width = raw_width * 2;
-	param_plus.images[0].height = raw_height;
-
-	param_plus.images[1].img_id = VENDOR_GFX_GRPH_IMG_ID_B;
-	param_plus.images[1].dram_addr = b_plus_pa;
-	param_plus.images[1].lineoffset = raw_width * 2;
-
-	param_plus.images[2].img_id = VENDOR_GFX_GRPH_IMG_ID_C;
-	param_plus.images[2].dram_addr = out_pa;
-	param_plus.images[2].lineoffset = raw_width * 2;
-
-
-	ret = vendor_gfx_grph_trigger(0, &param_plus);
-	if (ret != HD_OK) {
-		printf("vendor_gfx_grph_trigger fail=%d\n", ret);
-	}
-
+	*out_frame = *in_frame;
 	out_frame->phy_addr[0] = out_pa;
 	out_frame->blk = out_blk;
 
-	return ret;
+	return HD_OK;
 }

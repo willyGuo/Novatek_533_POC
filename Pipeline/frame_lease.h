@@ -2,15 +2,11 @@
 #define FRAME_LEASE_H
 
 #include "hdal.h"
-#include "frame_diagnostics.h"
-#include <stdio.h>
-#include <string.h>
 
 /* One owner thread while running; Stop may retry only after joining it. */
 typedef struct {
     HD_VIDEO_FRAME frame;
     int held;
-    unsigned long long pulled, released, release_errors;
 } FRAME_LEASE;
 
 typedef HD_RESULT (*FRAME_PULL_FN)(HD_PATH_ID, HD_VIDEO_FRAME *, INT32);
@@ -25,7 +21,6 @@ static inline HD_RESULT frame_lease_pull(FRAME_LEASE *lease,
     if (ret == HD_OK) {
         lease->frame = *frame;
         lease->held = 1;
-        lease->pulled++;
     }
     return ret;
 }
@@ -39,18 +34,7 @@ static inline HD_RESULT frame_lease_release(FRAME_LEASE *lease,
     /* Keep the original even if an unsuccessful SDK call modifies its input. */
     descriptor = lease->frame;
     ret = release(path, &descriptor);
-    if (ret == HD_OK) {
-        lease->held = 0;
-        lease->released++;
-    } else {
-        lease->release_errors++;
-    }
+    if (ret == HD_OK) lease->held = 0;
     return ret;
-}
-
-static inline void frame_lease_report(const char *name, const FRAME_LEASE *lease)
-{
-    printf("%s ownership: pull=%llu release=%llu held=%d release_error=%llu\n",
-        name, lease->pulled, lease->released, lease->held, lease->release_errors);
 }
 #endif

@@ -129,17 +129,14 @@ Liveview 啟動期間由 `Pipeline/liveview.c` 負責：
 Thermal menu
 1. Liveview
 2. CFG Setting
-1. Liveview setting
-2. BPR setting
-3. NUC setting
-4. FFC setting
-5. TDC setting
-6. AGC setting
-7. ISP setting
-8. RAW Preprocessing
-9. Show current tiffany_thermal.cfg
-10. Generate tiffany_thermal.cfg
-0. Back
+3. BPR
+4. NUC
+5. FFC
+6. TDC
+7. AGC
+8. ISP
+9. Lynred GSK
+q. Quit
 ```
 
 在任一選單的 `>>` 提示直接按 Enter，不會返回上一層或結束程式；使用 `fgets()` 的選單會重畫目前選單，BPR 選單則維持等待輸入。輸入非法字串時會顯示 `Invalid option` 並留在原選單；子選單明確輸入 `0` 或 `q` 才返回上一層，最外層輸入 `q` 才結束程式。
@@ -157,7 +154,7 @@ Liveview menu
 3. Shutter control
 4. Snapshot RAW
 5. Recording RAW
-6. Show current YUV statistics
+7. Read current Tone Curve
 0. Back
 ```
 
@@ -178,9 +175,11 @@ Shutter control
 
 FPS、startup skip 與 runtime skip 可在 `CFG Setting -> Liveview setting` 設定。啟用 `runtime_skip_frames` 後，每成功送入一張影像到 VideoProc，APP 會在下一輪略過指定張數的候選影格。`0` 表示保留所有通過 FPS 取樣的影格，`1` 表示再每兩張取一張。
 
-VCAP 固定以 60 FPS 設定擷取。設定 `fps=30` 並重啟 Liveview 後，APP 依擷取時間戳在 NUC、降噪與 AGC 前取樣到約 30 FPS，其餘影格立即歸還 VCAP。設定 `fps=60` 時全速處理，UVC 使用對應的幀率。實際預覽幀率取決於擷取與後段處理速度。
+CFG、UART 與 Virtual COM 的 `fps` 範圍均為 1～60。VCAP 固定以 60 FPS 設定擷取。設定 `fps=30` 並重啟 Liveview 後，APP 依擷取時間戳在 TDC、NUC、FFC 與 AGC 前取樣到約 30 FPS，其餘影格立即歸還 VCAP。設定 `fps=60` 時全速處理，UVC 使用對應的幀率。實際預覽幀率取決於擷取與後段處理速度。
 
-在 Sensor 60 FPS、APP 取樣 30 FPS 的模式下，設定 `runtime_skip_frames=1` 可將處理幀率降到約 15 FPS。若先前以 `3` 達到約 15 FPS，更新後請改成 `1`。在 CFG 選單或 Virtual COM 單獨寫入此項並成功存檔後，APP 從下一張影格採用新值，UVC 仍宣告 30 FPS。使用 `RAW_STAGE_TIMING=1` 時，UART 的 `pace_skip` 和 `runtime_skip` 分別顯示兩處略過的幀數。
+在 Sensor 60 FPS、APP 取樣 30 FPS 的模式下，設定 `runtime_skip_frames=1` 可將處理幀率降到約 15 FPS。若先前以 `3` 達到約 15 FPS，更新後請改成 `1`。在 CFG 選單或 Virtual COM 單獨寫入此項並成功存檔後，APP 從下一張影格採用新值，UVC 仍宣告 30 FPS。
+
+在 Toolkit 的 Serial Terminal 間隔約 10 秒輸入兩次 `GET liveview performance`，可比較 VCAP、RAW、ISP、JPEG、USB 各階段的幀率。量測時保持 UVC 預覽開啟。詳見 [Liveview 效能量測](docs/liveview_performance.md)。
 
 自動 FFC 校正期間，`Shutter open` 與 `Shutter close` 指令會立即被拒絕。
 
@@ -189,22 +188,12 @@ VCAP 固定以 60 FPS 設定擷取。設定 `fps=30` 並重啟 Liveview 後，AP
 有效影像區為 `640x480`，little-endian UINT16，每檔 `614400 bytes`，保留 16-bit container，沒有額外 shift 或壓成 8-bit：
 
 - Original：`snapshot_NNNN_input_raw16_640x480.raw`，校正前的 VCAP RAW。
-- Corrected：`snapshot_NNNN_corrected_raw16_640x480.raw`，TDC／NUC／FFC 之後、降噪之前；校正全部關閉時等於 Original。
-- DNS：`snapshot_NNNN_post_denoise_raw16_640x480.raw`，降噪後、AGC 前。至少啟用一種 RAW 降噪且處理成功即可擷取。
-- AGC：`snapshot_NNNN_agc_output_raw16_640x480.raw`，需要 Histogram 或 Weighted CPU AGC。
+- Corrected：`snapshot_NNNN_corrected_raw16_640x480.raw`，經過已啟用的 TDC／NUC／FFC，保留 AGC 前的 UINT16 數值。三項皆關閉時等於 Original。
+- AGC：`snapshot_NNNN_agc_output_raw16_640x480.raw`，需要 Histogram 或 Weighted Mapping，由 CPU 產生 RAW12。
 
 快照可選單一階段或所有可用階段；錄影選一個階段與目標張數。PC 每個 session 會在 `Thermal_RAW_Results/virtual_com/<timestamp>/` 建立資料夾，包含 RAW、`manifest.json` 與 `frames.jsonl`。Toolkit 會更新 **Open Last Result Folder**。
 
 RAW worker 只在釋放來源 frame 前複製到固定 RAM buffer；USB 傳輸與 PC 磁碟寫入在背景進行。忙碌時跳過影格，不承諾每張或固定 FPS。每張通過長度、sequence、CRC 並由 PC 完成存檔回 ACK 後才增加 saved。Stop 會完成正在傳送的一張；斷線、PC 拒收、逾時或所選階段不可用則停止，不回退成 SoC 存檔。詳細指令與封包格式見 [Virtual COM 協定](docs/virtual_com_protocol.md)。
-
-RAW Statistics（包含開機第一張 RAW 的統計）已移除。YUV Statistics 保留，使用主路 OUT_0，在 VPE 鏡像與偽彩前讀取影像；手動統計與存檔可能暫時增加顯示延遲。
-
-`Show current YUV statistics` 會對下一張 VideoProc OUT_0 的 Y plane 顯示 min／max／mean、P1／P50／P99、unique value 數量、Y=0／Y=255 的 pixel 數量與比例，以及可能被 limited-range 顯示截斷的 Y<=16／Y>=235 比例，並在 `/mnt/userdata/` 保存：
-
-- `display_diag_NNNN_videoproc_y8_640x512.raw`：VideoProc 後、JPEG 前的 8-bit Y plane，固定為 `640 * 512 = 327680 bytes`
-- `display_diag_NNNN_uvc_mjpeg_640x512.jpg`：UVC encoder 產生、送往 USB 前的單張 MJPEG bitstream；檔案大小依影像內容而變動
-
-兩個檔案共用相同的 `NNNN` 診斷編號且不覆蓋既有檔案。OUT1 YUV 與 OUT0 encoder 由不同執行緒取得，因此是同一次請求附近的 frame，不保證為硬體鎖定的相同 timestamp。
 
 即時 RAW pipeline：
 
@@ -212,14 +201,13 @@ RAW Statistics（包含開機第一張 RAW 的統計）已移除。YUV Statistic
 VCAP RAW (Original)
   -> optional TDC -> optional NUC -> optional FFC
   -> Corrected RAW
-  -> optional CPU spatial / temporal denoise
-  -> DNS RAW (when denoise is enabled)
-  -> optional Histogram / Weighted AGC
-  -> AGC output RAW
-  -> existing display scaling -> VideoProc -> VideoOut
+  -> AGC Off (GFX x16) / CPU LUT / ISP Tone Curve
+  -> VideoProc RAWCAP
+     -> UVC inactive: release YUV
+     -> UVC active: optional VPE Mirror -> optional Pseudo Color -> JPEG -> UVC
 ```
 
-校正取樣始終使用前降噪前的 VCAP RAW。RAW worker 在釋放 VCAP frame 前複製快照／錄影資料，DNS 使用獨立 HDAL buffer；停止 worker 後再釋放降噪歷史與 buffer。
+Corrected RAW 直接作為 AGC 或顯示縮放的輸入。RAW worker 在運算前先為錄影預留傳輸緩衝區。上一張仍在傳送時，這一張只處理預覽並增加 `skipped`，省去額外的 AGC output RAW12 寫入。預留後若停止錄影或影格處理失敗，會取消預留。已送出的檔案仍等 PC 回 ACK 才計入 `saved`。
 
 ## CFG Setting 選單
 
@@ -234,22 +222,20 @@ CFG Setting
 5. TDC setting
 6. AGC setting
 7. ISP setting
-8. RAW Preprocessing
-9. Show current tiffany_thermal.cfg
-10. Generate tiffany_thermal.cfg
+8. Show current tiffany_thermal.cfg
+9. Generate tiffany_thermal.cfg
 0. Back
 ```
 
-所有手動調整的持久化參數都集中在這裡。目前應用 CFG 路徑為 `/mnt/userdata/tiffany_thermal.cfg`。RAW 前降噪參數保存後於下一張 frame 套用；其他項目依各選單提示即時套用或需要 Liveview Restart。所有 on/off 項目都會再要求明確輸入 `0: off` 或 `1: on`，不會直接反轉目前設定。
+所有手動調整的持久化參數都集中在這裡。目前應用 CFG 路徑為 `/mnt/userdata/tiffany_thermal.cfg`。各項設定依選單提示即時套用或在 Liveview Restart 後生效。舊版 CFG 中未識別的欄位會略過，下次儲存時只寫入目前支援的項目。所有 on/off 項目都會再要求明確輸入 `0: off` 或 `1: on`，不會直接反轉目前設定。
 
 - `Liveview setting` 提供 FPS、startup skip frames 和 runtime skip frames。
 - `BPR setting` 提供 BPR 開關與 Bright/Dark 校正門檻。
 - `Shutter / FFC setting` 提供 FFC 開關、週期性 FFC 間隔與關快門等待時間。
 - `NUC setting`：固定兩點 NUC enable；開關會立即套用。
 - `TDC setting` 提供 Sensor 和 Lens 各自的補償開關與參考溫度，以及共用的更新間隔。
-- `AGC setting`：Histogram P1/P99 CPU AGC（選項 1）、Weighted Mapping CPU AGC（選項 2）與 Disable all AGC（選項 3）；兩種 AGC 互斥。
+- `AGC setting` 提供 Histogram P1/P99（選項 1）、Weighted Mapping（選項 2）與 Disable all AGC（選項 3）。兩種 AGC 互斥。
 - `ISP setting`：Gamma、Horizontal mirror 與 Pseudo color。
-- `RAW Preprocessing`：CPU 空間／時間前降噪，參數可即時套用並保存 CFG。
 - `Show current tiffany_thermal.cfg`：直接顯示 SD 卡上的完整 cfg。
 - `Generate tiffany_thermal.cfg`：將 pending CFG 寫入設定檔。
 
@@ -306,7 +292,8 @@ agc_histogram_p1_p99_enable=0
 | `tdc_interval_sec` | TDC 更新間隔 |
 | `tdc_sensor_reference_temperature_c` | Sensor 參考溫度，預設 25.0°C，範圍 −40.0 至 125.0°C，步進 0.1°C，存檔後在背景更新補償表 |
 | `tdc_lens_reference_temperature_c` | Lens 參考溫度，預設 25.0°C，範圍 −40.0 至 125.0°C，步進 0.1°C，存檔後在背景更新補償表 |
-| `agc_histogram_p1_p99_enable` | Histogram P1/P99 CPU AGC on/off |
+| `agc_histogram_p1_p99_enable` | Histogram P1/P99 on/off |
+| `agc_histogram_p1_p99_lut_apply_mode` | 0 CPU LUT／1 ISP Tone Curve |
 如果檔案不存在，程式會建立預設 CFG。各項設定依選單或 Device Settings 顯示的時機套用。
 
 ## BPR／DPC
@@ -333,7 +320,7 @@ BPR menu
 功能說明：
 
 - `Bright/Dark BPR calibration`：依序取得 bright 與 dark calibration RAW，產生並保存 `dpc_table.bin`。
-- `Reload BPR table`：從 SD 卡重新讀取 DPC table，直接套用到 ISP。
+- `Reload BPR table` 從 `/mnt/userdata/thermal_op/dpc_table.bin` 載入 DPC 表，保留原開關狀態。載入時驗證 ISP 讀回的完整表格與開關，失敗時嘗試回復原表及開關並再次讀回。如果回復也失敗，會記錄 ISP 狀態無法確認。
 - `BPR debug on/off`：控制 DPC library log 與 `/mnt/userdata/` RAW dump。
 
 BPR 開關與 Bright/Dark 校正門檻位於 `CFG Setting -> BPR setting`。
@@ -360,7 +347,9 @@ Calculate two-point K/B in Toolkit -> Serial Terminal -> Calibrate NUC
 /mnt/userdata/thermal_op/B.bin
 ```
 
-每份 table 對應 640x480 個 pixel，檔案大小各為 614400 bytes。K 檔使用 UINT16 儲存 Q7 係數（128 代表 1 倍）；載入時驗證每個 K 必須在 1..255，再轉為現有 GFX 所需 UINT8 table。B 檔使用 INT16 的加法 offset，以 UINT16 位元形式儲存。
+每份 table 對應 640x480 個 pixel，檔案大小各為 614400 bytes。K 檔使用 UINT16 儲存 Q7 係數（128 代表 1 倍）；載入時驗證每個 K 必須在 1..255，再轉為現有 GFX 所需 UINT8 table。B 檔使用 INT16 的加法 offset，以 UINT16 位元形式儲存。GFX 先以一列 8-bit 乘法設定 Q7 位移，再以 16-bit 乘法處理整張影格，單獨執行 NUC 時依序套用負、正偏移。
+
+串流同時使用 NUC 與有效 FFC 時，若 NUC 負偏移與 FFC 的減法表皆有非零值，GFX 可先套用 NUC 正偏移，接著一次減去兩張減法表的逐點和，最後套用 FFC 加法。NUC 正負偏移在同一像素互斥，兩個減數相加最大為 65535。兩次減法之間的下限飽和等價，最後的加法仍在飽和之後。合併表使用既有緩衝區，初次建立或換表時需一次 GFX 加法，後續每幀少一次全幅讀寫。校正取樣仍使用完整 NUC 輸出。
 
 ```text
 stored_K[i] = round((high_mean - low_mean) * 128 / (high[i] - low[i]))
@@ -389,11 +378,11 @@ Toolkit 對各溫點的 RAW 與溫度取平均，再以所選元件的實測溫�
 | Lens | `/mnt/userdata/thermal_op/LC_value.bin` | 640×480 little-endian float32，1,228,800 bytes |
 
 Toolkit 自動上傳產生的表。Liveview 運行中，SoC 只會套用已啟用且有有效表的元件。兩者都符合時，會將 Sensor 與 Lens 的補償相加。兩個開關都關閉時，RAW 跳過 TDC。
-Liveview 啟動時先準備第一張補償表。之後每隔 `tdc_interval_sec`，由低優先權的背景 thread 讀溫並計算新表。計算期間 GFX 繼續使用上一張有效表。新表完成後，RAW worker 在影格間切換，再由 GFX 套用補償並將 RAW 交給 NUC。讀溫或快取同步失敗時沿用原表。
+Liveview 啟動時先準備第一張補償表。之後每隔 `tdc_interval_sec`，由低優先權的背景 thread 讀溫並計算新表。計算期間 GFX 繼續使用上一張有效表。新表完成後，RAW worker 在影格間切換。每幀只執行補償表有非零值的 GFX 減法或加法，補償量全零時直接將原 RAW 交給下一級。讀溫或快取同步失敗時沿用原表。
 
 在 Toolkit 的 **Serial Terminal → Device Settings → TDC** 或 UART 的 **TDC setting** 分別調整 Sensor 和 Lens 的參考溫度。當 TDC 啟用時，存檔會立即排程背景重算。影像沿用上一張有效表直到新表完成。`GET tdc status` 顯示補償表的參考溫度及是否等待更新。SoC 各自用實測溫度減去該元件的參考溫度，再和現有係數表計算補償。載入舊 CFG 時，缺少的欄位會先沿用舊共用值，沒有共用值時則使用 25.0°C。
 
-同一選單可切換 **Sensor TDC** 和 **Lens TDC**。新的開關狀態於背景更新後在影格間套用，TDC 更新只讀取已啟用元件的溫度。設定變更遇到讀溫或 cache 同步失敗時，先沿用上一張有效表，並在背景重試，兩次排程至少間隔 1 秒。舊 CFG 內的 `tdc_correction` 會成為缺少個別開關的元件預設值。
+同一選單可切換 **Sensor TDC** 和 **Lens TDC**。新的開關狀態於背景更新後在影格間套用，TDC 更新只讀取已啟用元件的溫度。設定變更遇到讀溫或 cache 同步失敗時，先沿用上一張有效表，並在背景重試，兩次排程至少間隔 1 秒。舊 CFG 內的 `tdc_correction` 會成為缺少個別開關的元件預設值。兩路 TDC 都關閉且設定已套用後，RAW worker 跳過 TDC 排程的時鐘讀取與取鎖。
 
 UART 的 TDC 選單提供 **Calibrate TDC (Toolkit)** 操作指引、**Reload TDC tables** 與個別溫度讀取。
 Liveview 啟動後，UART 選 `5. Run TDC GFX Diagnostic`，或由 Virtual COM 執行 `GET tdc diagnostic`。
@@ -401,7 +390,7 @@ Liveview 啟動後，UART 選 `5. Run TDC GFX Diagnostic`，或由 Virtual COM �
 表格並列推算值 `Pred RAW` 和從輸出緩衝區實際讀回的 `GFX RAW`，兩者相等且 CPU 檢查一致時顯示 `PASS`。
 Toolkit 的 **Serial Terminal → Sensor & Lens** 也可透過 `GET sensor temperature` 和 `GET lens temperature` 個別讀取溫度。
 
-Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear`、`spatial_mean`、`temporal_basic`、`temporal_motion` 等模組。完整指令與 46 項設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
+Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 30 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
 
 ## FFC 與黑體／快門 Correction
 
@@ -425,7 +414,11 @@ FFC status
 0. Back
 ```
 
-`ffc_shading_enable=0` 為預設。先完成固定兩點 NUC 並開啟 NUC，再將均勻黑體填滿畫面，執行 FFC 選單第 2 項。RAW worker 取得 32 張黑體影像及 32 張快門關閉影像，各自平均後建立補償表。兩組都取自 **TDC／NUC 後、FFC／Denoise／AGC 前**；期間固定上游校正表。快門每次切換後先清除佇列，再丟棄四張新 frame。完成時會先成功開啟快門，才保存新表；失敗保留原補償表並嘗試恢復開啟快門。
+RAW worker 管理下次週期校正時間，取得快門鎖後會再次確認排程。等待傳輸或 VideoProc 完成期間若將 `shutter_interval_sec` 改成 `0`，會取消尚未執行的週期校正。改成其他正值則重新計時。啟動校正、手動校正與上游校正表變更所需的更新各自保留。
+
+一般 FFC 直接依行距讀取 4 張 RAW 並累加，平均值捨去小數。Shading 的兩組 32 張平均採四捨五入。只有要求保存 FFC RAW 時才另存每張 Original 與 FFC 輸入。重複設定相同的 Shading 開關會沿用目前補償表，已排定的新表更新仍會執行。
+
+`ffc_shading_enable=0` 為預設。先完成固定兩點 NUC 並開啟 NUC，再將均勻黑體填滿畫面，執行 FFC 選單第 2 項。RAW worker 取得 32 張黑體影像及 32 張快門關閉影像，各自平均後建立補償表。兩組都取自 **TDC／NUC 後、FFC／AGC 前**；期間固定上游校正表。快門每次切換後先清除佇列，再丟棄四張新 frame。完成時會先成功開啟快門，才保存新表；失敗保留原補償表並嘗試恢復開啟快門。
 
 ```text
 C(x,y) = [Open(x,y) - mean(Open)] - [Shutter(x,y) - mean(Shutter)]
@@ -434,7 +427,7 @@ B_combined = B_base + C
 output = clip_UINT16(input - B_combined)
 ```
 
-保留未合併的 FFC base，每次都從 base 重建，不重複累加 C。533 使用既有 GFX Minus／Plus 兩步及正負幅值表；若合併超出 signed 16-bit 範圍，整組回退至一般 FFC。開關或模式改變後，下個 FFC frame 更新補償並重設降噪／AGC 歷史。
+保留未合併的 FFC base，每次都從 base 重建，不重複累加 C。533 使用既有 GFX Minus／Plus 兩步及正負幅值表；若合併超出 signed 16-bit 範圍，整組回退至一般 FFC。開關或模式改變後，下個 FFC frame 更新補償並重設 AGC 歷史。
 
 補償表保存為 `/mnt/userdata/thermal_op/ffc_shading.bin`，包含 32-byte header 與 `640×480` signed 16-bit table，共 `614432 bytes`；header 檢查 NT533 profile、尺寸、NUC Q7、TDC 模式及 checksum。啟動時載入，缺少或不相容時仍可使用一般 FFC。此表屬於 533 目前的校正設定，請在 533 重新校正。更換 NUC／TDC 校正表後也應重新執行此項校正。
 
@@ -448,7 +441,7 @@ Correction 需要 FFC、NUC 開啟，且 TDC 開關與校正時一致；不符�
 
 ## VideoProc / ISP
 
-主選單選擇 `9. ISP -> 1. videoproc_isp`，或選擇 `CFG Setting -> 7. ISP setting`：
+主選單選擇 `8. ISP -> 1. videoproc_isp`，或選擇 `CFG Setting -> 7. ISP setting`：
 
 ```text
 VideoProc / ISP setting
@@ -458,21 +451,33 @@ VideoProc / ISP setting
 0. Back
 ```
 
-所有選單使用連續編號，編號前不加空白。Gamma 立即套用，Horizontal mirror 需 Liveview Restart，Pseudo color 於下一個顯示 frame 套用。
+這組 ISP 設定使用連續編號，編號前不加空白。Gamma 立即套用，Horizontal mirror 需 Liveview Restart，Pseudo color 於下一個顯示 frame 套用。
 
 ## 管線同步與 FFC／AGC 管理（NT533）
 
-RAW worker 使用兩個最終 ×16 RAW buffer 交替送入 VideoProc。上一張由 RAWALL 讀取時，下一張可在另一個 buffer 完成校正／降噪／AGC／×16；送出下一張前才等待上一張完成。RAWALL 同時最多一張已提交，沒有增加 SDK queue depth。每個 buffer 分別登記 timestamp／count；timestamp 為 0 時以非零 count 配對，兩者都為 0 的影格不提交。500 ms 內無法確認完成即停止 pipeline，pending buffer 保留至 VideoProc 成功停止後才清除及釋放。Stop 會喚醒等待並 join worker；AGC 模式切換及 FFC／手動校正先等待前張完成。這次新增一個 RAW16 block（640×480 時有效影像 614400 bytes），尚未加入分段耗時量測或完成板端 FPS 驗證。
+CPU LUT 模式只建立完整 LUT，不再計算用不到的 ISP Tone Curve。切回 ISP 模式時保留 LUT 時間歷史，但需等到含有匹配曲線的新結果才送出新影格，避免使用 CPU 結果附帶的舊曲線。
 
-Histogram 與 Weighted 失敗時丟棄當張，不送出未經 AGC、但 ISP tone 已關閉的影像。RAWALL 前張完成後，先恢復 baseline ISP tone，成功才將 runtime AGC 設為 Off；CFG 不變。若 tone 恢復失敗，保留原 CPU AGC 模式，下一張重試。UVC 只宣告實際可提供的 MJPEG 格式，不再宣告 H.264。
+ISP 曲線擬合每輪先算好節點上下限，並略過可移動方向無法降低誤差的區段。搜尋從停止門檻起算，並以「梯度平方 ÷ 兩倍曲率」作為區段增益上限，只有可能勝出的區段才做除法；640×480 測試場景每條曲線的雙精度除法減少 72%～99%。節點內插使用固定的二進位倍率，取樣曲線的誤差為零時直接採用該曲線。`python -B tests/test_tone_fit_equivalence.py --benchmark` 以凍結的原始搜尋迴圈比對 527 組完整曲線（含 640×480 場景），並輸出主機耗時。板端 FPS 另以實機量測。
 
-VCAP／RAWALL frame 使用 `Pipeline/frame_lease.h` 保存持有狀態；釋放失敗保留原 descriptor，停止後再重試。UVC 使用兩個 2 MiB 傳輸 buffer。Encoder worker 複製後即可釋放 bitstream，USB worker 依序提交並等待完成。兩個 buffer 都在使用時跳過新到的預覽影格，Stop 會列出因佇列滿而跳過的張數。USB 等待失敗時保留正在傳輸的 buffer 至 UVAC 關閉。Stop 先 join CDC、encoder 與 USB worker，再關閉 USB、釋放記憶體。清理尚未成功時，Start／Restart 會要求先重試 Stop。
+RAW worker 使用兩個最終 RAWALL 輸入 buffer 交替送入 VideoProc。上一張由 RAWALL 讀取時，下一張可在另一個 buffer 完成校正、AGC 與輸入縮放；送出下一張前才等待上一張完成。RAWALL 同時最多一張已提交，沒有增加 SDK queue depth。只登記當前已提交影格的 timestamp。timestamp 為 0 時以非零 count 配對，兩者都為 0 的影格不提交。500 ms 內無法確認完成即停止 pipeline，pending buffer 保留至 VideoProc 成功停止後才清除及釋放。Stop 會喚醒等待並 join worker；AGC 模式切換及 FFC／手動校正先等待前張完成。額外的 RAW16 block 在 640×480 時有效影像為 614400 bytes。
 
-UVC JPEG 同步試驗：`uvc_output_push_frame()` 送入一張 YUV 後，等待 encoder worker 取得相同 timestamp 的 JPEG、完成必要的 USB buffer 複製並成功歸還 bitstream，才返回成功，讓顯示 worker 釋放這張 YUV 並取得下一張。JPEG 同時最多一張輸入，不加入固定 sleep、不等待 USB 傳輸完成。沒有 UVC host 或 USB queue 已滿時，encoder 仍持續取出／歸還 JPEG，並通知完成，避免相互等待。不匹配的 JPEG 會歸還給 encoder，USB 和快照都只接收與當前輸入 timestamp 相符的 JPEG。第一筆不匹配會印出輸入／輸出 timestamp。500 ms 仍未確認完成即停止管線，YUV／VPE output 引用保留到 encoder 成功停止後再釋放。Liveview Stop 先通知取消等待，再 join 顯示 worker。啟動會印出 `UVC JPEG completion wait enabled: one YUV in flight, timeout=500 ms`；Stop 列出 completed／unmatched／timeouts。這是用來查 30 FPS 舊畫面閃回的單點同步試驗；實際 FPS、JPEG timestamp 傳遞與閃回結果仍需上板確認，不能將降至 15 FPS 視為修復。
+讀取 Tone Curve 與寫入 ISP 曲線、更新曲線版本及切換 AGC 模式共用同一把鎖，讀回的曲線與版本可相互對應。Histogram 與 Weighted 失敗時丟棄當張。RAWALL 前張完成後，先恢復 baseline ISP tone，成功才將 runtime AGC 設為 Off；CFG 不變。若 tone 恢復失敗，保留原 AGC 模式，下一張重試。UVC 只宣告實際可提供的 MJPEG 格式，不再宣告 H.264。
 
-CPU 降噪、AGC、快照與錄製共用固定 RAW block 的既有映射。硬體寫完後，CPU 讀取前執行 FROM_DEVICE cache 同步。DNS 接 CPU AGC 時直接交接同一個 VA。送給 GFX 的最終 CPU 輸出才執行 TO_DEVICE 同步。VCAP RAW 仍由持有 frame 的 RAW worker 暫時映射。
+VCAP／RAWALL frame 使用 `Pipeline/frame_lease.h` 保存持有狀態；釋放失敗保留原 descriptor，停止後再重試。UVC 使用兩個 2 MiB 傳輸 buffer。Encoder worker 複製後即可釋放 bitstream，USB worker 依序提交並等待完成。兩個 buffer 都在使用時跳過新到的預覽影格。USB 等待失敗時保留正在傳輸的 buffer 至 UVAC 關閉。Stop 先 join CDC、encoder 與 USB worker，再關閉 USB、釋放記憶體。清理尚未成功時，Start／Restart 會要求先重試 Stop。
 
-NUC 成功載入 K/B 後增加校正版本。TDC 在第一次建出有效補償表、或後續補償 DN 改變時增加版本。補償值相同時沿用原表。上傳停用元件的 TDC 表只更新係數。上游的有效補償狀態或版本改變後，舊的一般 FFC reference 失效。FFC 開啟時由 RAW worker 重新取得 shutter reference，Denoise／Histogram／Weighted 的歷史也同步重設。Shading C 與一般 FFC reference 是不同的表，更換 NUC／TDC 校正資料後仍應重新做黑體／快門 shading 校正。
+PC 沒有開啟 UVC 預覽時，顯示執行緒仍會核對 VideoProc 完成訊號、歸還 YUV 及回收已送入編碼器的 JPEG。新影格略過鏡像、偽彩及 JPEG 編碼。RAW、校正、Virtual COM 和錄影可持續運作。
+
+開啟預覽時，每個影格在鏡像處理前記下目前的 UVC session。JPEG 完成時核對 timestamp，複製和交付 USB 時核對 session。關閉再重開預覽會丟棄尚未交付的舊影格。每次最多一張 YUV 送入 JPEG，等待上限為 500 ms。逾時會停止管線並保留 YUV／VPE output，直到編碼器成功停止。實際 USB 重連、JPEG timestamp 和 FPS 仍需上板驗證。
+
+共用記憶體池配置 19 個 RAW block 與 8 個 YUV block。RAW 配置包含 14 個熱影像處理緩衝區、2 個 RAWALL 輸入位置，並依 SDK 平行擷取範例為 VCAP 預留 `2 + VCAP_OUTPUT_DEPTH` 個 block。輸出佇列深度維持 1，因此 VCAP 預留 3 個 block。YUV 配置包含 2 個鏡像輸出位置，避免初始化早於讀取 CFG 時配置不足。
+
+停止時依序釋放資源。若模組、ISP、記憶體池或 HDAL common 釋放失敗，UART 會提示重試 Stop，並保留尚未完成的步驟。後續重試會略過已釋放的資源。
+
+開啟水平鏡像後，SoC 交替使用兩個 VPE 輸出緩衝區。VPE 可以在上一張 JPEG 編碼時準備下一張，同時最多一張 YUV 已送 JPEG。每個緩衝區在對應 JPEG 完成後才重用。Liveview Stop 先停編碼器，再關閉 VPE 並歸還緩衝區。
+
+AGC、快照與錄影共用固定 RAW block 的既有映射。CPU 讀取硬體寫入的校正結果前執行 FROM_DEVICE cache 同步。CPU 寫好 VideoProc 輸入後執行 TO_DEVICE 同步。VCAP RAW 由持有該影格的 RAW worker 暫時映射。偽彩模式下，連續或共用頁面的 Y 與 UV 平面合併映射及快取同步，分離的平面分別處理。
+
+NUC 成功載入 K/B 後增加校正版本。TDC 在第一次建出有效補償表、或後續補償 DN 改變時增加版本。補償值相同時沿用原表。上傳停用元件的 TDC 表只更新係數。上游的有效補償狀態或版本改變後，舊的一般 FFC reference 失效。FFC 開啟時由 RAW worker 重新取得 shutter reference，Histogram／Weighted 的歷史也同步重設。Shading C 與一般 FFC reference 是不同的表，更換 NUC／TDC 校正資料後仍應重新做黑體／快門 shading 校正。
 
 NUC 與 FFC 都在各校正平面的 cache 同步成功後標記表格可用。若寫入途中同步失敗，停用受影響的 runtime 表。重新載入 NUC K/B 或重新建立 FFC 快門參考後可恢復補償。
 
@@ -493,80 +498,37 @@ Histogram 設定入口為 `2. CFG Setting -> 6. AGC setting -> 1. Histogram`：
 3. Low percentile
 4. High percentile
 5. Minimum span (RAW12 DN; 0 off)
+6. LUT Apply Mode
 0. Back
 ```
 
-新增 key 為 `agc_histogram_p1_p99_percentile_low=1`、`agc_histogram_p1_p99_percentile_high=99`、`agc_histogram_p1_p99_minimum_span_dn=0`。需符合 `0 <= low < high <= 100`；Minimum Span 範圍為 0～4095 native RAW12 DN。0 使用原線性拉伸；非零時在低對比場景限制拉伸倍率，並沿用 539 的平滑亮度參考。參數保存後於下一個 Histogram frame 套用，跨欄位設定在整份 CFG 載入後統一驗證，無效組合保留原參數。
+`agc_histogram_p1_p99_percentile_low` 預設為 `1`，`agc_histogram_p1_p99_percentile_high` 預設為 `99`，兩者需符合 `0 <= low < high <= 100`。`agc_histogram_p1_p99_minimum_span_dn` 的範圍為 0～4095 RAW12 DN，預設 `0` 使用線性拉伸。有設定 Minimum Span 時，低對比場景會限制拉伸倍率，並使用平滑亮度參考。曲線參數保存後於下一版 LUT 完成時套用，整份 CFG 載入時會一起驗證高低百分位。
 
-Histogram 的映射範圍維持 RAW12。校正後 UINT16 輸入大於 4095 時，先飽和至 4095 再統計及映射。線性映射逐張生成 4096 項 LUT，像素查表沿用原有整數截斷。Corrected／DNS RAW 仍保留 AGC 前的完整 UINT16 值。
+Histogram 的映射範圍為 RAW12。校正後 UINT16 輸入大於 4095 時，先飽和至 4095 再統計及映射。背景執行緒生成 4096 項 LUT，影像流程持續套用最近完成的 LUT。CPU LUT 沿用整數截斷，ISP Tone Curve 以硬體節點近似同一條曲線。AGC output RAW 使用完整的 RAW12 LUT，Corrected RAW 保留 AGC 前的 UINT16 值。
+
+`agc_histogram_p1_p99_lut_apply_mode` 預設 `0`（CPU LUT），`1` 為 ISP Tone Curve。可由 UART 選單、CFG 或 Toolkit 的 Device Settings → Percentile Linear 設定，線上變更時延續當前的直方圖歷史。P1/P99 時間平滑按 LUT 更新計算。
 
 新增主機回歸：
 
 ```text
 python tests/test_raw_completion.py
-python tests/test_raw_denoise_pipeline.py
+python tests/test_raw_capture_pipeline.py
 python tests/test_raw_stop_cleanup.py
 python tests/test_pipeline_initialization.py
+python tests/test_thermal_buffers.py
+python tests/test_bpr_reload.py
+python tests/test_pseudo_color.py
+python tests/test_virtual_com_capture.py
 python tests/test_uvc_format.py
 python tests/test_uvc_failure_cleanup.py
 python tests/test_uvc_jpeg_completion.py
 python tests/test_ffc_shading.py
 python tests/test_histogram_controls.py
-python tests/test_raw_denoise_config.py
+python tests/test_app_config.py
 python tests/test_tdc_generation.py
 ```
 
 涵蓋實際同步／控制函式、失敗清理、AGC 切換與 ISP 更新失敗、FFC 上游版本與啟動／週期行為、獨立 Histogram 數值、CFG 保存與 TDC 正負 correction 版本。目標 SDK build、RAWALL timestamp／count 傳遞、USB 拔插、快門與實際 FPS 仍需板端驗證。
-
-## RAW 前降噪（移植 NT539 CPU 版本）
-
-入口：`2. CFG Setting -> 8. RAW Preprocessing`。
-
-```text
-1. Spatial mean filter settings
-2. Legacy Temporal settings
-3. Temporal smoothing + RAW bypass settings
-4. Reset RAW denoise defaults
-0. Back
-```
-
-三個子選單的第 1 項各自控制該濾波器，預設皆為 **Off**。同時啟用時，順序為空間均值 → Legacy Temporal → 動態保護。兩個時間濾波器各自保有歷史，動態判斷仍使用時間濾波前的資料，RAW bypass 輸出當幀的校正 RAW。三個開關皆關閉時，校正 RAW 直接送往下一階段。
-
-載入舊 CFG 時，程式依原本生效的降噪組合換算開關。下一次儲存 CFG 會寫出三個開關。
-
-所有 CFG key 使用 `raw_temporal_denoise_` 前綴：
-
-| 後綴 | 預設 | 用途／範圍 |
-|---|---:|---|
-| `spatial_enable` | 0 | 空間均值開關，0／1 |
-| `spatial_kernel_size` | 3 | 僅 3／5／9 |
-| `legacy_enable` | 0 | Legacy Temporal 開關，0／1 |
-| `threshold_dn` | 12 | Legacy 差值門檻，1～16383 DN |
-| `history_shift` | 2 | Legacy 歷史權重，1／2／3 |
-| `legacy_history_limit_dn` | 0 | Legacy 歷史修正上限，0～16383 DN；0 不限制 |
-| `motion_protection_enable` | 0 | 動態保護時間降噪開關，0／1 |
-| `motion_history_permille` | 875 | 歷史權重，0～990；875 = 87.5% |
-| `motion_strong_threshold_dn` | 8 | 動態 RAW bypass 進入門檻，2～16383 DN |
-| `motion_hysteresis_dn` | 1 | 回復遲滯，0～16383 DN；動態保護開啟時須小於進入門檻 |
-| `motion_hold_frames` | 3 | 後續保護張數，0～255 |
-| `motion_history_limit_dn` | 1 | 動態保護模式歷史修正上限，0～16383 DN；0 不限制 |
-
-門檻沿用 539 的數值及 native DN 單位，沒有依 RAW14／RAW12 自動換算。NT533 原始影像為 RAW12；濾波保留校正後 UINT16 的完整範圍，不裁切至 4095、不位移。Q8 歷史、邊界複製及強動態原像素 bypass 沿用來源實作。讀取 CFG 時整組檢查交叉參數，避免 key 順序影響；不合法組合保留原設定。即時修改保存失敗時回復原設定。
-
-降噪歷史在參數／尺寸變更、時間戳重複或倒退、超過 250 ms 間隔時重建；校正開關、快門／校正事件也會重設。手動校正期間略過降噪，避免將校正影像混入歷史。重新建立降噪歷史時，同步清除 Histogram／Weighted 的時間歷史。
-
-640×480 另配置一個約 600 KiB 的 HDAL DNS output 和一個約 600 KiB 的快照 copy buffer。CPU 工作區按啟用的濾波器配置，空間＋動態保護約 2.35 MiB，兩種時間降噪同時啟用時另需約 1.17 MiB 的 Legacy 歷史。分離 input/output 可直接寫入輸出 buffer。配置失敗時會丟棄該張並記錄錯誤，停止後釋放工作區。
-
-來源為 `Tiffany_thermal/Enhancement/RAW/` (NT533: `Enhancement/Denoise/`) 的 CPU 濾波實作，已列入 Makefile 的三個 C 檔。主機驗證命令：
-
-```text
-python tests/test_raw_temporal_denoise.py --simd 0
-python tests/test_raw_temporal_denoise.py --simd 1
-python tests/test_raw_denoise_config.py
-python tests/test_raw_denoise_pipeline.py
-```
-
-涵蓋均值參考數值、時間濾波與動態保護、UINT16／stride／輸入保留、記憶體失敗、CFG 保存／重載／回復，以及獨立階段的 snapshot／recording dispatch。主機向量分支測試不等於 ARM 指令或板端效能證明；目標 SDK build、FPS 與動態拖影仍待實機驗證。
 
 ## Weighted Mapping AGC（NT533 RAW12）
 
@@ -578,11 +540,7 @@ python tests/test_raw_denoise_pipeline.py
 3. Gain Limit High
 4. Gain Limit Low
 5. Gain Limit High Span
-6. Fast Optimize on/off
-7. Fast Optimize Strength
-8. CDF Band Weight
-9. CDF Band Low Percentile
-10. CDF Band High Percentile
+6. LUT Apply Mode
 0. Back
 ```
 
@@ -590,26 +548,40 @@ python tests/test_raw_denoise_pipeline.py
 |---|---:|---|
 | `agc_weighted_enable` | 0 | 與 Histogram 互斥；啟用其中一種會清除另一種的 CFG enable |
 | `agc_weighted_clip_limit` | 2.0 | 0 關閉 clipping，或 0.1～100.0；一位小數 |
-| `agc_weighted_gain_limit` | 2.0 | High；0 關閉 Gain Limit，或 0.1～4.0 Gray／RAW12 DN |
-| `agc_weighted_gain_limit_low` | 0.0 | Low；0.0～4.0 Gray／RAW12 DN |
+| `agc_weighted_gain_limit` | 1.0 | High，單位 Gray／RAW12 DN，步進 0.1。0 關閉 Gain Limit |
+| `agc_weighted_gain_limit_low` | 0.0 | Low，單位 Gray／RAW12 DN，步進 0.1 |
 | `agc_weighted_gain_limit_high_span_dn` | 0 | 0 固定使用 High；1～4095 為達到 High 的 P99-P1 span，單位 RAW12 DN |
-| `agc_weighted_fast_optimize_enable` | 1 | Local Contrast 僅提供 Fast Optimize，可選 0／1 |
-| `agc_weighted_fast_optimize_strength_percent` | 100 | Fast Optimize 強度，0～200%；在既有 ±32 Gray residual 限制之前調整 |
-| `agc_weighted_band_weight` | 1.0 | 1.0 關閉；1.1～4.0 為區間的最高倍率 |
-| `agc_weighted_band_low_percentile` | 90 | 下界百分位 0～99 |
-| `agc_weighted_band_high_percentile` | 99 | 上界百分位 1～100，須高於下界 |
+| `agc_weighted_lut_apply_mode` | 1 | 0 為 CPU LUT，1 為 ISP Tone Curve |
 
-固定採用 **1024 bins、Redistribution on、Global mapping**，不提供相關切換選項。RAW12 每 bin 包含 4 DN；保留 native histogram 做 Gain Limit／percentile 計算，LUT 插值與輸出均維持 0～4095，不經中間 8-bit 量化。補值沿用參考版策略：只補回原有非空 bins，維持 Clip cap，無容量的剩餘 counts 丟棄。Bright Weight 固定 1、LUT／gain history previous weight 固定 90%，minimum-span 保護固定 64 RAW12 DN（依參考版 RAW14 的 255 DN 約縮至四分之一）。
+固定採用 **1024 bins、Redistribution on、Global mapping**，不提供相關切換選項。RAW12 每 bin 包含 4 DN；保留 native histogram 做 Gain Limit／percentile 計算，LUT 插值與輸出均維持 0～4095，不經中間 8-bit 量化。補值沿用參考版策略：只補回原有非空 bins，維持 Clip cap，無容量的剩餘 counts 丟棄。LUT 與 Gain Limit 的亮度偏移在平滑時都採用 90% 的上一筆結果。RAW 範圍很窄時仍依 CDF 產生 LUT，再套用設定的 Gain Limit；整張輸入完全相同時，初始 CDF 映射為 0。
 
-High Span 非零時，基礎 LUT 的 Gain Limit 隨目前 native P99-P1 span，由 Low 線性插值至 High，達到 High Span 後維持 High。Fast Optimize 在 Gain Limit 後加入局部 residual，並沿用參考版 brightness curve；Gain Limit 不限制這個額外 residual，Gamma 仍走獨立 ISP 路徑。Fast Optimize 關閉時只執行 Weighted 基礎映射，不套用該 brightness curve。
+High Span 非零時，LUT 的 Gain Limit 隨目前 native P99-P1 span，由 Low 線性插值至 High，達到 High Span 後維持 High。Gamma 走獨立 ISP 路徑。
 
-CDF 區間加權以裁切前的 RAW12 直方圖算出上下界，對裁切及重分配後的 `H(i)+H(i+1)` 權重加倍率。區間兩端各在 8 RAW12 DN 內漸變。加權後重新正規化，沿用 Gain Limit 與 RAW12 LUT 查表，全畫面讀寫次數相同。要重現人像試算，選 P90／P99、`CDF Band Weight=1.5`，關閉 Fast Optimize。
+Weighted Mapping 與 Percentile Linear 每張處理影格都會嘗試提交 RAW12 LUT 計算。背景空閒時提交當前影格，忙碌時沿用最近完成的 LUT。ISP 模式在影格邊界成對切換 Tone Curve 和對應的 RAW 展開範圍。首次啟用時等到第一份可用結果才輸出 AGC 影格。校正或 LUT 演算法參數變更時，沿用目前的 LUT 到新結果可用。載入舊 CFG 時會略過已移除的兩個更新間隔欄位。
 
-參數修改保存 CFG，下一個 Weighted frame 使用新值並重設歷史；Histogram／Weighted／Off 可於完成的 RAW frame 邊界即時切換，不需 Restart。切換會同步 ISP Tone Curve 並清除演算法歷史；ISP 更新失敗時保留原 runtime 模式。預設不自動改選 Weighted，需由選單或 CFG 啟用。輸出接入既有 `AGC output RAW` snapshot／recording，Corrected RAW 仍位於 AGC 之前。校正／快門操作會讓 Weighted 的 LUT／gain 歷史重新建立。每個 workspace 約 56 KiB；640×480 Fast Optimize 另懶配置四個 160×120 float planes，約 300 KiB，停止 worker 後釋放。
+選擇 CPU LUT 時，背景執行緒將 4096 個 LUT 值預先乘以 16。每幀查表後直接寫入 RAWALL buffer；需要截圖或錄影時，同一次讀取輸入即寫出 RAW12 AGC output 與 ×16 RAWALL 輸入，不再重複整張查表。一般預覽時，LUT 背景執行緒直接讀取已完成的 TDC、NUC 或 FFC 固定緩衝區。RAW worker 同步交換這個緩衝區和上一個已讀完的工作緩衝區，避免每次提交時複製 614400 bytes。首次等待 LUT、切換模式或重設歷史都會保留正在讀取的影格。使用暫時映射的 VCAP 或預留 RAW 匯出時，仍複製一份供背景使用。
 
-參考來源為同層 `Tiffany_thermal/Enhancement/AGC/agc_weighted.c/.h`，僅移植 1024-bin Global／Fast Optimize 所需部分。主機數值測試：`python tests/test_weighted_mapping.py`；CFG／互斥檢查：`python tests/test_removed_features.py`。主機測試不代表 ARM NEON、SDK build、板端 FPS 或實際影像品質驗證。
+選擇 ISP Tone Curve 時，Histogram P1/P99 與 Weighted Mapping 共用動態 RAW 輸入展開。背景執行緒依當次直方圖完整範圍選擇偏移與 2 的次方倍率，預留範圍變動空間，並比較該倍率及其一半倍率的擬合誤差。令 `u=clamp((RAW12-offset)*gain,0,4095)`，硬體節點 X 的目標值來自 `CPU_LUT(offset+X/gain)`，小數位置使用線性插值。每幀以 `u*16` 寫入 RAWALL，×16 為固定格式倍率。全範圍或常數輸入可維持 offset=0、gain=1。
 
-`python tests/test_weighted_mapping.py --neon-emulated` 會在主機強制啟用 NEON 條件分支，以測試用 lane 模擬檢查編譯相依與數值結果，涵蓋 `local_store_moments` 與 pooling/vector 路徑；這不是 ARM 指令生成或效能驗證，仍需在 VM 執行目標 SDK build。
+背景執行緒在展開座標上以直方圖加權擬合左側 65 點及右側 17 點，並為 P1／P99 黑白端各增加相當於 25% 圖素數的擬合權重。節點以受約束區塊最佳化維持單調性、0～4095 輸出範圍及原始 RAW DN 定義的 Gain Limit。偏移、倍率與曲線作為同一份 LUT 結果發布，RAW worker 等上一張完成後才寫曲線與提交下一張。ARM NEON 可用時一次處理 8 個像素，不增加整張影像搬移或逐像素 CPU LUT 查表。Gamma 控制流程維持原樣。背景結果沿用期間，超出展開範圍的像素會飽和至曲線端點。
+
+VideoProc 改用 `HD_VIDEOPROC_PIPE_RAWCAP`，啟動時印出 `VideoProc pipe: RAWCAP (per-frame synchronous IQ)`。對應 SDK 的 RAWALL 在 `ISP_EVENT_IPP_CFGEND` 排程 `ISP_TRIG_IQ_IPP` 背景工作，API 設定成功不代表下一張已使用新曲線；RAWCAP 的 capture flow 在 `ISP_EVENT_IPP_CFGSTART_IMM` 直接執行 `ISP_TRIG_IQ_IPP_IMM`。此變更用來避免新 RAW 展開配上舊曲線，適用整個 VideoProc session，包含 CPU LUT 與 AGC Off，不在線上切換 pipe。若 RAWCAP 設定失敗，初始化直接回報錯誤，不退回非同步 RAWALL。SDK 事件分支與同步呼叫已有來源及主機測試驗證，板端閃動、對比、實際 FPS 與 capture quality 對其他 ISP 階段的影響仍需更新韌體後確認。
+
+若亮端少量像素的 DN 明顯跳離主體分布，Weighted Mapping 會把分段曲線與 CDF 合併，將較多灰階留給背景及主體，並在亮端保留熱源層次。分段抬升在背景執行緒的 LUT 上完成，接著執行既有時序平滑與 Gain Limit。CPU LUT 與 ISP Tone Curve 共用這份亮度目標。場景過於平坦或亮端未達偵測條件時，沿用原本的 CDF。
+
+偵測到孤立熱源時，背景執行緒以 RAW P50 查詢 Gain Limit 後的 LUT。若對應亮度低於 56 灰階，暗部補償最多抬升 16 階。補償在 64～192 灰階間逐漸減為零。已有前一筆 LUT 歷史時，每次更新的補償量最多變動 1 階，熱源離開時逐步回到零。首次建表直接使用計算出的補償量。CPU LUT 與 ISP Tone Curve 共用補償後的 LUT，補償只在背景建表時計算。
+
+一般場景的 RAW P90–P10 達到 24 DN，且有效 Gain Limit 大於 2.0 Gray／RAW12 DN 時，背景建表會以同一場景在 2.0 時的 RAW P30 映射亮度為參考。若實際 P30 較暗，最多抬升 16 灰階。192 灰階以下等量抬升，保留區間內的灰階差。補償從 192 灰階起向白端漸退。一般場景與孤立熱源各自平滑，補償每次更新最多變動 1 階。切換時逐點取較大的補償。CPU LUT 與 ISP Tone Curve 共用結果，Gain Limit 仍限制曲線的最大斜率。
+
+要測試人物場景，可在 Toolkit 的 Device Settings → Weighted Mapping 將 **Gain Limit High** 設為 **3.0**，並將 **High Span** 設為 **0** 以固定上限。也可在 Serial Terminal 輸入 `SET weighted_mapping gain_limit 3.0` 和 `SET weighted_mapping gain_limit_high_span_dn 0`。
+
+在 Toolkit 的 Device Settings → Weighted Mapping → LUT Apply Mode 可切換套用路徑。變更保存至 CFG，並在下一張執行 Weighted Mapping 的影格生效，LUT 歷史會延續。RAW worker 等上張 RAWALL 完成後，才寫入新曲線或切到 CPU 路徑。
+
+在 Serial Terminal 輸入 `GET liveview tone_curve`，或在 UART 使用 **Liveview → 7. Read current Tone Curve**，可透過 ISP API 讀回目前開關、模式、Y/V 混合值及左 65／右 17 組手動節點，並顯示 APP 最近成功提交結果的偏移 `normalization_offset_dn` 與倍率 `normalization_gain`。表格的 X 為展開後、乘以 16 前的 normalized RAW12 座標，Y 為 0～4095。回覆會標示手動曲線是否啟用，詳細欄位與讀回限制見 [Tone Curve 讀回](docs/application_command_api.md#tone-curve-讀回)。
+
+LUT 算法參數修改會保存至 CFG，新一輪背景計算會使用新值並重設歷史。Histogram／Weighted／Off 可於 RAW frame 邊界切換，並同步 ISP Tone Curve 和清除演算法歷史。切換 AGC 時若 ISP 更新失敗，會保留原 runtime 模式。Weighted Mapping 預設關閉，可由選單或 CFG 啟用。`AGC output RAW` 截圖及錄影使用 CPU 完整 LUT 產生 RAW12。Corrected RAW 位於 AGC 之前。校正或快門操作會重設 Weighted 的 LUT 和 gain 歷史。
+
+1024-bin 映射源自同層 `Tiffany_thermal/Enhancement/AGC/agc_weighted.c/.h`。用 `python tests/test_weighted_mapping.py` 驗證主機數值，用 `python tests/test_removed_features.py` 驗證 CFG 與 AGC 互斥。實際影像和 FPS 需用目標 SDK 建置並上板確認。
 
 ## Gamma
 
@@ -667,21 +639,21 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 ## 已知注意事項
 
 - `Pipeline/liveview.c` 才是目前整合版 liveview owner；不要誤改根目錄舊版 sample。
-- NUC 與 FFC 是兩次獨立 GFX pass：`VCAP -> NUC -> FFC -> VideoProc`。
+- NUC 與 FFC 的校正順序維持不變，符合條件時共用一次 GFX 減法。用 `combined_reused` 確認本次量測實際節省的次數。
 - BPR 的 `dpc_table.bin` 屬於 ISP DPC；NUC/FFC table 屬於 thermal RAW 校正，三者用途不同。
-- FFC 的 `Non_uni_correction` signed offset 行為仍應以實機測試確認。
+- FFC 使用 GFX 的 `MINUS_SHF`、`PLUS_SHF`，需在實機確認 signed offset 與飽和值。
 - 命令列 `?` help 的參數順序目前和 source 實際解析順序不一致。
 - `hd_gfx_init()`／`hd_gfx_uninit()` 已納入 liveview start/stop；shutter GPIO fd 目前仍沒有公開的 deinit/close 流程。
 ## USB Virtual COM 控制與 RAW 傳輸
 
 - `Driver/CDC/cdc.c/.h`：CDC class、DMA/cache、RX worker 與序列化 TX；Stop 先 abort/join RX 並等待 TX，再關閉 USB。
-- `Pipeline/command/command.c/.h` 使用 CRLF 分行，每行最多 1024 bytes，支援一般文字 echo。
+- `Pipeline/command/command.c/.h` 使用 CRLF 分行，每行最多 1024 bytes。一般文字 echo 由 Virtual COM 回覆。
 - `Pipeline/command/vcom_protocol.c/.h`：獨立的長度、CRC32 與封包編碼。
 - `Pipeline/command/virtual_com.c/.h`：應用程式生命週期的命令 worker，透過既有 CFG／Liveview API 執行操作；獨立於 CDC RX，因此重啟不會讓 RX join 自己。
 - `Pipeline/liveview.c`：在 frame 仍有效時複製 RAW，背景傳送，等待 PC 存檔 ACK。
 - CDC 與 UVC 同時開啟。Liveview Restart 會讓 COM 重新列舉，須在 PC 重新連線。
 
-Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 45 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 Bright/Dark BPR、TDC 操作指引、重載與讀溫。
+Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 30 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 Bright/Dark BPR、TDC 操作指引、重載與讀溫。
 
 Toolkit **File Transfer** 支援原樣上傳 Application CFG 與 ISP CFG，目的地對應上表。韌體校驗完整檔案後替換並保留上一版 `.bak`。收到 Saved 後執行 Liveview Restart 套用。
 

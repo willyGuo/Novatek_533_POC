@@ -1,4 +1,3 @@
-#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -9,6 +8,7 @@
 #include <unistd.h>
 #endif
 #include "tdc.h"
+#include "../../Pipeline/menu.h"
 #include "tdc_diagnostic.h"
 #include "tdc_files.h"
 #include "../../Config/config_file.h"
@@ -20,8 +20,6 @@
 #define TDC_DEFAULT_INTERVAL_SEC 60U
 #define TDC_SETTINGS_RETRY_MS 1000U
 #define TDC_CORRECTION_BANK_BYTES (2U * TDC_RAW_BYTES)
-#define MENU_OPTION_REFRESH (-2)
-
 _Static_assert(sizeof(float) == 4, "TDC coefficient files contain float32 values");
 
 typedef struct {
@@ -30,10 +28,16 @@ typedef struct {
 	void *va;
 } TDC_BUFFER;
 
+enum {
+	TDC_OP_SUBTRACT = 1U,
+	TDC_OP_ADD = 2U
+};
+
 static struct {
 	TDC_BUFFER sensor;
 	TDC_BUFFER lens;
 	TDC_BUFFER correction[2];
+	unsigned correction_ops[2]; /* Published with the corresponding bank. */
 	TDC_BUFFER scratch;
 } g_tdc;
 
@@ -119,39 +123,6 @@ static int tdc_read_table_file(const char *path, float *table)
 	return 0;
 }
 
-static int tdc_menu_read_option(void)
-{
-	char buf[32];
-	char *end;
-	unsigned long value;
-
-	printf(">> ");
-	if (fgets(buf, sizeof(buf), stdin) == NULL) {
-		return -1;
-	}
-
-	if (buf[0] == 'q' || buf[0] == 'Q') {
-		return -1;
-	}
-
-	value = strtoul(buf, &end, 0);
-	if (end == buf) {
-		if (buf[0] != '\n' && buf[0] != '\r') {
-			printf("Invalid option\n");
-		}
-		return MENU_OPTION_REFRESH;
-	}
-	while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') {
-		end++;
-	}
-	if (*end != '\0' || value > INT_MAX) {
-		printf("Invalid option\n");
-		return MENU_OPTION_REFRESH;
-	}
-
-	return (int)value;
-}
-
 static int tdc_show_sensor_temperature(void)
 {
 	float temp_c;
@@ -197,7 +168,7 @@ int tdc_menu_run(void)
 		       g_tdc_interval_sec);
 		liveview_control_unlock();
 
-		switch (tdc_menu_read_option()) {
+		switch (menu_read_option()) {
 		case 1:
 			printf("Use Toolkit -> Serial Terminal -> Calibrate TDC\n");
 			break;
@@ -256,8 +227,10 @@ void tdc_set_parameters(int sensor_enabled, int lens_enabled, int sensor_tenths,
 	TDC_SETTINGS settings = {sensor_tenths, lens_tenths, tdc_component_mask(sensor_enabled, lens_enabled)};
 	pthread_mutex_lock(&g_tdc_update_lock);
 	if (!tdc_same_settings(settings, g_tdc_requested_settings)) {
-		g_tdc_requested_settings = settings;
-		g_tdc_update.settings_pending = 1;
+		g_tdc_requested_settings.sensor_tenths = settings.sensor_tenths;
+		g_tdc_requested_settings.lens_tenths = settings.lens_tenths;
+		__atomic_store_n(&g_tdc_update.settings_pending, 1, __ATOMIC_RELAXED);
+		__atomic_store_n(&g_tdc_requested_settings.components, settings.components, __ATOMIC_RELEASE);
 		g_tdc_update.settings_retry_after_ms = 0;
 		if (g_tdc_update.state == TDC_READY)
 			g_tdc_update.state = TDC_IDLE;
@@ -468,18 +441,26 @@ static int tdc_build_correction(unsigned components, float sensor_delta, float l
 	if (!(components & TDC_COMPONENT_LENS))
 		lens_k = NULL;
 	const UINT16 *front = g_tdc.correction[g_tdc_active_bank].va;
-	UINT16 *back = g_tdc.correction[1U - g_tdc_active_bank].va;
+	unsigned back_bank = 1U - g_tdc_active_bank;
+	UINT16 *back = g_tdc.correction[back_bank].va;
+	UINT16 positive_or = 0, negative_or = 0;
 	int changed = !tdc_is_active();
 
 	for (UINT32 i = 0; i < TDC_RAW_PIXELS; ++i) {
 		float drift = tdc_drift_dn(sensor_k, lens_k, i, sensor_delta, lens_delta);
 		tdc_split_correction(tdc_clip_correction(drift), &back[i], &back[TDC_RAW_PIXELS + i]);
+		positive_or |= back[i];
+		negative_or |= back[TDC_RAW_PIXELS + i];
 		if (!changed && (front[i] != back[i] || front[TDC_RAW_PIXELS + i] != back[TDC_RAW_PIXELS + i]))
 			changed = 1;
 	}
 
-	if (changed && hd_common_mem_flush_cache(back, TDC_CORRECTION_BANK_BYTES) != HD_OK)
-		return -1;
+	if (changed) {
+		if (hd_common_mem_flush_cache(back, TDC_CORRECTION_BANK_BYTES) != HD_OK)
+			return -1;
+		g_tdc.correction_ops[back_bank] =
+			(positive_or ? TDC_OP_SUBTRACT : 0U) | (negative_or ? TDC_OP_ADD : 0U);
+	}
 	return changed;
 }
 
@@ -491,7 +472,7 @@ static void tdc_publish_correction(TDC_SETTINGS settings, unsigned components, i
 		__atomic_add_fetch(&g_tdc_generation, 1U, __ATOMIC_RELAXED);
 	}
 	g_tdc_applied_settings = settings;
-	g_tdc_update.settings_pending = 0;
+	__atomic_store_n(&g_tdc_update.settings_pending, 0, __ATOMIC_RELAXED);
 	g_tdc_update.settings_retry_after_ms = 0;
 	__atomic_store_n(&g_tdc_active_components, components, __ATOMIC_RELAXED);
 }
@@ -571,7 +552,7 @@ static void *tdc_update_worker(void *unused)
 				g_tdc_update.ready_components = components;
 				g_tdc_update.state = TDC_READY;
 			} else {
-				g_tdc_update.settings_pending = 0;
+				__atomic_store_n(&g_tdc_update.settings_pending, 0, __ATOMIC_RELAXED);
 			}
 		}
 		pthread_cond_broadcast(&g_tdc_update_cond);
@@ -585,6 +566,14 @@ static int tdc_settings_change_correction(TDC_SETTINGS settings, unsigned compon
 	return components != tdc_active_components() ||
 	       ((components & TDC_COMPONENT_SENSOR) && settings.sensor_tenths != g_tdc_applied_settings.sensor_tenths) ||
 	       ((components & TDC_COMPONENT_LENS) && settings.lens_tenths != g_tdc_applied_settings.lens_tenths);
+}
+
+int tdc_update_needed(void)
+{
+	/* The component setting also covers periodic work in progress. A
+	 * pending edit still needs service when both components are off. */
+	return __atomic_load_n(&g_tdc_requested_settings.components, __ATOMIC_ACQUIRE) != 0 ||
+	       __atomic_load_n(&g_tdc_update.settings_pending, __ATOMIC_RELAXED);
 }
 
 int tdc_poll_update(int request, UINT64 now_ms)
@@ -730,66 +719,44 @@ const char *tdc_install_table(const char *temporary, int sensor_table, int runni
 static HD_RESULT tdc_apply_gfx(UINTPTR raw_pa, UINTPTR positive_pa, UINTPTR negative_pa,
                                UINTPTR scratch_pa, UINTPTR out_pa, UINT32 raw_width, UINT32 raw_height)
 {
-	VENDOR_GFX_GRPH_TRIGGER_PARAM param_minus = {0};
-	VENDOR_GFX_GRPH_TRIGGER_PARAM param_plus = {0};
-	HD_RESULT ret;
+	VENDOR_GFX_GRPH_TRIGGER_PARAM param = {0};
+	param.format = VENDOR_GFX_GRPH_FORMAT_16BITS;
+	param.property[0].en = 1;
+	param.property[0].id = VENDOR_GFX_GRPH_PROPERTY_ID_NORMAL;
 
-	// (x-b) = x- (+b)
-	param_minus.command = VENDOR_GFX_GRPH_CMD_MINUS_SHF;
-	param_minus.format = VENDOR_GFX_GRPH_FORMAT_16BITS;
-	param_minus.property[0].en = 1;
-	param_minus.property[0].id = VENDOR_GFX_GRPH_PROPERTY_ID_NORMAL;
-	param_minus.property[0].data.property = 0;
+	param.images[0].img_id = VENDOR_GFX_GRPH_IMG_ID_A;
+	param.images[0].dram_addr = raw_pa;
+	param.images[0].lineoffset = raw_width * 2;
+	param.images[0].width = raw_width * 2;
+	param.images[0].height = raw_height;
+	param.images[1].img_id = VENDOR_GFX_GRPH_IMG_ID_B;
+	param.images[1].lineoffset = raw_width * 2;
+	param.images[2].img_id = VENDOR_GFX_GRPH_IMG_ID_C;
+	param.images[2].lineoffset = raw_width * 2;
 
-	param_minus.images[0].img_id = VENDOR_GFX_GRPH_IMG_ID_A;
-	param_minus.images[0].dram_addr = raw_pa;
-	param_minus.images[0].lineoffset = raw_width * 2;
-	param_minus.images[0].width = raw_width * 2;
-	param_minus.images[0].height = raw_height;
-
-	param_minus.images[1].img_id = VENDOR_GFX_GRPH_IMG_ID_B;
-	param_minus.images[1].dram_addr = positive_pa;
-	param_minus.images[1].lineoffset = raw_width * 2;
-
-	param_minus.images[2].img_id = VENDOR_GFX_GRPH_IMG_ID_C;
-	param_minus.images[2].dram_addr = scratch_pa;
-	param_minus.images[2].lineoffset = raw_width * 2;
-
-	ret = vendor_gfx_grph_trigger(0, &param_minus);
-	if (ret != HD_OK) {
-		printf("TDC positive correction failed=%d\n", ret);
-		return ret;
+	if (positive_pa) {
+		VENDOR_GFX_GRPH_TRIGGER_PARAM subtract = param;
+		subtract.command = VENDOR_GFX_GRPH_CMD_MINUS_SHF;
+		subtract.images[1].dram_addr = positive_pa;
+		subtract.images[2].dram_addr = negative_pa ? scratch_pa : out_pa;
+		HD_RESULT ret = vendor_gfx_grph_trigger(0, &subtract);
+		if (ret != HD_OK) {
+			printf("TDC positive correction failed=%d\n", ret);
+			return ret;
+		}
 	}
 
-
-	// (x+b) = x - (-b)
-	param_plus.command = VENDOR_GFX_GRPH_CMD_PLUS_SHF;
-	param_plus.format = VENDOR_GFX_GRPH_FORMAT_16BITS;
-	param_plus.property[0].en = 1;
-	param_plus.property[0].id = VENDOR_GFX_GRPH_PROPERTY_ID_NORMAL;
-	param_plus.property[0].data.property = 0;
-
-	param_plus.images[0].img_id = VENDOR_GFX_GRPH_IMG_ID_A;
-	param_plus.images[0].dram_addr = scratch_pa;
-	param_plus.images[0].lineoffset = raw_width * 2;
-	param_plus.images[0].width = raw_width * 2;
-	param_plus.images[0].height = raw_height;
-
-	param_plus.images[1].img_id = VENDOR_GFX_GRPH_IMG_ID_B;
-	param_plus.images[1].dram_addr = negative_pa;
-	param_plus.images[1].lineoffset = raw_width * 2;
-
-	param_plus.images[2].img_id = VENDOR_GFX_GRPH_IMG_ID_C;
-	param_plus.images[2].dram_addr = out_pa;
-	param_plus.images[2].lineoffset = raw_width * 2;
-
-
-	ret = vendor_gfx_grph_trigger(0, &param_plus);
-	if (ret != HD_OK) {
-		printf("TDC negative correction failed=%d\n", ret);
-		return ret;
+	if (negative_pa) {
+		param.command = VENDOR_GFX_GRPH_CMD_PLUS_SHF;
+		param.images[0].dram_addr = positive_pa ? scratch_pa : raw_pa;
+		param.images[1].dram_addr = negative_pa;
+		param.images[2].dram_addr = out_pa;
+		HD_RESULT ret = vendor_gfx_grph_trigger(0, &param);
+		if (ret != HD_OK) {
+			printf("TDC negative correction failed=%d\n", ret);
+			return ret;
+		}
 	}
-
 	return HD_OK;
 }
 
@@ -856,7 +823,8 @@ HD_RESULT tdc_apply(HD_VIDEO_FRAME *in_frame,
 		printf("TDC apply frame buffer is invalid\n");
 		return HD_ERR_NG;
 	}
-	UINTPTR correction_pa = g_tdc.correction[g_tdc_active_bank].pa;
+	unsigned bank = g_tdc_active_bank;
+	UINTPTR correction_pa = g_tdc.correction[bank].pa;
 	if (!correction_pa) {
 		printf("TDC correction table is not ready\n");
 		return HD_ERR_NG;
@@ -867,9 +835,15 @@ HD_RESULT tdc_apply(HD_VIDEO_FRAME *in_frame,
 		return HD_ERR_NG;
 	}
 
-	HD_RESULT ret = tdc_apply_gfx(in_frame->phy_addr[0], correction_pa,
-	                              correction_pa + TDC_RAW_BYTES, g_tdc.scratch.pa,
-	                              out_pa, raw_width, raw_height);
+	unsigned ops = g_tdc.correction_ops[bank];
+	if (!ops) {
+		*out_frame = *in_frame;
+		return HD_OK;
+	}
+	UINTPTR positive_pa = (ops & TDC_OP_SUBTRACT) ? correction_pa : 0;
+	UINTPTR negative_pa = (ops & TDC_OP_ADD) ? correction_pa + TDC_RAW_BYTES : 0;
+	HD_RESULT ret = tdc_apply_gfx(in_frame->phy_addr[0], positive_pa, negative_pa,
+	                              g_tdc.scratch.pa, out_pa, raw_width, raw_height);
 	if (ret != HD_OK)
 		return ret;
 

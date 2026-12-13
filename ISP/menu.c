@@ -1,51 +1,16 @@
 #include "menu.h"
+#include "../Pipeline/menu.h"
 
-#include <limits.h>
 #include <stdio.h>
-#include <stdlib.h>
 
 #include "../Config/app_config.h"
 #include "../Pipeline/liveview.h"
 #include "Pseudo/pseudo.h"
 #include "videoproc/videoproc_isp.h"
 
-#define MENU_OPTION_REFRESH (-2)
-
-static int isp_read_option(void)
-{
-	char buf[32];
-	char *end;
-	unsigned long value;
-
-	printf(">> ");
-	if (fgets(buf, sizeof(buf), stdin) == NULL) {
-		return -1;
-	}
-	if (buf[0] == 'q' || buf[0] == 'Q') {
-		return -1;
-	}
-
-	value = strtoul(buf, &end, 0);
-	if (end == buf) {
-		if (buf[0] != '\n' && buf[0] != '\r') {
-			printf("Invalid option\n");
-		}
-		return MENU_OPTION_REFRESH;
-	}
-	while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') {
-		end++;
-	}
-	if (*end != '\0' || value > INT_MAX) {
-		printf("Invalid option\n");
-		return MENU_OPTION_REFRESH;
-	}
-
-	return (int)value;
-}
-
 static int isp_prompt_value(const char *key, int maximum)
 {
-	int value = isp_read_option();
+	int value = menu_read_option();
 
 	if (value == -1 || value == MENU_OPTION_REFRESH) {
 		return 0;
@@ -82,7 +47,7 @@ int isp_menu_run(void)
 		       pseudo_mode_name(pseudo_get_mode()), pseudo_mode_name(pseudo));
 		printf("Pseudo color applies on next display frame; other settings require Liveview Restart\n");
 
-		switch (isp_read_option()) {
+		switch (menu_read_option()) {
 		case 1:
 			ret = videoproc_isp_menu_run();
 			break;

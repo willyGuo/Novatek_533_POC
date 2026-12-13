@@ -13,6 +13,7 @@ PREFIX = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "Pipeline/liveview.h"
 typedef unsigned UINT32;
 typedef uint64_t UINT64;
 typedef struct { UINT64 timestamp; } HD_VIDEO_FRAME;
@@ -66,7 +67,7 @@ enum {
     VENDOR_VIDEOPROC_PARAM_THERMAL_INFO = 40,
     CALL_CAP_OPEN = 100, CALL_PROC_OPEN, CALL_OUTPUT_OPEN,
     CALL_CAP_INIT, CALL_PROC_INIT, CALL_OUTPUT_INIT, CALL_GFX_INIT,
-    CALL_CAP_UNINIT, CALL_PROC_UNINIT, CALL_OUTPUT_UNINIT, CALL_CGAIN,
+    CALL_CAP_UNINIT, CALL_PROC_UNINIT, CALL_OUTPUT_UNINIT, CALL_GFX_UNINIT, CALL_CGAIN,
     CALL_SNAPSHOT_START
 };
 #define ISPT_ITEM_C_GAIN 1
@@ -74,9 +75,6 @@ enum {
 #define HD_ERR_NG (-1)
 #define TRUE 1
 #define DDR_ID0 0
-#define ATTO_640 0
-#define OS05A10 1
-#define RESOLUTION_SET ATTO_640
 #define HD_VIDEOCAP_SEN_NAME_LEN 32
 #define HD_COMMON_VIDEO_IN_P_RAW 1
 #define HD_VIDEOCAP_CTRL(id) (100U + (id))
@@ -87,6 +85,7 @@ enum {
 #define HD_CROP_OFF 0
 #define HD_VIDEO_DIR_NONE 0
 #define HD_VIDEOPROC_PIPE_RAWALL 1
+#define HD_VIDEOPROC_PIPE_RAWCAP 2
 #define HD_VIDEOPROC_0_CTRL 400
 #define HD_VIDEOPROC_0_IN_0 401
 #define HD_VIDEOPROC_0_OUT_0 402
@@ -99,14 +98,13 @@ enum {
 #define RAW_ACTIVE_H 480
 static unsigned g_thermal_pipeline_id;
 static unsigned g_fps = 30, g_runtime_skip_frames;
-#define RAW_STAGE_COUNT(stream, field) ((void)0)
 static UINT64 host_time_ms;
 static int manual_calibration, bpr_capture;
 static UINT64 liveview_get_time_ms(void) { return host_time_ms; }
 static int liveview_manual_calibration_busy(void) { return manual_calibration; }
 static int liveview_bpr_capture_active(void) { return bpr_capture; }
 static unsigned fail_at, calls, keys[32];
-static unsigned cleanup_calls, cleanup_keys[4], cgain_next_phase;
+static unsigned cleanup_calls, cleanup_keys[5], cgain_next_phase, fail_cleanup;
 static unsigned snapshot_next_phase;
 static HD_RESULT injected_error;
 static HD_RESULT call(unsigned key)
@@ -154,19 +152,31 @@ static HD_RESULT hd_videocap_set(HD_PATH_ID path, unsigned key, void *data)
     return call(key);
 }
 static HD_RESULT hd_videoproc_set(HD_PATH_ID path, unsigned key, void *data)
-{ assert(path && data); return call(key); }
+{
+    assert(path && data);
+    if (key == HD_VIDEOPROC_PARAM_DEV_CONFIG) {
+        HD_VIDEOPROC_DEV_CONFIG *config = data;
+        assert(config->pipe == HD_VIDEOPROC_PIPE_RAWCAP);
+        assert(config->isp_id == g_thermal_pipeline_id);
+    }
+    return call(key);
+}
 static HD_RESULT vendor_videoproc_set(HD_PATH_ID path, unsigned key, void *data)
 { assert(path && data); return call(key); }
 static HD_RESULT hd_videocap_init(void) { return call(CALL_CAP_INIT); }
 static HD_RESULT hd_videoproc_init(void) { return call(CALL_PROC_INIT); }
 static HD_RESULT hd_videoenc_init(void) { return call(CALL_OUTPUT_INIT); }
 static HD_RESULT hd_gfx_init(void) { return call(CALL_GFX_INIT); }
-static HD_RESULT hd_videocap_uninit(void)
-{ cleanup_keys[cleanup_calls++] = CALL_CAP_UNINIT; return HD_OK; }
-static HD_RESULT hd_videoproc_uninit(void)
-{ cleanup_keys[cleanup_calls++] = CALL_PROC_UNINIT; return HD_OK; }
-static HD_RESULT hd_videoenc_uninit(void)
-{ cleanup_keys[cleanup_calls++] = CALL_OUTPUT_UNINIT; return HD_OK; }
+static HD_RESULT release_module(unsigned key)
+{
+    assert(cleanup_calls < 5);
+    cleanup_keys[cleanup_calls++] = key;
+    return cleanup_calls == fail_cleanup ? injected_error : HD_OK;
+}
+static HD_RESULT hd_videocap_uninit(void) { return release_module(CALL_CAP_UNINIT); }
+static HD_RESULT hd_videoproc_uninit(void) { return release_module(CALL_PROC_UNINIT); }
+static HD_RESULT hd_videoenc_uninit(void) { return release_module(CALL_OUTPUT_UNINIT); }
+static HD_RESULT hd_gfx_uninit(void) { return release_module(CALL_GFX_UNINIT); }
 static HD_RESULT vendor_isp_set_common(unsigned key, const ISPT_C_GAIN *cgain)
 {
     assert(key == ISPT_ITEM_C_GAIN && cgain->id == g_thermal_pipeline_id);
@@ -200,7 +210,10 @@ static int keep_frame(VCAP_RATE_LIMIT *limit, UINT64 timestamp, int raw_copy)
 
 static void test_preview_pacing(void)
 {
-    g_fps = 60;
+    assert(liveview_set_fps(1) == 0 && g_fps == 1);
+    assert(liveview_set_fps(0) < 0 && g_fps == 1);
+    assert(liveview_set_fps(60) == 0 && g_fps == LIVEVIEW_MAX_UVC_FPS);
+    assert(liveview_set_fps(61) < 0 && g_fps == 60);
     VCAP_RATE_LIMIT rate = init_preview_rate();
     assert(rate.period_us == 0);
     for (unsigned i = 0; i < 120; ++i)
@@ -432,13 +445,28 @@ int main(void)
     }
     for (unsigned fail = 0; fail <= 4; ++fail) {
         reset(fail);
-        assert(init_module() == (fail ? injected_error : HD_OK));
+        unsigned count = 0;
+        assert(init_module(&count) == (fail ? injected_error : HD_OK));
+        assert(count == (fail ? fail-1U : 4U));
+        if (fail) assert(exit_module(&count)==HD_OK && !count);
         expect_calls(module_init, fail ? fail : 4);
         assert(cleanup_calls == (fail ? fail - 1U : 0U));
         if (fail >= 2) assert(cleanup_keys[cleanup_calls - 1U] == CALL_CAP_UNINIT);
         if (fail >= 3) assert(cleanup_keys[cleanup_calls - 2U] == CALL_PROC_UNINIT);
         if (fail >= 4) assert(cleanup_keys[0] == CALL_OUTPUT_UNINIT);
     }
+    const unsigned reverse[] = {CALL_GFX_UNINIT,CALL_OUTPUT_UNINIT,CALL_PROC_UNINIT,CALL_CAP_UNINIT};
+    for (fail_cleanup=1; fail_cleanup<=4; ++fail_cleanup) {
+        reset(0);
+        unsigned count=0;
+        assert(init_module(&count)==HD_OK && count==4);
+        assert(exit_module(&count)==injected_error && count==5-fail_cleanup);
+        assert(exit_module(&count)==HD_OK && !count);
+        assert(exit_module(&count)==HD_OK && cleanup_calls==5);
+        for (unsigned i=0; i<5; ++i)
+            assert(cleanup_keys[i]==reverse[i-(i>=fail_cleanup)]);
+    }
+    fail_cleanup=0;
     reset(1);
     assert(startup_cgain() == injected_error && calls == 1 && !cgain_next_phase);
     reset(0);
@@ -480,15 +508,17 @@ def main():
     env["PATH"] = str(Path(cc).parent) + os.pathsep + env.get("PATH", "")
     source = (ROOT / "Pipeline/liveview.c").read_text(encoding="utf-8")
     names = ("get_cap_caps", "set_cap_cfg", "set_cap_param", "set_proc_cfg",
-             "set_proc_param", "init_module", "open_module")
+             "set_proc_param", "open_module")
     source_fps = re.search(r"^#define VCAP_SOURCE_FPS .+$", source, re.MULTILINE)
     assert source_fps
     selected = source_fps.group(0) + "\n" + "".join(extract_function(source, name) for name in names)
+    selected += source[source.index("/* Start acquires a prefix"):source.index("static HD_RESULT open_module(")]
     limiter_type = re.search(r"typedef struct \{[^{}]*\} VCAP_RATE_LIMIT;", source)
     assert limiter_type
     selected += limiter_type.group(0) + "\n"
     selected += extract_function(source, "liveview_vcap_rate_skip", "int")
     selected += extract_function(source, "liveview_runtime_skip", "int")
+    selected += extract_function(source, "liveview_set_fps", "int", "")
     selected += extract_function(source, "liveview_set_runtime_skip_frames", "void", "")
     selected += extract_function(source, "liveview_get_runtime_skip_frames", "unsigned int", "")
     start = source.index("\tconst UINT32 runtime_skip_frames = liveview_get_runtime_skip_frames();")
@@ -500,14 +530,15 @@ def main():
     selected += ("static int preview_skip_bypassed(VCAP_RATE_LIMIT *rate_limit, int raw_copy_handled,\n"
                  "    UINT32 runtime_skip_frames)\n{\n"
                  + bypass.group(0) + "\n    return bypass_skip;\n}\n")
-    start = source.index("\tRAW_STAGE_COUNT(p_stream0, submitted);")
-    end = source.index("\n\treturn;", start)
+    pushed = source.index("push_ret = hd_videoproc_push_in_buf(")
+    start = source.index("\tif (!bypass_skip) {", pushed)
+    end = source.index("\n\treturn 1;", start)
     selected += ("static void frame_submitted(VCAP_RATE_LIMIT *rate_limit, int bypass_skip,\n"
                  "    UINT32 runtime_skip_frames)\n{\n"
                  + source[start:end] + "\n}\n")
     pacing = source.index("if (liveview_vcap_rate_skip(")
     runtime_skip = source.index("if (liveview_runtime_skip(")
-    pre_agc = source.index("RAW_STAGE_BEGIN(pre_agc_start)")
+    pre_agc = source.index("/* Corrections: VCAP", runtime_skip)
     assert pacing < runtime_skip < pre_agc
     start = source.index("\tVCAP_RATE_LIMIT rate_limit =")
     end = source.index("\n\t// Skip unstable frames", start)
@@ -530,7 +561,7 @@ def main():
         unit.write_text(PREFIX + selected + MAIN, encoding="utf-8")
         exe = tmp / "initialization.exe"
         subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                        str(unit), "-o", str(exe)], env=env, check=True)
+                        "-I", str(ROOT), str(unit), "-o", str(exe)], env=env, check=True)
         subprocess.run([str(exe)], env=env, check=True)
 
 

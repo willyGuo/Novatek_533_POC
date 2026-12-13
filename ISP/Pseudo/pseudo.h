@@ -20,6 +20,5 @@ const char *pseudo_mode_name(int mode);
 int PseudoColor_YUV420(const HD_VIDEO_FRAME *p_video_frame);
 HD_RESULT Pseudo_Init(int Y_size);
 HD_RESULT Pseudo_Uninit(void);
-void Pseudo_LUT_init(void);
 
 #endif /* PSEUDO_H */

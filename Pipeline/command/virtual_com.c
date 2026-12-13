@@ -23,6 +23,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <time.h>
 #include <errno.h>
 #include <limits.h>
@@ -205,14 +206,12 @@ static int stage_number(const char *name)
     if (!strcmp(name,"original")) return 0;
     if (!strcmp(name,"corrected")) return 1;
     if (!strcmp(name,"agc")) return 2;
-    if (!strcmp(name,"dns")) return 3;
     return -2;
 }
 static const char *raw_start_error(int result)
 {
     switch (result) {
     case LIVEVIEW_RAW_START_AGC_DISABLED: return "RAW_AGC_DISABLED";
-    case LIVEVIEW_RAW_START_DENOISE_DISABLED: return "RAW_DENOISE_DISABLED";
     case LIVEVIEW_RAW_START_BUSY: return "RAW_CAPTURE_BUSY";
     case LIVEVIEW_RAW_START_SHUTTER_CLOSED: return "BPR_SHUTTER_CLOSED";
     case LIVEVIEW_RAW_START_DPC_BYPASS_FAILED: return "BPR_DPC_BYPASS_FAILED";
@@ -575,7 +574,7 @@ static void execute_operation(uint32_t id, const VCOM_APP_COMMAND *cmd)
     }
     switch (action) {
     case VCOM_OP_TDC_CAPTURE:
-        execute_tdc_capture(id, cmd->argument_count ? cmd->arguments[0] : NULL);
+        execute_tdc_capture(id, cmd->arguments[0]);
         break;
     case VCOM_OP_TDC_RELOAD:
         if (liveview_reload_tdc_tables()) error_response(id,"TDC_RELOAD_FAILED");
@@ -588,15 +587,15 @@ static void execute_operation(uint32_t id, const VCOM_APP_COMMAND *cmd)
     case VCOM_OP_NUC_CAPTURE:
     case VCOM_OP_NUC_FINISH: {
         const char *point=cmd->arguments[0];
-        if (strcmp(point,"LOW") && strcmp(point,"HIGH")) { error_response(id,"BAD_NUC_REQUEST");return; }
         int high=!strcmp(point,"HIGH");
+        if (!high && strcmp(point,"LOW")) { error_response(id,"BAD_NUC_REQUEST");return; }
         execute_nuc(id,action == VCOM_OP_NUC_CAPTURE
             ? (high ? LIVEVIEW_NUC_HIGH : LIVEVIEW_NUC_LOW)
             : (high ? LIVEVIEW_NUC_FINISH_HIGH : LIVEVIEW_NUC_FINISH_LOW));
         break;
     }
     case VCOM_OP_RAW_SNAPSHOT: {
-        int stage=stage_number(cmd->argument_count ? cmd->arguments[0] : NULL);
+        int stage=stage_number(cmd->arguments[0]);
         int result=stage == -2 ? LIVEVIEW_RAW_START_INVALID : liveview_remote_snapshot(stage,id);
         if (result == LIVEVIEW_RAW_START_OK) response(id,"{\"ok\":true,\"accepted\":\"snapshot\"}");
         else error_response(id,raw_start_error(result));
@@ -606,7 +605,7 @@ static void execute_operation(uint32_t id, const VCOM_APP_COMMAND *cmd)
         uint32_t frames;
         int stage=stage_number(cmd->arguments[0]),result=LIVEVIEW_RAW_START_INVALID;
         if (stage >= 0 && !number(cmd->arguments[1],&frames)) {
-            if (cmd->argument_count == 2) result=liveview_remote_record_start(stage,frames,id);
+            if (!cmd->arguments[2]) result=liveview_remote_record_start(stage,frames,id);
             else if (stage == 0 && !strcmp(cmd->arguments[2],"BPR")) result=liveview_remote_bpr_record_start(frames,id);
         }
         if (result == LIVEVIEW_RAW_START_OK) response(id,"{\"ok\":true,\"accepted\":\"recording\"}");
@@ -720,7 +719,7 @@ static int app_list_settings(const char *module,char *out,size_t capacity)
 }
 static const char *const app_read_commands[] = {
     "GET system status", "GET liveview status", "GET nuc status", "GET tdc status", "GET ffc status", "GET raw status",
-    "GET tdc diagnostic",
+    "GET tdc diagnostic", "GET liveview performance", "GET liveview tone_curve",
     "GET gamma enable", "SET gamma enable <value>", "GET shutter state", "SET shutter state <value>",
     "GET sensor temperature", "GET lens temperature",
     "GET sensor gsk", "SET sensor gsk <0x0000-0x03FF>"
@@ -773,6 +772,38 @@ static int app_list_commands(const char *module,char *out,size_t capacity)
         app_list_item(out,capacity,&used,&first,"@0 ACK <transfer_id> OK|ERROR|RETRY"))) return -1;
     return app_append(out,capacity,&used,"]}");
 }
+static const char *app_tone_curve_json(char *out, size_t capacity)
+{
+    LIVEVIEW_TONE_CURVE curve;
+    const char *error = liveview_read_tone_curve(&curve);
+    if (error) return error;
+    size_t used = 0;
+    if (app_append(out, capacity, &used,
+        "{\"ok\":true,\"module\":\"liveview\",\"parameter\":\"tone_curve\",\"readback\":\"isp_api\","
+        "\"pipeline_id\":%u,\"agc\":\"%s\",\"revision\":%" PRIu64 ",\"enabled\":%s,\"mode\":%u,"
+        "\"manual_lut_active\":%s,\"auto_select\":%u,\"input_scale\":%s,"
+        "\"normalization_offset_dn\":%u,\"normalization_gain\":%u,"
+        "\"x_domain\":\"normalized_raw12_before_x16\",\"y_max\":4095,\"input_yv_blend\":[",
+        (unsigned)curve.pipeline_id, curve.agc, curve.revision,
+        curve.enabled ? "true" : "false", curve.mode,
+        curve.enabled && curve.manual ? "true" : "false", curve.auto_select,
+        curve.enabled && curve.manual && curve.revision ? "16" : "null",
+        curve.normalization_offset_dn, curve.normalization_gain))
+        return "TONE_CURVE_RESPONSE_TOO_LARGE";
+    for (unsigned i = 0; i < 9; ++i)
+        if (app_append(out, capacity, &used, "%s%u", i ? "," : "", (unsigned)curve.input_yv_blend[i]))
+            return "TONE_CURVE_RESPONSE_TOO_LARGE";
+    if (app_append(out, capacity, &used, "],\"manual_left\":[")) return "TONE_CURVE_RESPONSE_TOO_LARGE";
+    for (unsigned i = 0; i < 65; ++i)
+        if (app_append(out, capacity, &used, "%s[%u,%u]", i ? "," : "", i * 32U, (unsigned)curve.left[i]))
+            return "TONE_CURVE_RESPONSE_TOO_LARGE";
+    if (app_append(out, capacity, &used, "],\"manual_right\":[")) return "TONE_CURVE_RESPONSE_TOO_LARGE";
+    for (unsigned i = 0; i < 17; ++i)
+        if (app_append(out, capacity, &used, "%s[%u,%u]", i ? "," : "", 2048U + i * 128U, (unsigned)curve.right[i]))
+            return "TONE_CURVE_RESPONSE_TOO_LARGE";
+    return app_append(out, capacity, &used, "]}") ? "TONE_CURVE_RESPONSE_TOO_LARGE" : NULL;
+}
+
 static const char *app_tdc_diagnostic_json(char *out, size_t capacity)
 {
     TDC_DIAGNOSTIC result;
@@ -834,7 +865,8 @@ static void execute(char *line)
         return;
     }
     if (cmd.kind==VCOM_APP_EXECUTE) { execute_operation(id,&cmd);return; }
-    int readonly=cmd.kind==VCOM_APP_CFG_GET || cmd.kind==VCOM_APP_STATUS || cmd.kind==VCOM_APP_TDC_DIAGNOSTIC || cmd.kind==VCOM_APP_GAMMA_GET ||
+    int readonly=cmd.kind==VCOM_APP_CFG_GET || cmd.kind==VCOM_APP_STATUS || cmd.kind==VCOM_APP_PERFORMANCE ||
+        cmd.kind==VCOM_APP_TONE_CURVE || cmd.kind==VCOM_APP_TDC_DIAGNOSTIC || cmd.kind==VCOM_APP_GAMMA_GET ||
         cmd.kind==VCOM_APP_SHUTTER_GET || cmd.kind==VCOM_APP_GSK_GET ||
         cmd.kind==VCOM_APP_LIST_MODULES || cmd.kind==VCOM_APP_LIST_COMMANDS || cmd.kind==VCOM_APP_LIST_SETTINGS;
     if (!readonly && nuc_epoch) { error_response(id,"NUC_BUSY");return; }
@@ -897,8 +929,19 @@ runtime_reply:
     }
     case VCOM_APP_STATUS:
         if (app_status_json(cmd.module,json,sizeof(json))) { error_response(id,"STATUS_FAILED");return; }break;
+    case VCOM_APP_PERFORMANCE:
+        if (liveview_format_performance(json, sizeof(json))) {
+            error_response(id, "PERFORMANCE_RESPONSE_FAILED");
+            return;
+        }
+        break;
     case VCOM_APP_TDC_DIAGNOSTIC: {
         const char *error = app_tdc_diagnostic_json(json, sizeof(json));
+        if (error) { error_response(id, error);return; }
+        break;
+    }
+    case VCOM_APP_TONE_CURVE: {
+        const char *error = app_tone_curve_json(json, sizeof(json));
         if (error) { error_response(id, error);return; }
         break;
     }

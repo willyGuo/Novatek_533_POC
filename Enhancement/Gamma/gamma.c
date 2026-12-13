@@ -1,50 +1,15 @@
 #include "gamma.h"
+#include "../../Pipeline/menu.h"
 
-#include <limits.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "../../Config/hardware_config.h"
 #include "../../Pipeline/liveview.h"
 #include "vendor_isp.h"
 
-#define MENU_OPTION_REFRESH (-2)
-
 static int g_gamma_ready;
 static IQT_GAMMA_PARAM g_gamma_runtime;
-
-static int gamma_read_option(void)
-{
-	char buf[32];
-	char *end;
-	unsigned long value;
-
-	printf(">> ");
-	if (fgets(buf, sizeof(buf), stdin) == NULL) {
-		return -1;
-	}
-	if (buf[0] == 'q' || buf[0] == 'Q') {
-		return -1;
-	}
-
-	value = strtoul(buf, &end, 0);
-	if (end == buf) {
-		if (buf[0] != '\n' && buf[0] != '\r') {
-			printf("Invalid option\n");
-		}
-		return MENU_OPTION_REFRESH;
-	}
-	while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') {
-		end++;
-	}
-	if (*end != '\0' || value > INT_MAX) {
-		printf("Invalid option\n");
-		return MENU_OPTION_REFRESH;
-	}
-
-	return (int)value;
-}
 
 HD_RESULT gamma_init_from_isp(void)
 {
@@ -140,12 +105,12 @@ int gamma_menu_run(void)
 		       gamma_is_enabled() ? "on" : "off");
 		printf("Changes apply to the current ISP runtime only.\n");
 
-		option = gamma_read_option();
+		option = menu_read_option();
 		switch (option) {
 		case 1:
 			printf("Gamma (0: off, 1: on, runtime: %s)\n",
 			       gamma_is_enabled() ? "on" : "off");
-			value = gamma_read_option();
+			value = menu_read_option();
 			if (value == -1 || value == MENU_OPTION_REFRESH) {
 				break;
 			}

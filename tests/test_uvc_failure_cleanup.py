@@ -54,14 +54,16 @@ static pthread_mutex_t mock_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mock_cond = PTHREAD_COND_INITIALIZER;
 static unsigned char encoded[64], transfer[UVC_TRANSFER_BUFFER_COUNT][64];
 static int wait_fail, release_fail, map_fail, unmap_fail, enc_close_fail, free_fail;
-static int cdc_stop_fail, thread_create_fail, thread_create_calls, snapshot_pending;
+static int cdc_stop_fail, thread_create_fail, thread_create_calls;
 static int enc_stop_fail, cache_fail;
 static unsigned encoder_stops;
-static unsigned cdc_stopped, cdc_freed, usb_closed, release_calls, free_calls, snapshots;
+static unsigned cdc_stopped, cdc_freed, usb_closed, release_calls, free_calls;
 static unsigned supplied, pulled, released, usb_started, usb_completed, usb_permits;
 static UINT64 usb_timestamps[4];
-static UINT64 snapshot_timestamp;
 static UVAC_STRM_FRM active_usb;
+static int record_copy_sync;
+static unsigned copy_sync_calls, copy_sync_sizes[4];
+static void *copy_sync_addresses[4];
 
 static void wait_for(const unsigned *value, unsigned target)
 {
@@ -83,11 +85,10 @@ static void fresh(UVC_OUTPUT *o)
     o->host_streaming=1; o->host_session=1;
     g_uvc_output=o;
     wait_fail=release_fail=map_fail=unmap_fail=enc_close_fail=free_fail=0;
-    cdc_stop_fail=thread_create_fail=thread_create_calls=snapshot_pending=0;
+    cdc_stop_fail=thread_create_fail=thread_create_calls=0;
     enc_stop_fail=cache_fail=0; encoder_stops=0;
-    cdc_stopped=cdc_freed=usb_closed=release_calls=free_calls=snapshots=0;
+    cdc_stopped=cdc_freed=usb_closed=release_calls=free_calls=0;
     supplied=pulled=released=usb_started=usb_completed=usb_permits=0;
-    snapshot_timestamp=0;
 }
 static void supply(unsigned count)
 {
@@ -106,6 +107,12 @@ static HD_RESULT hd_common_mem_cache_sync(void *p, unsigned n, int direction)
 {
     assert(p && n);
     if (cache_fail) { --cache_fail; return -11; }
+    if (record_copy_sync) {
+        assert(direction == HD_COMMON_MEM_DMA_FROM_DEVICE && copy_sync_calls < 4);
+        copy_sync_addresses[copy_sync_calls] = p;
+        copy_sync_sizes[copy_sync_calls++] = n;
+        return HD_OK;
+    }
     if (direction==HD_COMMON_MEM_DMA_TO_DEVICE) {
         assert(n==16 && (p==transfer[0] || p==transfer[1]));
     } else {
@@ -150,31 +157,6 @@ static int UVAC_WaitStrmDone(int stream)
     pthread_mutex_unlock(&mock_lock);
     return ret;
 }
-static void uvc_save_mjpeg_snapshot(uintptr_t va, unsigned size, UINT64 timestamp)
-{
-    pthread_mutex_lock(&mock_lock);
-    assert(released>=timestamp/33000);
-    UVAC_STRM_FRM f={.addr=va,.va=va,.size=size,.timestamp=timestamp};
-    expect_copy(&f);
-    ++snapshots;
-    snapshot_timestamp=timestamp;
-    snapshot_pending=0;
-    pthread_cond_broadcast(&mock_cond);
-    pthread_mutex_unlock(&mock_lock);
-}
-static int uvc_mjpeg_snapshot_is_pending(void)
-{
-    pthread_mutex_lock(&mock_lock);
-    int pending=snapshot_pending;
-    pthread_mutex_unlock(&mock_lock);
-    return pending;
-}
-static void uvc_cancel_mjpeg_snapshot(void)
-{
-    pthread_mutex_lock(&mock_lock);
-    snapshot_pending=0;
-    pthread_mutex_unlock(&mock_lock);
-}
 static int hd_videoenc_get(int path, int key, HD_VIDEOENC_BUFINFO *b)
 {
     assert(path && key==HD_VIDEOENC_PARAM_BUFINFO);
@@ -210,9 +192,9 @@ static int hd_videoenc_pull_out_buf(int path, HD_VIDEOENC_BS *b, int timeout)
     /* This fixture drives the output workers directly. Simulate the pending
      * input for each encoded result. test_uvc_jpeg_completion uses real pushes. */
     pthread_mutex_lock(&g_uvc_transfer_lock);
-    g_uvc_output->jpeg_pending=1;
-    g_uvc_output->jpeg_done=0;
+    g_uvc_output->jpeg_state=UVC_JPEG_WAITING;
     g_uvc_output->jpeg_timestamp=b->timestamp;
+    g_uvc_output->jpeg_host_session=g_uvc_output->host_streaming ? g_uvc_output->host_session : 0;
     pthread_mutex_unlock(&g_uvc_transfer_lock);
 #endif
     return HD_OK;
@@ -269,12 +251,12 @@ static int create_worker(pthread_t *id, const pthread_attr_t *attr,
 #define pthread_create create_worker
 '''
 MAIN = r'''
-static void wait_failed(UVC_OUTPUT *o)
+static void wait_stop_requested(UVC_OUTPUT *o)
 {
     const struct timespec delay={0,1000000};
-    for (unsigned i=0;i<3000 && !__atomic_load_n(&o->failed,__ATOMIC_ACQUIRE);++i)
+    for (unsigned i=0;i<3000 && !__atomic_load_n(&o->exit_requested,__ATOMIC_RELAXED);++i)
         nanosleep(&delay,NULL);
-    assert(__atomic_load_n(&o->failed,__ATOMIC_ACQUIRE));
+    assert(__atomic_load_n(&o->exit_requested,__ATOMIC_RELAXED));
 }
 
 static void wait_queue(UVC_OUTPUT *o, unsigned count)
@@ -290,8 +272,54 @@ static void wait_queue(UVC_OUTPUT *o, unsigned count)
     assert(0 && "transfer queue did not reach expected depth");
 }
 
+static void test_jpeg_copy_runs(void)
+{
+    HD_VIDEOENC_BUFINFO buffer = {.buf_info = {(uintptr_t)encoded, sizeof(encoded)}};
+    UVC_TRANSFER_BUFFER slot = {.va = (uintptr_t)transfer[0]};
+    HD_VIDEOENC_BS bs = {.pack_num = 4, .timestamp = 123, .video_pack = {
+        {(uintptr_t)encoded + 48, 8}, {(uintptr_t)encoded + 64, 0},
+        {(uintptr_t)encoded + 56, 8}, {(uintptr_t)encoded, 8}
+    }};
+    for (unsigned i = 0; i < sizeof(encoded); ++i) encoded[i] = (unsigned char)i;
+    record_copy_sync = 1;
+    assert(uvc_uncopied_jpeg_size(&bs)==24);
+    bs.pack_num=5;
+    assert(!uvc_uncopied_jpeg_size(&bs));
+    bs.pack_num=4;
+    assert(uvc_copy_mjpeg(&slot, 24, &buffer, (uintptr_t)encoded, &bs) == HD_OK);
+    assert(copy_sync_calls == 2 && copy_sync_addresses[0] == encoded + 48 && copy_sync_sizes[0] == 16);
+    assert(copy_sync_addresses[1] == encoded && copy_sync_sizes[1] == 8);
+    assert(slot.size == 24 && slot.timestamp == 123);
+    assert(!memcmp(transfer[0], encoded + 48, 16) && !memcmp(transfer[0] + 16, encoded, 8));
+
+    copy_sync_calls = 0;
+    bs.pack_num = 3;
+    bs.video_pack[0].phy_addr = (uintptr_t)encoded;
+    bs.video_pack[1].phy_addr = (uintptr_t)encoded + 16;
+    bs.video_pack[1].size = 8;
+    bs.video_pack[2].phy_addr = (uintptr_t)encoded + 24;
+    assert(uvc_copy_mjpeg(&slot, 24, &buffer, (uintptr_t)encoded, &bs) == HD_OK);
+    assert(copy_sync_calls == 2 && copy_sync_addresses[0] == encoded && copy_sync_sizes[0] == 8);
+    assert(copy_sync_addresses[1] == encoded + 16 && copy_sync_sizes[1] == 16);
+    assert(!memcmp(transfer[0], encoded, 8) && !memcmp(transfer[0] + 8, encoded + 16, 16));
+
+    bs.timestamp = 456;
+    copy_sync_calls = 0;
+    cache_fail = 1;
+    assert(uvc_copy_mjpeg(&slot, 24, &buffer, (uintptr_t)encoded, &bs) == -11);
+    assert(!copy_sync_calls && slot.size == 24 && slot.timestamp == 123);
+    assert(uvc_copy_mjpeg(&slot, 23, &buffer, (uintptr_t)encoded, &bs) == HD_ERR_NG);
+    bs.video_pack[2].phy_addr = (uintptr_t)encoded + 65;
+    bs.video_pack[2].size = 0;
+    assert(uvc_copy_mjpeg(&slot, 24, &buffer, (uintptr_t)encoded, &bs) == HD_ERR_NG);
+    assert(slot.size == 24 && slot.timestamp == 123);
+    record_copy_sync = 0;
+    puts("PASS: contiguous JPEG packs use one cache sync per run; gaps and ring wrap preserve stream bytes");
+}
+
 int main(void)
 {
+    test_jpeg_copy_runs();
     UVC_OUTPUT o;
     fresh(&o);
     assert(uvc_output_start(&o)==HD_OK);
@@ -301,7 +329,7 @@ int main(void)
     wait_for(&released,3); /* Encoder releases frame 2 and drops 3 while USB holds frame 1. */
     permit_usb(2);
     wait_for(&usb_completed,2);
-    assert(uvc_output_stop(&o)==HD_OK && o.queue_drops==1);
+    assert(uvc_output_stop(&o)==HD_OK && usb_started==2);
     assert(usb_timestamps[0]==33000 && usb_timestamps[1]==66000);
     assert(uvc_output_close(&o)==HD_OK && free_calls==3 && !o.transfer[0].va);
     puts("PASS: real encoder/USB workers overlap with two independent slots; full queue drops preview without blocking encoder");
@@ -320,20 +348,24 @@ int main(void)
     assert(usb_timestamps[1]==99000);
     assert(uvc_output_close(&o)==HD_OK);
 
-    fresh(&o); o.host_streaming=0; snapshot_pending=1;
+    fresh(&o); o.host_streaming=0;
     assert(uvc_output_start(&o)==HD_OK);
-    supply(1); wait_for(&snapshots,1);
+    supply(1); wait_for(&released,1);
     assert(uvc_output_close(&o)==HD_OK && !usb_started);
-    puts("PASS: a queued frame from the prior host session is discarded; snapshot-only works after encoder release");
+    puts("PASS: a queued frame from the prior host session is discarded; with no host the encoder still drains");
 
     fresh(&o); wait_fail=1; cdc_stop_fail=1;
-    assert(uvc_output_start(&o)==HD_OK); supply(1); wait_failed(&o);
+    assert(uvc_output_start(&o)==HD_OK); supply(1); wait_stop_requested(&o);
+    UVC_OUTPUT_STATS stats;
+    uvc_output_get_stats(&o,&stats);
+    assert(stats.usb_queued==1 && !stats.usb_done && stats.usb_errors==1);
+    assert(!stats.usb_us && !stats.usb_max_us && !stats.queue_full);
     assert(uvc_output_close(&o)!=HD_OK && !usb_closed && !free_calls);
     assert(o.uvac_frame_pending && o.transfer[0].va && o.transfer[1].va);
     assert(uvc_output_close(&o)==HD_OK && usb_closed==1 && cdc_freed==1 && free_calls==3);
 
     fresh(&o); release_fail=2;
-    assert(uvc_output_start(&o)==HD_OK); supply(1); wait_failed(&o);
+    assert(uvc_output_start(&o)==HD_OK); supply(1); wait_stop_requested(&o);
     assert(uvc_output_close(&o)==-7 && o.bitstream_held && !free_calls && !usb_started);
     assert(o.held_bitstream.timestamp==33000); /* Retry uses the original descriptor. */
     assert(uvc_output_close(&o)==HD_OK && release_calls==3 && free_calls==3);
@@ -351,7 +383,7 @@ int main(void)
     assert(uvc_output_close(&o)==HD_OK && free_calls==4);
 
     fresh(&o); map_fail=1;
-    assert(uvc_output_start(&o)==HD_OK); wait_failed(&o);
+    assert(uvc_output_start(&o)==HD_OK); wait_stop_requested(&o);
     assert(uvc_output_close(&o)==HD_OK && !pulled);
     fresh(&o); thread_create_fail=2;
     assert(uvc_output_start(&o)!=HD_OK);
@@ -367,8 +399,8 @@ def main():
     env = dict(os.environ)
     env["PATH"] = str(Path(cc).parent) + os.pathsep + env.get("PATH", "")
     source = (ROOT / "Pipeline/UVC/uvc_output.c").read_text(encoding="utf-8")
-    a = source.index('static HD_RESULT uvc_copy_mjpeg')
-    b = source.index('HD_RESULT uvc_output_request_mjpeg_snapshot', a)
+    a = source.index('static HD_RESULT uvc_copy_jpeg_run')
+    b = source.index('HD_RESULT uvc_output_open(', a)
     selected = source[a:b] + source[source.index('HD_RESULT uvc_output_start'):]
     with tempfile.TemporaryDirectory(prefix="uvc_cleanup_") as name:
         tmp = Path(name)
@@ -378,7 +410,7 @@ def main():
         exe = tmp / "uvc.exe"
         subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(tmp),
                         "-I", str(ROOT), str(unit), "-pthread", "-o", str(exe)], env=env, check=True)
-        subprocess.run([str(exe)], env=env, check=True)
+        subprocess.run([str(exe)], env=env, check=True, timeout=15)
 
 
 if __name__ == "__main__":

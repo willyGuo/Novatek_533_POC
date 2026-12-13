@@ -37,6 +37,9 @@ int nuc_table_is_loaded(void);
 void nuc_set_enabled(int enable);
 int nuc_is_enabled(void);
 
+/* The RAW worker may defer the negative plane to the following FFC pass
+ * by passing zero for b_minus_pa. Calibration always applies both planes. */
+int nuc_has_negative_offset(void);
 HD_RESULT nuc_apply(HD_VIDEO_FRAME *in_frame,
 		    HD_VIDEO_FRAME *out_frame,
 		    UINTPTR k_frame_pa,

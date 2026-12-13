@@ -13,7 +13,7 @@ from test_virtual_com import HARNESS, ROOT, TDC_DIAGNOSTIC_SOURCE
 
 CONFIG = r'''
 #include "Pipeline/command/application_command.h"
-#define CFG_SETTING_COUNT 45
+#define CFG_SETTING_COUNT 30
 static APP_CONFIG_SETTING fixture_settings[CFG_SETTING_COUNT];
 static char fixture_values[CFG_SETTING_COUNT][48], last_key[128];
 static int gamma_enabled;
@@ -67,6 +67,8 @@ int main(int argc,char **argv)
     assert(!virtual_com_start());virtual_com_link_up();
     rx("@1 GET sensor temperature\r\n");wait_reply(1,"HELLO_REQUIRED");
     assert(!sensor_reads && !lens_reads);
+    rx("@6100 GET liveview performance\r\n");wait_reply(6100,"HELLO_REQUIRED");
+    assert(!performance_reads);
     rx("@2 HELLO\r\n");wait_reply(2,"\"protocol\":1");assert(!strstr(reply,"command_api"));
     assert(strstr(reply,"\"sensor_temperature\":true") && strstr(reply,"\"lens_temperature\":true"));
     assert(strstr(reply,"\"tdc_raw_calibration\":true") && strstr(reply,"\"tdc_sensor\":"));
@@ -82,6 +84,28 @@ int main(int argc,char **argv)
     mock_tdc_ready=0;
     rx("@177 GET tdc diagnostic\r\n");wait_reply(177,"TDC_DIAGNOSTIC_LIVEVIEW_REQUIRED");
     mock_tdc_ready=1;
+    rx("@6000 LIST liveview commands\r\n");wait_reply(6000,"GET liveview tone_curve");
+    assert(strstr(reply,"GET liveview performance"));
+    rx("@6101 GET liveview performance\r\n");wait_reply(6101,"\"usb_done\":110");
+    performance_failed=1;
+    rx("@6102 GET liveview performance\r\n");wait_reply(6102,"PERFORMANCE_RESPONSE_FAILED");
+    performance_failed=0;
+    rx("@6103 GET liveview performance extra\r\n");wait_reply(6103,"BAD_REQUEST");
+    rx("@6104 SET liveview performance 1\r\n");wait_reply(6104,"UNKNOWN_PARAMETER");
+    rx("@6105 GET system performance\r\n");wait_reply(6105,"UNKNOWN_PARAMETER");
+    assert(performance_reads==2 && !last_key[0]);
+    rx("@6001 GET liveview tone_curve\r\n");wait_reply(6001,"\"manual_right\"");
+    tone_read_state=1;
+    rx("@6002 GET liveview tone_curve\r\n");wait_reply(6002,"TONE_CURVE_LIVEVIEW_REQUIRED");
+    tone_read_state=2;
+    rx("@6003 GET liveview tone_curve\r\n");wait_reply(6003,"TONE_CURVE_READ_FAILED");
+    tone_read_state=3;
+    rx("@6004 GET liveview tone_curve\r\n");wait_reply(6004,"\"manual_lut_active\":false");
+    tone_read_state=4;
+    rx("@6005 GET liveview tone_curve\r\n");wait_reply(6005,"\"manual_lut_active\":false");
+    tone_read_state=0;
+    rx("@6006 GET liveview tone_curve extra\r\n");wait_reply(6006,"BAD_REQUEST");
+    rx("@6007 SET liveview tone_curve 1\r\n");wait_reply(6007,"UNKNOWN_PARAMETER");
     rx("@171 GET tdc status\r\n");wait_reply(171,"\"tdc_active\":false");
     rx("@172 EXEC tdc CAPTURE\r\n");wait_reply(172,"\"sensor_c\":31.125");
     assert(strstr(reply,"\"lens_c\":-5.0625"));
@@ -103,6 +127,10 @@ int main(int argc,char **argv)
     rx("@152 SET liveview sensor_fps 60\r\n");wait_reply(152,"UNKNOWN_PARAMETER");
     rx("@153 GET liveview sensor_fps\r\n");wait_reply(153,"UNKNOWN_PARAMETER");
     rx("@187 SET liveview output_mode 1\r\n");wait_reply(187,"UNKNOWN_PARAMETER");
+    rx("@188 GET weighted_mapping fast_optimize_enable\r\n");wait_reply(188,"UNKNOWN_PARAMETER");
+    rx("@189 SET weighted_mapping fast_optimize_strength_percent 100\r\n");wait_reply(189,"UNKNOWN_PARAMETER");
+    rx("@6010 GET weighted_mapping lut_update_interval_frames\r\n");wait_reply(6010,"UNKNOWN_PARAMETER");
+    rx("@6011 SET percentile_linear lut_update_interval_frames 8\r\n");wait_reply(6011,"UNKNOWN_PARAMETER");
     rx("@100 LIST system modules\r\n");wait_reply(100,"weighted_mapping");
     rx("@101 LIST system settings\r\n");wait_reply(101,"\"persistent\":false");
     rx("@178 SET tdc sensor_reference_temperature_c -10.5\r\n");wait_reply(178,"\"apply\":\"immediate\"");
@@ -115,8 +143,11 @@ int main(int argc,char **argv)
     rx("@185 GET tdc enable\r\n");wait_reply(185,"UNKNOWN_PARAMETER");
     rx("@102 LIST system commands\r\n");wait_reply(102,"EXEC firmware ENTER DFU");
     assert(strstr(reply,"GET sensor temperature") && !strstr(reply,"TDC TEMPERATURE"));
-    rx("@103 LIST temporal_basic settings\r\n");wait_reply(103,"raw_temporal_denoise_history_shift");
-    assert(!strstr(reply,"spatial_enable"));
+    rx("@103 LIST percentile_linear settings\r\n");wait_reply(103,"agc_histogram_p1_p99_temporal_previous_percent");
+    assert(!strstr(reply,"agc_weighted_"));
+    rx("@6012 LIST temporal_basic settings\r\n");wait_reply(6012,"UNKNOWN_MODULE");
+    rx("@6013 GET spatial_mean enable\r\n");wait_reply(6013,"UNKNOWN_MODULE");
+    rx("@6014 SET temporal_motion enable 1\r\n");wait_reply(6014,"UNKNOWN_MODULE");
     rx("@104 LIST sensor commands\r\n");wait_reply(104,"GET sensor temperature");
     assert(!strstr(reply,"GET lens temperature"));
     assert(strstr(reply,"GET sensor gsk") && strstr(reply,"SET sensor gsk"));
@@ -173,6 +204,8 @@ int main(int argc,char **argv)
     rx("@133 SET weighted_mapping enable 1\r\n");wait_reply(133,"NUC_BUSY");
     rx("@134 GET nuc enable\r\n");wait_reply(134,"\"value\":\"1\"");
     rx("@135 GET nuc status\r\n");wait_reply(135,"\"nuc_phase\":1");
+    rx("@6106 GET liveview performance\r\n");wait_reply(6106,"\"captured\":120");
+    assert(nuc_phase==1);
     rx("@136 EXEC nuc CAPTURE LOW\r\n");wait_reply(136,"\"nuc_phase\":1");
     rx("@137 EXEC nuc FINISH LOW\r\n");wait_reply(137,"\"nuc_phase\":2");
     rx("@138 EXEC nuc CAPTURE HIGH\r\n");wait_reply(138,"\"nuc_phase\":2");
@@ -198,6 +231,8 @@ int main(int argc,char **argv)
     rx("@148 GET lens temperature\r\n");wait_reply(148,"CFG_UPLOAD_BUSY");assert(lens_reads==lens_before);
     rx("@149 SET liveview fps 30\r\n");wait_reply(149,"CFG_UPLOAD_BUSY");
     rx("@150 GET liveview fps\r\n");wait_reply(150,"\"value\":\"1\"");
+    rx("@6107 GET liveview performance\r\n");wait_reply(6107,"\"captured\":120");
+    assert(virtual_com_upload_busy() && performance_reads==4);
     snprintf(line,sizeof(line),"@151 FILE ABORT %u\r\n",upload_token);
     rx(line);wait_reply(151,"upload_abort");
     /* Retired commands must fail without changing settings or runtime state. */
@@ -239,11 +274,116 @@ int main(int argc,char **argv)
 '''
 
 
+TONE_READBACK_PREFIX = r'''
+#include <assert.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include "Pipeline/liveview.h"
+#include "Enhancement/AGC/agc_mode.h"
+#include "Enhancement/AGC/agc_weighted.h"
+#define IQ_TONE_LEFT_NUM 65
+#define IQ_TONE_RIGHT_NUM 17
+#define IQ_TONE_INPUT_YV_BLD_NUM 9
+#define IQ_OP_TYPE_MANUAL 1
+#define IQT_ITEM_TONE_PARAM 70
+#define HD_OK 0
+typedef struct {
+    uint32_t id;
+    struct {
+        int enable, mode, auto_sel;
+        uint16_t manual_lut_left[65], manual_lut_right[17];
+        uint8_t tone_in_yv_blend_lut[9];
+    } tone;
+} IQT_TONE_PARAM;
+static struct {
+    int running;
+#define liveview_is_stopping(s) ((s)->stop_requested)
+    struct { int stop_requested; uint64_t weighted_tone_revision; AGC_WEIGHTED_TONE weighted_tone; } stream[1];
+} g_liveview;
+static uint32_t g_thermal_pipeline_id = 3;
+static int g_manual_calibration_lock, lifecycle_locked, reads, failure;
+static AGC_MODE mode = AGC_MODE_WEIGHTED;
+static IQT_TONE_PARAM fixture;
+void liveview_control_lock(void) { assert(!lifecycle_locked); lifecycle_locked = 1; }
+void liveview_control_unlock(void) {
+    assert(lifecycle_locked && !g_manual_calibration_lock); lifecycle_locked = 0;
+}
+int pthread_mutex_lock(int *lock) { assert(lifecycle_locked && !*lock); *lock = 1; return 0; }
+int pthread_mutex_unlock(int *lock) { assert(lifecycle_locked && *lock); *lock = 0; return 0; }
+AGC_MODE agc_mode_get(void) { assert(g_manual_calibration_lock); return mode; }
+static int vendor_isp_get_iq(int item, IQT_TONE_PARAM *out) {
+    assert(item == IQT_ITEM_TONE_PARAM && out->id == 3);
+    assert(lifecycle_locked && g_manual_calibration_lock);
+    ++reads;
+    *out = fixture;
+    return failure;
+}
+'''
+TONE_READBACK_MAIN = r'''
+int main(void) {
+    LIVEVIEW_TONE_CURVE out;
+    assert(!strcmp(liveview_read_tone_curve(&out), "TONE_CURVE_LIVEVIEW_REQUIRED"));
+    assert(reads == 0 && out.agc == NULL && out.revision == 0);
+    g_liveview.running = 1;
+    g_liveview.stream[0].stop_requested = 1;
+    assert(!strcmp(liveview_read_tone_curve(&out), "TONE_CURVE_LIVEVIEW_REQUIRED"));
+    assert(reads == 0);
+    g_liveview.stream[0].stop_requested = 0;
+    fixture.id = 3;
+    fixture.tone.enable = 1;
+    fixture.tone.mode = IQ_OP_TYPE_MANUAL;
+    fixture.tone.auto_sel = 4;
+    for (unsigned i = 0; i < 65; ++i) fixture.tone.manual_lut_left[i] = 31 + i * 17;
+    for (unsigned i = 0; i < 17; ++i) fixture.tone.manual_lut_right[i] = 2021 + i * 43;
+    for (unsigned i = 0; i < 9; ++i) fixture.tone.tone_in_yv_blend_lut[i] = i * 7;
+    g_liveview.stream[0].weighted_tone_revision = UINT64_C(4294967301);
+    g_liveview.stream[0].weighted_tone.input_offset_dn = 2380;
+    g_liveview.stream[0].weighted_tone.input_gain_shift = 5;
+    assert(liveview_read_tone_curve(&out) == NULL);
+    assert(reads == 1 && !lifecycle_locked && !g_manual_calibration_lock);
+    assert(out.pipeline_id == 3 && out.enabled && out.manual && out.mode == 1 && out.auto_select == 4);
+    assert(out.revision == UINT64_C(4294967301) && !strcmp(out.agc, "weighted_mapping"));
+    assert(out.normalization_offset_dn == 2380 && out.normalization_gain == 32);
+    assert(!memcmp(out.left, fixture.tone.manual_lut_left, sizeof(out.left)));
+    assert(!memcmp(out.right, fixture.tone.manual_lut_right, sizeof(out.right)));
+    assert(!memcmp(out.input_yv_blend, fixture.tone.tone_in_yv_blend_lut, sizeof(out.input_yv_blend)));
+    /* A later SDK read must be returned, rather than a cached worker curve. */
+    fixture.tone.manual_lut_left[3] = 4090;
+    fixture.tone.enable = 0;
+    fixture.tone.mode = 0;
+    mode = AGC_MODE_HISTOGRAM_P1_P99_CPU;
+    assert(liveview_read_tone_curve(&out) == NULL);
+    assert(out.left[3] == 4090 && !out.enabled && !out.manual && !strcmp(out.agc, "percentile_linear"));
+    failure = -1;
+    assert(!strcmp(liveview_read_tone_curve(&out), "TONE_CURVE_READ_FAILED"));
+    assert(out.agc == NULL && out.revision == 0 && out.left[3] == 0);
+    assert(!lifecycle_locked && !g_manual_calibration_lock);
+    failure = 0;
+    mode = AGC_MODE_OFF;
+    assert(liveview_read_tone_curve(&out) == NULL && !strcmp(out.agc, "off"));
+    puts("PASS: current ISP tables, complete copy, 64-bit revision, lock ordering, stopped and failed reads");
+}
+'''
+
+
+def check_tone_readback(cc, env):
+    source = (ROOT / "Pipeline/liveview.c").read_text(encoding="utf-8")
+    function = re.search(r"^const char \*liveview_read_tone_curve\(.*?^\}", source, re.M | re.S).group(0)
+    with tempfile.TemporaryDirectory(prefix="tone_readback_") as folder:
+        unit, exe = Path(folder) / "readback.c", Path(folder) / "readback.exe"
+        unit.write_text(TONE_READBACK_PREFIX + function + TONE_READBACK_MAIN, encoding="utf-8")
+        subprocess.run([cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-I", str(ROOT), str(unit), "-o", str(exe)], check=True, env=env)
+        subprocess.run([str(exe)], check=True, env=env, timeout=10)
+
+
 def main():
     compiler = shutil.which(os.environ.get("CC", "gcc"))
     assert compiler
     env = dict(os.environ)
     env["PATH"] = str(Path(compiler).parent) + os.pathsep + env.get("PATH", "")
+    check_tone_readback(compiler, env)
     harness = HARNESS.split("int main(int argc,char **argv)", 1)[0]
     harness = harness.replace("wire[8*1024*1024]", "wire[16*1024*1024]")
     harness = harness.replace('#include "Pipeline/frame_trace.h"', '')
@@ -284,17 +424,42 @@ def main():
             if kind == 1:
                 replies[request] = json.loads(data)
         schema = replies[101]["settings"]
-        assert len(schema) == 47 and sum(item["persistent"] for item in schema) == 45
+        assert len(schema) == 32 and sum(item["persistent"] for item in schema) == 30
+        for request in (102, 6000):
+            assert replies[request]["commands"].count("GET liveview performance") == 1
+        assert "GET liveview performance" not in replies[170]["commands"]
+        assert all(item["parameter"] != "performance" for item in schema)
+        perf = replies[6101]
+        assert perf == replies[6106] == replies[6107]
+        assert perf["ok"] and (perf["module"], perf["parameter"]) == ("liveview", "performance")
+        assert perf["jpeg_bytes"] == 4294967301 and perf["timing_us"]["usb"]["max"] == 5400
+        assert not replies[6102]["ok"] and replies[6102]["error"] == "PERFORMANCE_RESPONSE_FAILED"
+        print("PASS: performance GET is read-only during NUC/upload and returns one framed JSON object")
+        retired_modules = {"spatial_mean", "temporal_basic", "temporal_motion"}
+        assert retired_modules.isdisjoint(replies[100]["modules"])
+        assert all(retired_modules.isdisjoint(cmd.split()) for cmd in replies[102]["commands"])
+        assert all(replies[i]["error"] == "UNKNOWN_MODULE" for i in (6012, 6013, 6014))
         for component in ("sensor", "lens"):
             reference = next(item for item in schema if item["key"] == f"tdc_{component}_reference_temperature_c")
             assert (reference["min"], reference["max"], reference["step"], reference["apply"]) == (-40, 125, 0.1, "immediate")
         source = (ROOT / "Config/app_config.c").read_text(encoding="utf-8")
         block = source.split("static const APP_CONFIG_SETTING config_settings[] = {", 1)[1].split("};", 1)[0]
-        keys = set(re.findall(r'\{"([^"{}]+)"', block)) | {"raw_temporal_denoise_legacy_enable"}
+        keys = set(re.findall(r'\{"([^"{}]+)"', block))
         assert keys == {item["key"] for item in schema if item["persistent"]}
-        assert len(replies[103]["settings"]) == 4
-        assert all(replies[request]["error"] == "UNKNOWN_PARAMETER" for request in (152, 153, 187))
+        assert replies[103]["settings"] == [s for s in schema if s["module"] == "percentile_linear"]
+        assert all(replies[request]["error"] == "UNKNOWN_PARAMETER" for request in (152, 153, 187, 188, 189))
         diagnostic = replies[174]
+        tone = replies[6001]
+        assert tone["readback"] == "isp_api" and tone["pipeline_id"] == 2
+        assert tone["revision"] == 4294967301 and tone["agc"] == "weighted_mapping"
+        assert tone["enabled"] and tone["manual_lut_active"] and tone["input_scale"] == 16
+        assert tone["normalization_offset_dn"] == 2380 and tone["normalization_gain"] == 32
+        assert tone["manual_left"] == [[i * 32, i * 32] for i in range(65)]
+        assert tone["manual_right"] == [[2048 + i * 128, min(4095, 2048 + i * 128)] for i in range(17)]
+        assert tone["input_yv_blend"] == list(range(0, 57, 7))
+        assert not replies[6004]["enabled"] and replies[6004]["input_scale"] is None
+        assert replies[6005]["enabled"] and replies[6005]["input_scale"] is None
+        assert not replies[6005]["manual_lut_active"]
         assert diagnostic["synthetic"] and diagnostic["gfx"] and diagnostic["passed"] == diagnostic["total"] == 10
         assert len(diagnostic["points"]) == 10 and all(point["pass"] for point in diagnostic["points"])
         sixth = diagnostic["points"][5]
@@ -308,7 +473,7 @@ def main():
                                 "value": "0x016D", "apply": "immediate", "persistent": True}
         assert replies[165]["apply"] == "runtime_only" and replies[165]["persistent"] is False
         assert replies[186]["ok"] is False
-        print("PASS: 47 setting descriptors, exact 45-CFG coverage and unchanged binary CRC/header")
+        print("PASS: 32 setting descriptors, exact 30-CFG coverage and binary CRC/header")
 
 
 if __name__ == "__main__":

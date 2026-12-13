@@ -13,21 +13,6 @@ static UINT8 pseudo_u[256];
 static UINT8 pseudo_v[256];
 
 static PSEUDO_TYPE pseudo_type = PSEUDO_TYPE_NORMAL;
-// static const UINT8 pseudo_palettes[3][7][3] = {
-//     { /* Reverse: white to black. */
-//         {255, 255, 255}, {213, 213, 213}, {170, 170, 170},
-//         {128, 128, 128}, {85, 85, 85}, {43, 43, 43}, {0, 0, 0}
-//     },
-//     { /* Rainbow: violet to red. */
-//         {238, 130, 238}, {75, 0, 130}, {0, 0, 255},
-//         {0, 255, 0}, {255, 255, 0}, {255, 165, 0}, {255, 0, 0}
-//     },
-//     { /* Hot Iron: black to white. */
-//         {0, 0, 0}, {64, 0, 64}, {128, 0, 128},
-//         {255, 0, 0}, {255, 165, 0}, {255, 255, 0}, {255, 255, 255}
-//     }
-// };
-
 static const UINT8 pseudo_palettes[3][PSEUDO_POINT_NUM][3] = {
 
     /* =========================================================
@@ -98,7 +83,9 @@ static int pseudo_ive_inited;
 static pthread_mutex_t pseudo_lock = PTHREAD_MUTEX_INITIALIZER;
 static int pseudo_requested_mode = PSEUDO_TYPE_NORMAL;
 static int pseudo_frame_size;
+static UINTPTR pseudo_page_mask;
 static HD_RESULT pseudo_uninit_locked(void);
+static HD_RESULT pseudo_build_lut(void);
 
 const char *pseudo_mode_name(int mode)
 {
@@ -119,7 +106,7 @@ int pseudo_request_mode(int mode)
 {
     if (mode < 0 || mode > 3) return -1;
     pthread_mutex_lock(&pseudo_lock);
-    pseudo_requested_mode = mode;
+    __atomic_store_n(&pseudo_requested_mode, mode, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&pseudo_lock);
     return 0;
 }
@@ -129,8 +116,8 @@ int pseudo_set_mode(int mode)
     int ret = -1;
     pthread_mutex_lock(&pseudo_lock);
     if (mode >= 0 && mode <= 3 && !pseudo_ive_inited) {
-        pseudo_type = (PSEUDO_TYPE)mode;
-        pseudo_requested_mode = mode;
+        __atomic_store_n(&pseudo_type, (PSEUDO_TYPE)mode, __ATOMIC_RELAXED);
+        __atomic_store_n(&pseudo_requested_mode, mode, __ATOMIC_RELAXED);
         ret = 0;
     }
     pthread_mutex_unlock(&pseudo_lock);
@@ -179,11 +166,10 @@ static HD_RESULT pseudo_uninit_locked(void)
     return ret != HD_OK ? ret : output_ret;
 }
 
-/* Follow init_thermal_frame: common pool -> PA -> VA -> clear/cache. */
+/* The caller initializes and synchronizes each allocation before IVE use. */
 static HD_RESULT pseudo_alloc_buffer(HD_COMMON_MEM_VB_BLK *blk,
     UINTPTR *pa, UINTPTR *va, UINT32 size, const char *name)
 {
-    HD_RESULT ret;
     *blk = hd_common_mem_get_block(HD_COMMON_MEM_COMMON_POOL, size, DDR_ID0);
     if (*blk == 0 || *blk == HD_COMMON_MEM_VB_INVALID_BLK) {
         *blk = 0;
@@ -201,10 +187,7 @@ static HD_RESULT pseudo_alloc_buffer(HD_COMMON_MEM_VB_BLK *blk,
         printf("Pseudo %s mmap failed\n", name);
         return HD_ERR_NG;
     }
-    memset((void *)*va, 0, size);
-    ret = hd_common_mem_flush_cache((void *)*va, size);
-    if (ret != HD_OK) printf("Pseudo %s flush failed=%d\n", name, ret);
-    return ret;
+    return HD_OK;
 }
 
 static HD_RESULT pseudo_init_locked(int Y_size)
@@ -213,6 +196,9 @@ static HD_RESULT pseudo_init_locked(int Y_size)
 
     if (pseudo_type == PSEUDO_TYPE_NORMAL) return HD_OK;
     if (Y_size <= 0 || pseudo_ive_inited) return HD_ERR_NG;
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0 || (page_size & (page_size - 1))) return HD_ERR_NG;
+    pseudo_page_mask = (UINTPTR)page_size - 1U;
     pseudo_buffer->Y_out_size = Y_size;
     ret = pseudo_alloc_buffer(&pseudo_buffer->Y_plane_blk,
         &pseudo_buffer->Y_plane_pa, &pseudo_buffer->Y_plane_va, 256, "LUT");
@@ -221,8 +207,10 @@ static HD_RESULT pseudo_init_locked(int Y_size)
         &pseudo_buffer->Y_out_pa, &pseudo_buffer->Y_out_va, Y_size, "Y output");
     if (ret != HD_OK) goto fail;
 
-    Pseudo_LUT_init();
-    ret = hd_common_mem_flush_cache((void *)pseudo_buffer->Y_plane_va, 256);
+    memset((void *)pseudo_buffer->Y_out_va, 0, Y_size);
+    ret = hd_common_mem_flush_cache((void *)pseudo_buffer->Y_out_va, Y_size);
+    if (ret != HD_OK) goto fail;
+    ret = pseudo_build_lut();
     if (ret != HD_OK) goto fail;
     ret = vendor_ive_init();
     if (ret != HD_OK) {
@@ -237,7 +225,7 @@ fail:
     return ret;
 }
 
-void Pseudo_LUT_init(void)
+static HD_RESULT pseudo_build_lut(void)
 {
     const UINT8 (*pseudo_rgb)[3];
 
@@ -254,8 +242,6 @@ void Pseudo_LUT_init(void)
     INT32 u;
     INT32 v;
 
-    if (pseudo_type == PSEUDO_TYPE_NORMAL || !pseudo_buffer->Y_plane_va)
-        return;
     pseudo_rgb = pseudo_palettes[pseudo_type - 1];
 
     for (i = 0; i < 256U; i++) {
@@ -333,191 +319,70 @@ void Pseudo_LUT_init(void)
         pseudo_u[i] = (UINT8)u;
         pseudo_v[i] = (UINT8)v;
     }
-	
-	// /* 刷新 CPU 寫入的 LUT 數據 */
-    hd_common_mem_flush_cache(
-        (void *)pseudo_buffer->Y_plane_va,
-        256
-    );
+    return hd_common_mem_flush_cache((void *)pseudo_buffer->Y_plane_va, 256);
 }
 
+typedef struct {
+    UINTPTR pa, va;
+    UINT32 size;
+} PSEUDO_MAP;
 
-static int pseudo_process_locked(const HD_VIDEO_FRAME *p_video_frame)
+/* HDAL needs page-aligned mmap inputs. Map the pages containing the actual
+ * planes, including offsets, without spanning arbitrary gaps between blocks. */
+static int pseudo_process_locked(const HD_VIDEO_FRAME *frame)
 {
-	UINTPTR y_pa;
-	UINTPTR uv_pa;
-	UINTPTR y_va;
-	UINTPTR uv_va;
-	UINTPTR y_map_pa;
-	UINTPTR uv_map_pa;
-	UINTPTR y_map_va;
-	UINTPTR uv_map_va;
+    if (!pseudo_ive_inited || !frame || frame->pxlfmt != HD_VIDEO_PXLFMT_YUV420 ||
+        !frame->phy_addr[0] || !frame->phy_addr[1])
+        return -1;
+    const UINT32 width = frame->dim.w, height = frame->dim.h;
+    if (width < IVE_MAP_WIDTH_MIN || width > IVE_MAP_WIDTH_MAX ||
+        height < IVE_MAP_HEIGHT_MIN || height > IVE_MAP_HEIGHT_MAX ||
+        ((width | height) & 1U) || pseudo_buffer->Y_out_size <= 0 ||
+        width > (UINT32)pseudo_buffer->Y_out_size / height)
+        return -1;
 
-	UINT32 width;
-	UINT32 height;
+    const UINTPTR y_pa = frame->phy_addr[0], uv_pa = frame->phy_addr[1];
+    const UINT32 y_stride = frame->loff[0] < width ? width : frame->loff[0];
+    const UINT32 uv_stride = frame->loff[1] < width ? width : frame->loff[1];
+    if (y_stride > UINT32_MAX / height || uv_stride > UINT32_MAX / (height / 2U))
+        return -1;
+    const UINT32 y_size = y_stride * height, uv_size = uv_stride * (height / 2U);
+    if (y_size > UINTPTR_MAX - y_pa || uv_size > UINTPTR_MAX - uv_pa)
+        return -1;
+    const UINTPTR y_end = y_pa + y_size, uv_end = uv_pa + uv_size;
+    if (y_pa < uv_end && uv_pa < y_end) return -1;
 
-	UINT32 y_stride;
-	UINT32 uv_stride;
-	UINT32 y_size;
-	UINT32 uv_size;
-	UINT32 y_map_size;
-	UINT32 uv_map_size;
-	UINT32 y_data_offset;
-	UINT32 uv_data_offset;
+    PSEUDO_MAP maps[2] = {{.pa = y_pa & ~pseudo_page_mask}, {.pa = uv_pa & ~pseudo_page_mask}};
+    unsigned count = 2;
+    if (maps[0].pa <= uv_end && maps[1].pa <= y_end) {
+        /* One mapping for contiguous Y/UV or planes sharing a physical page. */
+        if (maps[1].pa < maps[0].pa) maps[0].pa = maps[1].pa;
+        UINTPTR end = y_end > uv_end ? y_end : uv_end;
+        if (end - maps[0].pa > UINT32_MAX) return -1;
+        maps[0].size = (UINT32)(end - maps[0].pa);
+        count = 1;
+    } else {
+        if (y_end - maps[0].pa > UINT32_MAX || uv_end - maps[1].pa > UINT32_MAX)
+            return -1;
+        maps[0].size = (UINT32)(y_end - maps[0].pa);
+        maps[1].size = (UINT32)(uv_end - maps[1].pa);
+    }
 
-    /* p_video_frame->phy_addr[0] 和 ive_map 設定 */
-    UINTPTR block_pa;
+    unsigned mapped = 0;
+    int result = -1;
+    for (unsigned i = 0; i < count; ++i) {
+        maps[i].va = (UINTPTR)hd_common_mem_mmap(HD_COMMON_MEM_MEM_TYPE_CACHE,
+            maps[i].pa, maps[i].size);
+        if (!maps[i].va || maps[i].va == (UINTPTR)-1) goto cleanup;
+        ++mapped;
+        if (hd_common_mem_flush_cache((void *)maps[i].va, maps[i].size) != HD_OK)
+            goto cleanup;
+    }
+    const UINTPTR y_va = maps[0].va + (y_pa - maps[0].pa);
+    const UINTPTR uv_va = maps[count - 1].va + (uv_pa - maps[count - 1].pa);
     IVE_SRC_IMAGE_S src = {0}, lut = {0};
     IVE_DST_IMAGE_S dst = {0};
     UINT32 handle = 0;
-    INT32 ive_ret;
-    int result = -1;
-
-	UINT32 x;
-	UINT32 y;
-
-	UINT32 color;
-	// UINT32 sum;
-
-	HD_RESULT ret;
-
-	const UINT8 *row0;
-	// const UINT8 *row1;
-
-	UINT8 *uv_row;
-
-	/*
-	 * Check frame
-	 */
-	if (pseudo_type == PSEUDO_TYPE_NORMAL) return 0;
-	if (!pseudo_ive_inited || p_video_frame == NULL)
-		return -1;
-
-	if (p_video_frame->phy_addr[0] == 0)
-		return -1;
-
-	if (p_video_frame->phy_addr[1] == 0)
-		return -1;
-
-	if (p_video_frame->pxlfmt != HD_VIDEO_PXLFMT_YUV420) return -1;
-	width = p_video_frame->dim.w;
-	height = p_video_frame->dim.h;
-
-	if (width < IVE_MAP_WIDTH_MIN || width > IVE_MAP_WIDTH_MAX ||
-	    height < IVE_MAP_HEIGHT_MIN || height > IVE_MAP_HEIGHT_MAX)
-		return -1;
-
-	if ((width & 1U) != 0 || (height & 1U) != 0)
-		return -1;
-
-	if (pseudo_buffer->Y_out_size <= 0 ||
-	    width > (UINT32)pseudo_buffer->Y_out_size / height)
-		return -1;
-
-	// Y Plane
-	y_pa = p_video_frame->phy_addr[0];
-	y_stride = p_video_frame->loff[0];
-
-	if (y_stride < width)
-		y_stride = width;
-
-	/* 在計算 Y 平面分配大小之前檢查乘法溢位. */
-	if (y_stride > UINT32_MAX / height) return -1;
-	y_size = y_stride * height;
-
-	// Get block physical address
-	block_pa = (p_video_frame->blk != 0 &&
-	            p_video_frame->blk != HD_COMMON_MEM_VB_INVALID_BLK) ?
-		(UINTPTR)hd_common_mem_blk2pa(p_video_frame->blk) : 0;
-
-	// Y mmap address
-	if (block_pa != 0 && y_pa >= block_pa) {
-		y_map_pa = block_pa;
-		y_data_offset =
-			(UINT32)(y_pa - block_pa);
-	} else {
-		y_map_pa = y_pa;
-		y_data_offset = 0;
-	}
-
-	y_map_size = y_data_offset + y_size;
-	y_map_va = (UINTPTR)hd_common_mem_mmap(HD_COMMON_MEM_MEM_TYPE_CACHE, y_map_pa, y_map_size);
-
-	if (y_map_va == 0 || y_map_va == (UINTPTR)-1)
-		return -1;
-	y_va = y_map_va + y_data_offset;
-
-	// UV Plane
-	uv_pa = p_video_frame->phy_addr[1];
-	uv_stride = p_video_frame->loff[1];
-	if (uv_stride < width)
-		uv_stride = width;
-
-	uv_size = uv_stride * (height / 2U);
-
-	// UV mmap address
-	if (block_pa != 0 && uv_pa >= block_pa) {
-		uv_map_pa = block_pa;
-		uv_data_offset = (UINT32)(uv_pa - block_pa);
-	} else {
-		uv_map_pa = uv_pa;
-		uv_data_offset = 0;
-	}
-
-	/* 檢查 UV 平面尺寸溢出，並在失敗時釋放現有的 Y 軸映射 */
-	if (uv_pa - uv_map_pa > UINT32_MAX - uv_size) {
-		hd_common_mem_munmap((void *)y_map_va, y_map_size);
-		return -1;
-	}
-	uv_map_size = uv_data_offset + uv_size;
-
-	uv_map_va = (UINTPTR)hd_common_mem_mmap(HD_COMMON_MEM_MEM_TYPE_CACHE, uv_map_pa, uv_map_size);
-
-	if (uv_map_va == 0 || uv_map_va == (UINTPTR)-1) {
-		hd_common_mem_munmap((void *)y_map_va,	y_map_size);
-		return -1;
-	}
-
-	uv_va = uv_map_va + uv_data_offset;
-
-	/*
-	 * Flush cache before accessing image
-	 */
-	hd_common_mem_flush_cache((void *)y_map_va, y_map_size);
-	hd_common_mem_flush_cache((void *)uv_map_va, uv_map_size);
-
-	// Generate UV  (average 4 Y)
-	// for (y = 0; y < height; y += 2U) {
-	// 	row0 = (const UINT8 *)(y_va + y * y_stride);
-	// 	row1 = (const UINT8 *)(y_va + (y + 1U) * y_stride);
-	// 	uv_row = (UINT8 *)(uv_va + (y / 2U) * uv_stride);
-
-	// 	for (x = 0; x < width; x += 2U) {
-	// 		// Average original 2x2 grayscale pixels
-	// 		sum =(UINT32)row0[x] + (UINT32)row0[x + 1U] + (UINT32)row1[x] + (UINT32)row1[x + 1U];
-	// 		color = sum / 4U;
-
-	// 		uv_row[x]     = pseudo_u[color];
-	// 		uv_row[x + 1U] = pseudo_v[color];
-	// 	}
-	// }
-
-	// Generate UV  (only the top-left Y)
-	for (y = 0; y < height; y += 2U) {
-		row0 = (const UINT8 *)(y_va + y * y_stride);
-		uv_row = (UINT8 *)(uv_va + (y / 2U) * uv_stride);
-
-		for (x = 0; x < width; x += 2U) {
-
-			// Use only the top-left Y pixel of each 2x2 block
-			color = row0[x];
-
-			uv_row[x]      = pseudo_u[color];
-			uv_row[x + 1U] = pseudo_v[color];
-		}
-	}
-
-
     src.enDataType = LIB_IVE_DATA_TYPE_U8C1;
     src.u64Pa = y_pa;
     src.u64Va = y_va;
@@ -537,37 +402,42 @@ static int pseudo_process_locked(const HD_VIDEO_FRAME *p_video_frame)
     dst.u32Height = height;
     dst.u32Stride = width;
 
-    ive_ret = NVT_IVE_Map(&handle, &src, &lut, &dst, 1);
+    INT32 ive_ret = NVT_IVE_Map(&handle, &src, &lut, &dst, 1);
     if (ive_ret != LIB_IVE_OK) {
         printf("NVT_IVE_Map failed=%d\n", (int)ive_ret);
         goto cleanup;
     }
-	
-	hd_common_mem_flush_cache((void *)pseudo_buffer->Y_out_va, pseudo_buffer->Y_out_size);
-	for (y = 0; y < height; ++y) {
-		memcpy((void *)(y_va + y * y_stride),
-		       (const void *)(pseudo_buffer->Y_out_va + y * width),
-		       width);
-	}
-	
-   
-    // Flush Y cache
-	hd_common_mem_flush_cache( (void *)y_map_va, y_map_size);
-	// Flush UV cache
-	hd_common_mem_flush_cache( (void *)uv_map_va, uv_map_size);
+    if (hd_common_mem_flush_cache((void *)pseudo_buffer->Y_out_va, width * height) != HD_OK)
+        goto cleanup;
 
+    /* Derive UV from each original top-left Y before replacing the two rows.
+     * No CPU writes to the input frame occur until the hardware has completed. */
+    for (UINT32 y = 0; y < height; y += 2U) {
+        UINT8 *row = (UINT8 *)(y_va + y * y_stride);
+        UINT8 *uv = (UINT8 *)(uv_va + (y / 2U) * uv_stride);
+        const UINT8 *mapped_y = (const UINT8 *)(pseudo_buffer->Y_out_va + y * width);
+        for (UINT32 x = 0; x < width; x += 2U) {
+            UINT8 color = row[x];
+            uv[x] = pseudo_u[color];
+            uv[x + 1U] = pseudo_v[color];
+        }
+        memcpy(row, mapped_y, width);
+        memcpy(row + y_stride, mapped_y + width, width);
+    }
 
-	
     result = 0;
+    for (unsigned i = 0; i < count; ++i)
+        if (hd_common_mem_flush_cache((void *)maps[i].va, maps[i].size) != HD_OK)
+            result = -1;
 
 cleanup:
-    ret = hd_common_mem_munmap((void *)uv_map_va, uv_map_size);
-    if (ret != HD_OK) result = -1;
-    ret = hd_common_mem_munmap((void *)y_map_va, y_map_size);
-    if (ret != HD_OK) result = -1;
+    while (mapped) {
+        PSEUDO_MAP *map = &maps[--mapped];
+        if (hd_common_mem_munmap((void *)map->va, map->size) != HD_OK)
+            result = -1;
+    }
     return result;
 }
-
 
 /* Serialize lifecycle and LUT changes with complete frame processing. */
 HD_RESULT Pseudo_Init(int Y_size)
@@ -591,31 +461,32 @@ HD_RESULT Pseudo_Uninit(void)
 
 int PseudoColor_YUV420(const HD_VIDEO_FRAME *frame)
 {
-    int ret;
+    /* Grayscale touches neither the palette nor the hardware buffers. A mode
+     * request racing this check is handled on the next frame. */
+    if (__atomic_load_n(&pseudo_type, __ATOMIC_RELAXED) == PSEUDO_TYPE_NORMAL &&
+        __atomic_load_n(&pseudo_requested_mode, __ATOMIC_RELAXED) == PSEUDO_TYPE_NORMAL)
+        return 0;
+
     pthread_mutex_lock(&pseudo_lock);
     if (pseudo_requested_mode != (int)pseudo_type) {
         PSEUDO_TYPE old_mode = pseudo_type;
         HD_RESULT status = HD_OK;
-        pseudo_type = (PSEUDO_TYPE)pseudo_requested_mode;
+        __atomic_store_n(&pseudo_type, (PSEUDO_TYPE)pseudo_requested_mode, __ATOMIC_RELAXED);
         if (pseudo_type != PSEUDO_TYPE_NORMAL) {
             if (!pseudo_ive_inited) {
                 status = pseudo_init_locked(pseudo_frame_size);
             } else {
-                Pseudo_LUT_init();
-                status = hd_common_mem_flush_cache(
-                    (void *)pseudo_buffer->Y_plane_va, 256);
+                status = pseudo_build_lut();
             }
         }
         if (status != HD_OK) {
-            pseudo_type = old_mode;
-            pseudo_requested_mode = (int)old_mode;
+            __atomic_store_n(&pseudo_type, old_mode, __ATOMIC_RELAXED);
+            __atomic_store_n(&pseudo_requested_mode, (int)old_mode, __ATOMIC_RELAXED);
             if (pseudo_ive_inited && old_mode != PSEUDO_TYPE_NORMAL) {
-                Pseudo_LUT_init();
-                if (hd_common_mem_flush_cache(
-                        (void *)pseudo_buffer->Y_plane_va, 256) != HD_OK) {
+                if (pseudo_build_lut() != HD_OK) {
                     /* Bypass if the restored hardware LUT cannot be synchronized. */
-                    pseudo_type = PSEUDO_TYPE_NORMAL;
-                    pseudo_requested_mode = PSEUDO_TYPE_NORMAL;
+                    __atomic_store_n(&pseudo_type, PSEUDO_TYPE_NORMAL, __ATOMIC_RELAXED);
+                    __atomic_store_n(&pseudo_requested_mode, PSEUDO_TYPE_NORMAL, __ATOMIC_RELAXED);
                 }
             }
             printf("Pseudo color switch failed; CFG saved, runtime=%s\n",
@@ -625,7 +496,7 @@ int PseudoColor_YUV420(const HD_VIDEO_FRAME *frame)
         }
         printf("Pseudo color applied: %s\n", pseudo_mode_name((int)pseudo_type));
     }
-    ret = pseudo_process_locked(frame);
+    int ret = pseudo_type == PSEUDO_TYPE_NORMAL ? 0 : pseudo_process_locked(frame);
     pthread_mutex_unlock(&pseudo_lock);
     return ret;
 }

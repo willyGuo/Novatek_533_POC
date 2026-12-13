@@ -24,9 +24,6 @@ EXTRA_INCLUDE += \
 ###############################################################################
 ifeq ($(NVT_PRJCFG_CFG),Linux)
 EXTRA_CFLAGS += $(NVT_ASAN)
-ifeq ($(RAW_STAGE_TIMING),1)
-EXTRA_CFLAGS += -DRAW_STAGE_TIMING
-endif
 EXTRA_LDFLAGS = \
 	$(NVT_ASAN) \
 	-L$(HDAL_LIB_PATH) -lhdal -lm -lpthread \
@@ -48,6 +45,7 @@ SRC += \
 	main.c \
 	app.c \
 	Pipeline/menu.c \
+	Pipeline/menu_input.c \
 	Config/app_config.c \
 	Config/config_file.c \
 	Config/hardware_config.c \
@@ -69,9 +67,6 @@ SRC += \
 	Enhancement/AGC/agc_mode.c \
 	Enhancement/AGC/agc_histogram_p1_p99.c \
 	Enhancement/AGC/agc_weighted.c \
-	Enhancement/Denoise/raw_temporal_denoise.c \
-	Enhancement/Denoise/Spatial/raw_spatial_denoise.c \
-	Enhancement/Denoise/Temporal/raw_temporal_kernel.c \
 	Enhancement/Gamma/gamma.c \
 	ISP/menu.c \
 	ISP/videoproc/videoproc_isp.c \

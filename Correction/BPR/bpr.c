@@ -110,8 +110,8 @@ static void print_sensor_crop_setting(const ISPT_SENSOR_MODE_INFO *sensor_mode_i
 }
 
 
-static IQT_DPC_PARAM dpc_param = {0};
-_Static_assert(sizeof(dpc_param.dpc.table) == BPR_DPC_TABLE_BYTES, "DPC file size must match the ISP SDK");
+_Static_assert(sizeof(((IQT_DPC_PARAM *)0)->dpc.table) == BPR_DPC_TABLE_BYTES,
+    "DPC file size must match the ISP SDK");
 static IQT_SHADING_PARAM shading_par;
 static unsigned int g_bpr_threshold = 15;
 static int g_bpr_enabled = 1;
@@ -175,143 +175,94 @@ int bpr_is_enabled(void)
 	return g_bpr_enabled;
 }
 
+/* The SDK returns the entire SIE table, including when DPC is off. */
+static int dpc_write_verified(IQT_DPC_PARAM *target, IQT_DPC_PARAM *readback)
+{
+	int ret = vendor_isp_set_iq(IQT_ITEM_DPC_PARAM, target);
+	if (ret < 0)
+		return ret;
+	usleep(100000);
+	memset(readback, 0, sizeof(*readback));
+	readback->id = target->id;
+	ret = vendor_isp_get_iq(IQT_ITEM_DPC_PARAM, readback);
+	if (ret < 0)
+		return ret;
+	if (readback->dpc.enable != target->dpc.enable ||
+	    readback->dpc.def_same_ch_only_en != target->dpc.def_same_ch_only_en ||
+	    memcmp(readback->dpc.table, target->dpc.table, sizeof(target->dpc.table))) {
+		printf("DPC read-back mismatch\n");
+		return -1;
+	}
+	return 0;
+}
+
 int bpr_load_table(void)
 {
-	FILE *fp = NULL;
-	UINT32 *table_buf = NULL;
-	IQT_DPC_PARAM verify_param = {0};
-	size_t read_size;
-	const size_t table_size = sizeof(dpc_param.dpc.table);
-	// DPC info: Table read-back comparison is temporarily disabled.
-	// size_t mismatch_word;
-	int original_enable = 0;
-	int enable_state_valid = 0;
-	int restore_ret;
+	/* Keep the original snapshot immutable until every hardware step succeeds.
+	 * Reuse the file buffer for read-back once the new table has been copied. */
+	IQT_DPC_PARAM scratch;
+	const size_t table_size = sizeof(scratch.dpc.table);
 	int ret = -1;
-
-	table_buf = (UINT32 *)malloc(table_size);
-	if (table_buf == NULL) {
-		printf("allocate DPC table verification buffer fail!\r\n");
-		goto exit;
+	FILE *fp = fopen(VENDOR_DPC_BIN_PATH, "rb");
+	if (!fp) {
+		printf("open DPC table fail: %s\n", VENDOR_DPC_BIN_PATH);
+		return -1;
+	}
+	size_t bytes = fread(scratch.dpc.table, 1, table_size, fp);
+	int complete = bytes == table_size && fgetc(fp) == EOF && !ferror(fp);
+	if (fclose(fp) != 0 || !complete ||
+	    !bpr_dpc_table_valid((const unsigned char *)scratch.dpc.table, table_size)) {
+		printf("invalid DPC table: %s\n", VENDOR_DPC_BIN_PATH);
+		return -1;
 	}
 
-	fp = fopen(VENDOR_DPC_BIN_PATH, "rb");
-	if (fp == NULL) {
-		printf("open DPC table fail: %s\r\n", VENDOR_DPC_BIN_PATH);
-		goto exit;
+	IQT_DPC_PARAM *original = calloc(2, sizeof(*original));
+	if (!original) {
+		printf("allocate DPC reload buffers failed\n");
+		return -1;
 	}
-
-	read_size = fread(table_buf, 1, table_size, fp);
-	int complete = read_size == table_size && fgetc(fp) == EOF && !ferror(fp);
-	if (fclose(fp) != 0) {
-		printf("close DPC table fail: %s\r\n", VENDOR_DPC_BIN_PATH);
-		fp = NULL;
-		goto exit;
-	}
-	fp = NULL;
-	if (!complete || !bpr_dpc_table_valid((const unsigned char *)table_buf, table_size)) {
-		printf("invalid DPC table: %s\r\n", VENDOR_DPC_BIN_PATH);
-		goto exit;
-	}
-
-	dpc_param.id = g_thermal_pipeline_id;
-	ret = vendor_isp_get_iq(IQT_ITEM_DPC_PARAM, &dpc_param);
+	IQT_DPC_PARAM *target = original + 1;
+	original->id = g_thermal_pipeline_id;
+	ret = vendor_isp_get_iq(IQT_ITEM_DPC_PARAM, original);
 	if (ret < 0) {
-		printf("GET IQT_ITEM_DPC_PARAM fail!\n");
-		goto exit;
+		printf("GET IQT_ITEM_DPC_PARAM failed=%d\n", ret);
+		goto done;
 	}
-	original_enable = dpc_param.dpc.enable ? 1 : 0;
-	enable_state_valid = 1;
-
-	if (original_enable) {
-		dpc_param.dpc.enable = 0;
-		ret = vendor_isp_set_iq(IQT_ITEM_DPC_PARAM, &dpc_param);
+	*target = *original;
+	if (original->dpc.enable) {
+		target->dpc.enable = 0;
+		ret = vendor_isp_set_iq(IQT_ITEM_DPC_PARAM, target);
 		if (ret < 0) {
-			printf("temporarily disable BPR before DPC reload fail!\r\n");
-			goto restore_enable;
+			printf("temporarily disable BPR before DPC reload failed=%d\n", ret);
+			goto rollback;
 		}
-		printf("DPC reload: BPR temporarily off\r\n");
 		usleep(100000);
 	}
 
-	memcpy(dpc_param.dpc.table, table_buf, table_size);
-	dpc_param.dpc.enable = 0;
-	ret = vendor_isp_set_iq(IQT_ITEM_DPC_PARAM, &dpc_param);
-	if (ret < 0) {
-		printf("SET IQT_ITEM_DPC_PARAM fail!\n");
-		goto restore_enable;
+	memcpy(target->dpc.table, scratch.dpc.table, table_size);
+	ret = dpc_write_verified(target, &scratch);
+	if (ret < 0)
+		goto rollback;
+	if (original->dpc.enable) {
+		target->dpc.enable = original->dpc.enable;
+		ret = dpc_write_verified(target, &scratch);
+		if (ret < 0)
+			goto rollback;
 	}
-	usleep(100000);
+	printf("DPC table loaded: %s, size=%u, BPR=%s\n",
+	       VENDOR_DPC_BIN_PATH, (unsigned int)table_size,
+	       original->dpc.enable ? "on" : "off");
+	goto done;
 
-	verify_param.id = g_thermal_pipeline_id;
-	ret = vendor_isp_get_iq(IQT_ITEM_DPC_PARAM, &verify_param);
-	if (ret < 0) {
-		printf("GET IQT_ITEM_DPC_PARAM read-back fail!\r\n");
-		goto restore_enable;
+rollback:
+	printf("DPC reload failed=%d, restoring previous table and BPR state\n", ret);
+	int rollback_ret = dpc_write_verified(original, &scratch);
+	if (rollback_ret < 0) {
+		printf("DPC rollback failed=%d, ISP state unconfirmed\n", rollback_ret);
+		ret = rollback_ret;
 	}
-
-	// DPC info: Table read-back is unavailable; keep comparison disabled.
-	/*
-	if (memcmp(table_buf, verify_param.dpc.table, table_size) != 0) {
-		for (mismatch_word = 0;
-		     mismatch_word < table_size / sizeof(UINT32);
-		     mismatch_word++) {
-			if (table_buf[mismatch_word] !=
-			    verify_param.dpc.table[mismatch_word]) {
-				break;
-			}
-		}
-		printf("DPC table read-back mismatch at word %u: file=0x%08x, ISP=0x%08x\r\n",
-		       (unsigned int)mismatch_word,
-		       table_buf[mismatch_word],
-		       verify_param.dpc.table[mismatch_word]);
-		ret = -1;
-		goto restore_enable;
-	}
-	printf("DPC table read-back verified: %u bytes\r\n",
-	       (unsigned int)table_size);
-	*/
-	// DPC info: API calls succeeded; table contents have not been verified.
-	ret = 0;
-
-restore_enable:
-	if (enable_state_valid) {
-		dpc_param.id = g_thermal_pipeline_id;
-		memcpy(dpc_param.dpc.table, table_buf, table_size);
-		dpc_param.dpc.enable = original_enable;
-		restore_ret = vendor_isp_set_iq(IQT_ITEM_DPC_PARAM, &dpc_param);
-		if (restore_ret < 0) {
-			printf("restore BPR state after DPC reload fail!\r\n");
-			ret = restore_ret;
-		} else {
-			usleep(100000);
-			memset(&verify_param, 0, sizeof(verify_param));
-			verify_param.id = g_thermal_pipeline_id;
-			restore_ret = vendor_isp_get_iq(
-				IQT_ITEM_DPC_PARAM, &verify_param);
-			// DPC info: Only verify API result and restored enable state.
-			if (restore_ret < 0 ||
-			    // memcmp(table_buf, verify_param.dpc.table,
-			    //        table_size) != 0 ||
-			    (verify_param.dpc.enable ? 1 : 0) != original_enable) {
-				// DPC info: Table comparison is disabled; report state failure only.
-				printf("final DPC state verification fail!\r\n");
-				ret = (restore_ret < 0) ? restore_ret : -1;
-			}
-		}
-	}
-
-	if (ret == 0) {
-		printf("DPC table loaded: %s, size=%u, BPR=%s\r\n",
-		       VENDOR_DPC_BIN_PATH, (unsigned int)table_size,
-		       original_enable ? "on" : "off");
-	}
-
-exit:
-	if (fp != NULL) {
-		fclose(fp);
-	}
-	free(table_buf);
+done:
+	free(original);
 	return ret;
 }
 
@@ -828,19 +779,6 @@ unsigned int dpc_get_sensor_info(int sensor_id,  ISPT_SENSOR_MODE_INFO *p_sensor
 	p_sensor_mode_info->info.crp_size.w = BPR_RAW_WIDTH;
 	p_sensor_mode_info->info.crp_size.h = BPR_RAW_HEIGHT;
 	return 0;
-
-	// HD_RESULT ret = 0;
-
-	// p_sensor_mode_info->id = sensor_id;
-	// ret = vendor_isp_get_common(ISPT_ITEM_SENSOR_MODE_INFO, p_sensor_mode_info);
-	
-    // if (ret < 0) {				
-    //         printf("GET_SENSOR_MODE_INFO fail! \n");
-    //         return -1;
-    //     }
-	// return ret;
-
-
 }
 
 static unsigned int g_dbg_print = 0;
@@ -1011,7 +949,6 @@ unsigned int dpc_get_raw(int sensor_id, ISPT_RAW_INFO *final_raw_info, UINT32* r
 	
 		mem_info.size = data_len;
 			ret = vendor_isp_get_common(ISPT_ITEM_FRAME, &mem_info);
-		//printf("finish get frame \r\n");
 		if (ret < 0) {
 			printf("GET ISPT_ITEM_FRAME fail! \n");
 			goto cleanup;
@@ -1107,9 +1044,6 @@ int bpr_menu_run(void)
 	printf("----------------------------------------\n");
 	printf("sample 2.10, lib: %x\r\n",get_dpc_lib_version());
 	printf("thermal_pipeline_id=%u\r\n", g_thermal_pipeline_id);
-	dpc_param.id = g_thermal_pipeline_id;
-
-
 
 	while (infinite_loop) {
 		printf("----------------------------------------\n");
@@ -1150,7 +1084,6 @@ int bpr_menu_run(void)
 			ret = bpr_load_table();
 			if (g_bpr_calibration_state)
 				g_bpr_calibration_state("BPR table reload", 0);
-			//printf("dpc_param 0x%x 0x%x\e\n",dpc_param.dpc.table[0],dpc_param.dpc.table[1]);
 			break;
 
 		case 3:

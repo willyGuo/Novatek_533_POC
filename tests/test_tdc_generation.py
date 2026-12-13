@@ -40,6 +40,7 @@ typedef struct {
     struct { int img_id; UINTPTR dram_addr; UINT32 lineoffset, width, height; } images[3];
 } VENDOR_GFX_GRPH_TRIGGER_PARAM;
 static int mock_gfx_fault, mock_gfx_phase;
+static unsigned mock_runtime_ops;
 static void *mock_gfx_buffer;
 static UINTPTR mock_runtime_planes[5];
 static HD_RESULT hd_common_mem_alloc(char *name, UINTPTR *pa, void **va, UINT32 bytes, int ddr)
@@ -76,11 +77,15 @@ static HD_RESULT vendor_gfx_grph_trigger(int id, VENDOR_GFX_GRPH_TRIGGER_PARAM *
     assert(id == 0 && p->format == 16 && p->images[0].width == width * 2 && p->images[0].height == height);
     assert(p->property[0].en && p->property[0].data.property == 0);
     int minus = p->command == VENDOR_GFX_GRPH_CMD_MINUS_SHF;
-    assert(mock_gfx_phase == (minus ? 1 : 2));
     assert(minus || p->command == VENDOR_GFX_GRPH_CMD_PLUS_SHF);
+    int dual = mock_gfx_buffer || mock_runtime_ops == 3;
+    assert(mock_gfx_phase == (minus || !dual ? 1 : 2));
+    if (!dual)
+        assert(mock_runtime_ops == (minus ? 1U : 2U));
     const int planes[2][3] = {{3, 2, 4}, {0, 1, 3}};
+    const int single[3] = {0, minus ? 1 : 2, 4};
     for (int i = 0; i < 3; ++i) {
-        int plane = planes[minus][i];
+        int plane = dual ? planes[minus][i] : single[i];
         UINTPTR address = mock_gfx_buffer ? (UINTPTR)mock_gfx_buffer + plane * width * height * 2
                                         : mock_runtime_planes[plane];
         assert(p->images[i].img_id == i && p->images[i].lineoffset == width * 2);
@@ -91,10 +96,13 @@ static HD_RESULT vendor_gfx_grph_trigger(int id, VENDOR_GFX_GRPH_TRIGGER_PARAM *
     const UINT16 *a = (const UINT16 *)p->images[0].dram_addr;
     const UINT16 *b = (const UINT16 *)p->images[1].dram_addr;
     UINT16 *dst = (UINT16 *)p->images[2].dram_addr;
-    for (unsigned i = 0; i < width * height; ++i)
-        dst[i] = (UINT16)(minus ? a[i] - b[i] : a[i] + b[i]);
+    for (unsigned i = 0; i < width * height; ++i) {
+        int value = minus ? a[i] - b[i] : a[i] + b[i];
+        dst[i] = (UINT16)(value < 0 ? 0 : value > 65535 ? 65535 : value);
+    }
     if (!minus && mock_gfx_fault == 1)
         dst[0]++;
+    p->format = 0; /* The next GFX request must have a fresh descriptor. */
     ++mock_gfx_phase;
     return HD_OK;
 }
@@ -157,7 +165,8 @@ static int hold_lens_read, lens_read_started;
 static pthread_mutex_t g_manual_calibration_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_manual_calibration_active;
 static UINT64 time_ms = 1000;
-static UINT64 liveview_get_time_ms(void) { return time_ms; }
+static unsigned scheduler_clock_reads;
+static UINT64 liveview_get_time_ms(void) { ++scheduler_clock_reads; return time_ms; }
 static unsigned mock_blocks, mock_maps;
 static int mock_fail_alloc, mock_fail_map;
 static HD_COMMON_MEM_VB_BLK hd_common_mem_get_block(int pool, UINT32 size, int ddr)
@@ -236,20 +245,31 @@ static void wait_for_job(int expect_ready)
     pthread_mutex_unlock(&g_tdc_update_lock);
 }
 
-static void assert_gfx_correction(unsigned expected_bank, UINT16 first, UINT16 second)
+static void assert_gfx_correction(unsigned expected_bank, unsigned ops, UINT16 first, UINT16 second)
 {
-    UINT16 raw[TDC_RAW_PIXELS] = {2000, 2000};
-    UINT16 result[TDC_RAW_PIXELS];
+    UINT16 raw[TDC_RAW_PIXELS] = {2000, 2000, 1, 65534, 0, 65535, 3, 65534};
+    UINT16 result[TDC_RAW_PIXELS] = {0};
     HD_VIDEO_FRAME input = {{(UINTPTR)raw}, 1}, output;
     mock_runtime_planes[0] = (UINTPTR)raw;
     mock_runtime_planes[1] = g_tdc.correction[expected_bank].pa;
     mock_runtime_planes[2] = mock_runtime_planes[1] + TDC_RAW_BYTES;
     mock_runtime_planes[3] = g_tdc.scratch.pa;
     mock_runtime_planes[4] = (UINTPTR)result;
+    mock_runtime_ops = ops;
     mock_gfx_phase = 1;
     assert(tdc_apply(&input, &output, (UINTPTR)result, 2, 4, 2) == HD_OK);
-    assert(mock_gfx_phase == 3 && result[0] == first && result[1] == second);
-    assert(output.phy_addr[0] == (UINTPTR)result && output.blk == 2);
+    assert(mock_gfx_phase == 1 + !!(ops & TDC_OP_SUBTRACT) + !!(ops & TDC_OP_ADD));
+    if (!ops) {
+        assert(output.phy_addr[0] == input.phy_addr[0] && output.blk == input.blk && result[0] == 0);
+    } else {
+        assert(output.phy_addr[0] == (UINTPTR)result && output.blk == 2);
+        assert(result[0] == first && result[1] == second);
+        for (unsigned i = 0; i < TDC_RAW_PIXELS; ++i) {
+            int subtracted = raw[i] < plus[i] ? 0 : raw[i] - plus[i];
+            int corrected = subtracted + minus[i];
+            assert(result[i] == (corrected > 65535 ? 65535 : corrected));
+        }
+    }
 }
 
 static void tdc_set_reference_temperatures_tenths(int sensor, int lens)
@@ -265,10 +285,13 @@ static int tdc_get_reference_temperatures(float *sensor, float *lens)
 
 int main(void) {
     float dcc[8]={1,-2,3,-4,5,-6,7,-8}, lc[8]={0};
-    UINT16 correction[2][2 * TDC_RAW_PIXELS]={0};
+    UINT16 correction[2][2 * TDC_RAW_PIXELS]={0}, scratch[TDC_RAW_PIXELS];
     g_tdc.sensor.va=dcc; g_tdc.lens.va=lc;
-    g_tdc.correction[0].va=correction[0]; g_tdc.correction[1].va=correction[1];
-    g_tdc.scratch.pa=1;
+    for (unsigned bank = 0; bank < 2; ++bank) {
+        g_tdc.correction[bank].va = correction[bank];
+        g_tdc.correction[bank].pa = (UINTPTR)correction[bank];
+    }
+    g_tdc.scratch.pa=(UINTPTR)scratch;
     assert(tdc_update_correction_table() == HD_OK && !tdc_is_active() && !sensor_reads && !lens_reads);
     g_tdc_sensor_table_loaded = g_tdc_lens_table_loaded = 1;
     assert(!tdc_is_active());
@@ -284,9 +307,23 @@ int main(void) {
     assert(tdc_update_correction_table()==0 && g_tdc_generation==2);
     assert(plus[7]==8 && minus[6]==7 && !minus[7] && !plus[6]);
     sensor=25;
+    cache_fail=1;
+    assert(tdc_update_correction_table()<0 && g_tdc_generation==2);
+    assert_gfx_correction(g_tdc_active_bank, TDC_OP_SUBTRACT | TDC_OP_ADD, 2001, 1998);
+    cache_fail=0;
     assert(tdc_update_correction_table()==0 && g_tdc_generation==3);
     for (int i=0; i<8; ++i) assert(!plus[i] && !minus[i]);
-    sensor=26; dcc[0]=-40000; dcc[7]=40000;
+    assert_gfx_correction(g_tdc_active_bank, 0, 2000, 2000);
+    sensor=26;
+    memset(dcc, 0, sizeof(dcc));
+    dcc[0]=2; dcc[6]=7;
+    assert(tdc_update_correction_table()==0);
+    assert_gfx_correction(g_tdc_active_bank, TDC_OP_SUBTRACT, 1998, 2000);
+    dcc[0]=-2; dcc[6]=0; dcc[7]=-7;
+    assert(tdc_update_correction_table()==0);
+    assert_gfx_correction(g_tdc_active_bank, TDC_OP_ADD, 2002, 2000);
+    puts("PASS: empty, subtract-only, add-only and mixed banks issue only required calls and preserve saturation");
+    dcc[0]=-40000; dcc[7]=40000;
     assert(tdc_update_correction_table()==0 && minus[0]==32768 && plus[7]==32767);
     UINT32 epoch=g_tdc_generation;
     read_fail=1;
@@ -370,7 +407,7 @@ int main(void) {
     while (!lens_read_started) pthread_cond_wait(&read_cond, &read_lock);
     liveview_update_temperature_tables_if_needed(&next);
     assert(g_tdc_generation==epoch && g_tdc_active_bank==active_bank && plus[0]==2 && minus[1]==4);
-    assert_gfx_correction(active_bank, 1998, 2004);
+    assert_gfx_correction(active_bank, TDC_OP_SUBTRACT | TDC_OP_ADD, 1998, 2004);
     hold_lens_read = 0;
     pthread_cond_signal(&read_cond);
     pthread_mutex_unlock(&read_lock);
@@ -383,7 +420,7 @@ int main(void) {
     g_manual_calibration_active = 0;
     liveview_update_temperature_tables_if_needed(&next);
     assert(g_tdc_generation==epoch+1 && g_tdc_active_bank!=active_bank && plus[0]==4 && minus[1]==8);
-    assert_gfx_correction(1U - active_bank, 1996, 2008);
+    assert_gfx_correction(1U - active_bank, TDC_OP_SUBTRACT | TDC_OP_ADD, 1996, 2008);
     puts("PASS: blocked temperature read leaves the active table available and only RAW polling swaps the completed bank");
 
     unsigned previous_flushes = cache_flushes;
@@ -526,7 +563,23 @@ int main(void) {
     assert(sensor_reads == prior_sensor_reads && lens_reads == prior_lens_reads);
     assert(g_tdc_generation == prior_generation && tdc_active_components() == TDC_COMPONENT_LENS);
     tdc_set_parameters(0, 0, 265, 280);
-    assert(!tdc_poll_update(0, time_ms) && !tdc_is_active() && !tdc_poll_update(1, time_ms));
+    assert(tdc_update_needed()); /* Commit the disable before dropping out of polling. */
+    UINT64 next_update = time_ms + 60000;
+    liveview_update_temperature_tables_if_needed(&next_update);
+    assert(!tdc_is_active() && !tdc_update_needed());
+    assert(sensor_reads == prior_sensor_reads && lens_reads == prior_lens_reads);
+    unsigned prior_clock_reads = scheduler_clock_reads;
+    pthread_mutex_lock(&g_manual_calibration_lock);
+    liveview_update_temperature_tables_if_needed(&next_update);
+    pthread_mutex_unlock(&g_manual_calibration_lock);
+    assert(scheduler_clock_reads == prior_clock_reads && next_update == time_ms + 60000);
+
+    tdc_set_parameters(0, 0, 266, 280);
+    assert(tdc_update_needed()); /* Metadata edits must still be consumed in bypass. */
+    liveview_update_temperature_tables_if_needed(&next_update);
+    assert(!tdc_update_needed() && !tdc_is_active());
+    assert(!tdc_get_reference_temperatures(&sensor_reference, &lens_reference));
+    assert(sensor_reference == 26.6f && lens_reference == 28.0f);
     assert(sensor_reads == prior_sensor_reads && lens_reads == prior_lens_reads);
     uploaded[0] = 7;
     write_slopes(uploaded);
@@ -537,9 +590,15 @@ int main(void) {
     assert(sensor_reads == prior_sensor_reads && lens_reads == prior_lens_reads);
     lens_read_fail = 0;
     tdc_set_parameters(0, 1, 265, 280);
-    assert(tdc_poll_update(0, time_ms));
+    assert(tdc_update_needed());
+    next_update = time_ms + 1U;
+    liveview_update_temperature_tables_if_needed(&next_update);
+    assert(next_update == time_ms + 60000);
     wait_for_job(1);
-    assert(!tdc_poll_update(0, time_ms) && tdc_active_components() == TDC_COMPONENT_LENS && plus[0] == 21);
+    liveview_update_temperature_tables_if_needed(&next_update);
+    assert(tdc_active_components() == TDC_COMPONENT_LENS && plus[0] == 21);
+    puts("PASS: idle disabled TDC skips the clock and correction lock, while edits and re-enable resume polling");
+
     assert(exit_TDC_mem() == HD_OK && !mock_blocks && !mock_maps);
     puts("PASS: Sensor and Lens switch independently, bypass disabled reads and retain uploaded coefficients");
 }
@@ -554,7 +613,7 @@ def main():
     source = (ROOT / "Correction/TDC/tdc.c").read_text(encoding="utf-8")
     a = source.index('static int16_t tdc_clip_correction')
     b = source.index('\nHD_RESULT tdc_apply(', a)
-    reader = source[source.index('static int tdc_read_table_file'):source.index('static int tdc_menu_read_option')]
+    reader = source[source.index('static int tdc_read_table_file'):source.index('static int tdc_show_sensor_temperature')]
     loaded = source[source.index('static unsigned tdc_component_mask'):source.index('static int tdc_read_table_file')]
     enable = source[source.index('static unsigned tdc_active_components'):source.index('HD_RESULT init_thermal_TDC_mem')]
     enable = 'static UINT32 g_tdc_interval_sec = 60U;\n' + enable

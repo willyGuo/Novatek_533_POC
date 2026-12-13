@@ -1,8 +1,6 @@
 #include "menu.h"
 
-#include <limits.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "../Correction/BPR/bpr.h"
@@ -15,41 +13,6 @@
 #include "../app.h"
 #include "command/application_command.h"
 #include "liveview.h"
-
-#define MENU_OPTION_REFRESH (-2)
-
-static int menu_read_option(void)
-{
-	char buf[32];
-	char *end;
-	unsigned long value;
-
-	printf(">> ");
-	if (fgets(buf, sizeof(buf), stdin) == 0) {
-		return -1;
-	}
-
-	if (buf[0] == 'q' || buf[0] == 'Q') {
-		return -1;
-	}
-
-	value = strtoul(buf, &end, 0);
-	if (end == buf) {
-		if (buf[0] != '\n' && buf[0] != '\r') {
-			printf("Invalid option\n");
-		}
-		return MENU_OPTION_REFRESH;
-	}
-	while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') {
-		end++;
-	}
-	if (*end != '\0' || value > INT_MAX) {
-		printf("Invalid option\n");
-		return MENU_OPTION_REFRESH;
-	}
-
-	return (int)value;
-}
 
 static int gsk_read_line(const char *prompt, char *line, size_t size)
 {

@@ -32,28 +32,13 @@ const VCOM_APP_SETTING vcom_app_settings[] = {
     {"weighted_mapping", "gain_limit", "agc_weighted_gain_limit"},
     {"weighted_mapping", "gain_limit_low", "agc_weighted_gain_limit_low"},
     {"weighted_mapping", "gain_limit_high_span_dn", "agc_weighted_gain_limit_high_span_dn"},
-    {"weighted_mapping", "fast_optimize_enable", "agc_weighted_fast_optimize_enable"},
-    {"weighted_mapping", "fast_optimize_strength_percent", "agc_weighted_fast_optimize_strength_percent"},
-    {"weighted_mapping", "band_weight", "agc_weighted_band_weight"},
-    {"weighted_mapping", "band_low_percentile", "agc_weighted_band_low_percentile"},
-    {"weighted_mapping", "band_high_percentile", "agc_weighted_band_high_percentile"},
+    {"weighted_mapping", "lut_apply_mode", "agc_weighted_lut_apply_mode"},
     {"percentile_linear", "enable", "agc_histogram_p1_p99_enable"},
     {"percentile_linear", "percentile_low", "agc_histogram_p1_p99_percentile_low"},
     {"percentile_linear", "percentile_high", "agc_histogram_p1_p99_percentile_high"},
     {"percentile_linear", "temporal_previous_percent", "agc_histogram_p1_p99_temporal_previous_percent"},
     {"percentile_linear", "minimum_span_dn", "agc_histogram_p1_p99_minimum_span_dn"},
-    {"spatial_mean", "enable", "raw_temporal_denoise_spatial_enable"},
-    {"spatial_mean", "kernel_size", "raw_temporal_denoise_spatial_kernel_size"},
-    {"temporal_basic", "enable", "raw_temporal_denoise_legacy_enable"},
-    {"temporal_basic", "threshold_dn", "raw_temporal_denoise_threshold_dn"},
-    {"temporal_basic", "history_shift", "raw_temporal_denoise_history_shift"},
-    {"temporal_basic", "history_limit_dn", "raw_temporal_denoise_legacy_history_limit_dn"},
-    {"temporal_motion", "enable", "raw_temporal_denoise_motion_protection_enable"},
-    {"temporal_motion", "history_permille", "raw_temporal_denoise_motion_history_permille"},
-    {"temporal_motion", "strong_threshold_dn", "raw_temporal_denoise_motion_strong_threshold_dn"},
-    {"temporal_motion", "hysteresis_dn", "raw_temporal_denoise_motion_hysteresis_dn"},
-    {"temporal_motion", "hold_frames", "raw_temporal_denoise_motion_hold_frames"},
-    {"temporal_motion", "history_limit_dn", "raw_temporal_denoise_motion_history_limit_dn"},
+    {"percentile_linear", "lut_apply_mode", "agc_histogram_p1_p99_lut_apply_mode"},
     {"bpr", "enable", "bpr_correction"},
     {"bpr", "threshold", "bpr_threshold"},
     {"nuc", "enable", "nuc_correction"},
@@ -87,12 +72,12 @@ const VCOM_APP_EXEC vcom_app_operations[] = {
 };
 const size_t vcom_app_operation_count = sizeof(vcom_app_operations)/sizeof(vcom_app_operations[0]);
 const char *const vcom_app_modules[] = {
-    "system", "liveview", "weighted_mapping", "percentile_linear", "spatial_mean",
-    "temporal_basic", "temporal_motion", "bpr", "nuc", "ffc", "tdc",
+    "system", "liveview", "weighted_mapping", "percentile_linear",
+    "bpr", "nuc", "ffc", "tdc",
     "gamma", "shutter", "sensor", "lens", "raw", "firmware", "file"
 };
 const size_t vcom_app_module_count = sizeof(vcom_app_modules)/sizeof(vcom_app_modules[0]);
-int vcom_app_module_exists(const char *module)
+static int vcom_app_module_exists(const char *module)
 {
     for (size_t i=0;i<vcom_app_module_count;++i)
         if (!strcmp(module,vcom_app_modules[i])) return 1;
@@ -115,8 +100,7 @@ void vcom_app_parse(char *body,VCOM_APP_COMMAND *out)
 {
     char *words[9],*save=NULL;
     unsigned count=0;
-    memset(out,0,sizeof(*out));
-    out->kind=VCOM_APP_INVALID;out->error="BAD_REQUEST";
+    *out = (VCOM_APP_COMMAND){.error = "BAD_REQUEST"};
     char *action=strtok_r(body," \t",&save);
     if (!action) return;
     if (!strcmp(action,"HELLO")) {
@@ -131,7 +115,7 @@ void vcom_app_parse(char *body,VCOM_APP_COMMAND *out)
     }
     words[count++]=action;
     for (char *p=strtok_r(NULL," \t",&save);p;p=strtok_r(NULL," \t",&save)) {
-        if (count==9U) { out->kind=VCOM_APP_INVALID;out->error="BAD_REQUEST";return; }
+        if (count==sizeof(words)/sizeof(words[0])) return;
         words[count++]=p;
     }
     if (count<2U) return;
@@ -144,9 +128,9 @@ void vcom_app_parse(char *body,VCOM_APP_COMMAND *out)
             unsigned matched=prefix_tokens(op->operation,words+2,count-2U);
             if (!matched || count-2U-matched<op->minimum || count-2U-matched>op->maximum) continue;
             out->operation=op;
-            out->argument_count=count-2U-matched;
-            for (unsigned j=0;j<out->argument_count;++j)
-                out->arguments[j]=words[2U+matched+j];
+            unsigned argument_count = count - 2U - matched;
+            for (unsigned j = 0; j < argument_count; ++j)
+                out->arguments[j] = words[2U + matched + j];
             out->kind=VCOM_APP_EXECUTE;return;
         }
         return;
@@ -180,6 +164,10 @@ void vcom_app_parse(char *body,VCOM_APP_COMMAND *out)
          !strcmp(out->module,"ffc") || !strcmp(out->module,"raw"))) out->kind=VCOM_APP_STATUS;
     else if (!writing && !strcmp(out->module,"tdc") && !strcmp(out->parameter,"diagnostic"))
         out->kind=VCOM_APP_TDC_DIAGNOSTIC;
+    else if (!writing && !strcmp(out->module,"liveview") && !strcmp(out->parameter,"performance"))
+        out->kind=VCOM_APP_PERFORMANCE;
+    else if (!writing && !strcmp(out->module,"liveview") && !strcmp(out->parameter,"tone_curve"))
+        out->kind=VCOM_APP_TONE_CURVE;
     else if (!writing && !strcmp(out->parameter,"temperature") && !strcmp(out->module,"sensor")) out->kind=VCOM_APP_SENSOR_TEMPERATURE;
     else if (!writing && !strcmp(out->parameter,"temperature") && !strcmp(out->module,"lens")) out->kind=VCOM_APP_LENS_TEMPERATURE;
     else if (!strcmp(out->parameter,"gsk") && !strcmp(out->module,"sensor"))

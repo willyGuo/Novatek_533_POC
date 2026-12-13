@@ -1,4 +1,4 @@
-"""Host checks for fixed NUC acquisition/storage; does not emulate GFX hardware."""
+"""Host checks for fixed NUC acquisition, storage and GFX requests."""
 from pathlib import Path
 import os
 import re
@@ -30,6 +30,7 @@ static inline int hd_common_mem_flush_cache(void *p, UINT32 n)
 """
 GFX = r"""
 #include "hdal.h"
+#include <assert.h>
 typedef struct {
     int command, format;
     struct { int en, id; struct { int property; } data; } property[1];
@@ -45,8 +46,14 @@ typedef struct {
 #define VENDOR_GFX_GRPH_IMG_ID_B 1
 #define VENDOR_GFX_GRPH_IMG_ID_C 2
 #define VENDOR_GFX_GRPH_MULT_PROPTY(a,b,c,d) (d)
-static inline int vendor_gfx_grph_trigger(int id, void *p)
-{ (void)id; (void)p; return 0; }
+static VENDOR_GFX_GRPH_TRIGGER_PARAM gfx_requests[4];
+static unsigned gfx_count, fail_gfx_at;
+static int vendor_gfx_grph_trigger(int id, VENDOR_GFX_GRPH_TRIGGER_PARAM *request)
+{
+    assert(id == 0 && gfx_count < 4);
+    gfx_requests[gfx_count++] = *request;
+    return gfx_count == fail_gfx_at ? -7 : HD_OK;
+}
 """
 PREFIX = r"""
 #include <sys/stat.h>
@@ -97,7 +104,89 @@ int app_config_update_int(const char *key, int value) {
     else assert(0);
     return 0;
 }
+static void test_nuc_gfx(void)
+{
+    const UINTPTR raw = 0x1000, gain = 0x2000, positive = 0x3000, negative = 0x4000;
+    const UINTPTR scaled = 0x5000, subtracted = 0x6000, corrected = 0x7000;
+    HD_VIDEO_FRAME input = {.phy_addr = {raw}, .blk = 1};
+    for (fail_gfx_at = 0; fail_gfx_at <= 4; ++fail_gfx_at) {
+        HD_VIDEO_FRAME output = {0};
+        gfx_count = 0;
+        HD_RESULT result = nuc_apply(&input, &output, gain, positive, negative,
+            scaled, subtracted, corrected, 2, 640, 480);
+        if (fail_gfx_at) {
+            assert(result == -7 && gfx_count == fail_gfx_at);
+            assert(!output.phy_addr[0] && !output.blk);
+            continue;
+        }
+        assert(result == HD_OK && gfx_count == 4);
+        assert(output.phy_addr[0] == corrected && output.blk == 2);
+        const VENDOR_GFX_GRPH_TRIGGER_PARAM *setup = &gfx_requests[0];
+        assert(setup->command == VENDOR_GFX_GRPH_CMD_MULTIPLY_DIV);
+        assert(setup->format == VENDOR_GFX_GRPH_FORMAT_8BITS);
+        assert(setup->property[0].en && setup->property[0].data.property == NUC_GAIN_SHIFT);
+        assert(setup->images[0].width == 640 && setup->images[0].height == 1);
+        for (unsigned i = 1; i < 4; ++i) {
+            assert(gfx_requests[i].format == VENDOR_GFX_GRPH_FORMAT_16BITS);
+            assert(gfx_requests[i].images[0].width == 1280 && gfx_requests[i].images[0].height == 480);
+        }
+        assert(gfx_requests[1].command == VENDOR_GFX_GRPH_CMD_MULTIPLY_DIV);
+        assert(gfx_requests[2].command == VENDOR_GFX_GRPH_CMD_MINUS_SHF);
+        assert(gfx_requests[3].command == VENDOR_GFX_GRPH_CMD_PLUS_SHF);
+        const UINTPTR ordered_buffers[4][3] = {
+            {raw, gain, scaled}, {raw, gain, scaled},
+            {scaled, negative, subtracted}, {subtracted, positive, corrected}
+        };
+        for (unsigned i = 0; i < 4; ++i)
+            for (unsigned plane = 0; plane < 3; ++plane)
+                assert(gfx_requests[i].images[plane].dram_addr == ordered_buffers[i][plane]);
+    }
+    puts("PASS: one-row Q7 setup, full-frame gain/offset commands and fail-fast GFX errors");
+}
+
+static void test_nuc_zero_offset_planes(void)
+{
+    const UINTPTR raw = 0x1000, scaled = 0x5000, subtracted = 0x6000, corrected = 0x7000;
+    const UINT16 gains[] = {128, 128, 128, 128};
+    UINT16 offsets[4] = {0}, plus[4], minus[4];
+    UINT8 k[4];
+    HD_VIDEO_FRAME input = {.phy_addr = {raw}, .blk = 1}, output = {0};
+    const int offset_cases[][2] = {{0, 0}, {17, 0}, {0, -32768}, {17, -32768}, {0, 0}};
+    nuc_bind_runtime((UINTPTR)k, (UINTPTR)plus, (UINTPTR)minus, sizeof(offsets), NULL);
+    fail_gfx_at = 0;
+    for (unsigned i = 0; i < sizeof(offset_cases) / sizeof(offset_cases[0]); ++i) {
+        const unsigned add = offset_cases[i][0] != 0;
+        const unsigned subtract = offset_cases[i][1] != 0;
+        offsets[2] = (UINT16)offset_cases[i][0];
+        offsets[3] = (UINT16)offset_cases[i][1];
+        assert(nuc_write_pair(gains, offsets) == 0);
+        assert(plus[2] == (add ? 17 : 0) && minus[3] == (subtract ? 32768 : 0));
+        gfx_count = 0;
+        assert(nuc_apply(&input, &output, (UINTPTR)k, (UINTPTR)plus, (UINTPTR)minus,
+            scaled, subtracted, corrected, 2, 4, 1) == HD_OK);
+        assert(gfx_count == 2U + add + subtract);
+        assert(gfx_requests[0].images[2].dram_addr == scaled);
+        assert(gfx_requests[1].images[2].dram_addr == ((add || subtract) ? scaled : corrected));
+        if (subtract) {
+            const VENDOR_GFX_GRPH_TRIGGER_PARAM *p = &gfx_requests[2];
+            assert(p->command == VENDOR_GFX_GRPH_CMD_MINUS_SHF);
+            assert(p->images[0].dram_addr == scaled && p->images[1].dram_addr == (UINTPTR)minus);
+            assert(p->images[2].dram_addr == (add ? subtracted : corrected));
+        }
+        if (add) {
+            const VENDOR_GFX_GRPH_TRIGGER_PARAM *p = &gfx_requests[2 + subtract];
+            assert(p->command == VENDOR_GFX_GRPH_CMD_PLUS_SHF);
+            assert(p->images[0].dram_addr == (subtract ? subtracted : scaled));
+            assert(p->images[1].dram_addr == (UINTPTR)plus && p->images[2].dram_addr == corrected);
+        }
+        assert(output.phy_addr[0] == corrected && output.blk == 2);
+    }
+    puts("PASS: NUC reload flags select both, one or no offset GFX passes and preserve final output ownership");
+}
+
 int main(void) {
+    test_nuc_gfx();
+    test_nuc_zero_offset_planes();
     const UINT32 count = 640U * 480U, bytes = count * 2;
     UINT16 *k = calloc(1, bytes), *b = calloc(1, bytes);
     UINT16 *plus = calloc(1, bytes), *minus = calloc(1, bytes);
@@ -266,7 +355,7 @@ def main():
         exe = tmp / ("test.exe" if os.name == "nt" else "test")
         subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(tmp),
                         f'-DNUC_DIR="{(tmp / "tables").as_posix()}"',
-                        str(unit), "-o", str(exe)], check=True, env=env)
+                        str(unit), str(ROOT / "Pipeline/menu_input.c"), "-o", str(exe)], check=True, env=env)
         subprocess.run([str(exe)], cwd=tmp, check=True, env=env)
         # Check the real CFG source with only the SDK types stubbed.
         prefix = tmp / "portability.h"

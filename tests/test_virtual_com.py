@@ -40,6 +40,7 @@ static unsigned count;
 static int raw_start_result;
 static uint32_t last_response, dfu_failed_event, ffc_raw_event;
 static int ffc_reopen, ffc_calibration_ok;
+static unsigned echo_count;
 static int dfu_available, dfu_result, dfu_requests, capture_busy;
 static int reload_result, dpc_reloads, nuc_reloads, nuc_saves;
 static int nuc_phase, nuc_frame_sent, nuc_applies;
@@ -49,6 +50,11 @@ static uint32_t u32(const unsigned char *p) { return p[0]|(uint32_t)p[1]<<8|(uin
 static void rx(const char *s) { assert(!virtual_com_receive(NULL,(const unsigned char *)s,strlen(s))); }
 int cdc_write(const unsigned char *data,size_t size)
 {
+    static const char echo[] = "[CDC Echo] hello\r\n";
+    if (size == sizeof(echo) - 1 && !memcmp(data, echo, size)) {
+        ++echo_count;
+        return 0;
+    }
     int ack=0,down=0,failed=0;
     unsigned transfer=0;
     pthread_mutex_lock(&lock);
@@ -150,6 +156,37 @@ int liveview_tdc_can_load_tables(void) { return 0; }
 int liveview_reload_tdc_tables(void) { return 0; }
 int liveview_tdc_status(char *out, size_t capacity)
 { snprintf(out, capacity, "{\"ok\":true,\"tdc_active\":false}");return 0; }
+static int performance_failed, performance_reads;
+int liveview_format_performance(char *out, size_t capacity)
+{
+    assert(capacity == VCOM_PAYLOAD_MAX);
+    ++performance_reads;
+    if (performance_failed) return -1;
+    int n = snprintf(out, capacity,
+        "{\"ok\":true,\"module\":\"liveview\",\"parameter\":\"performance\","
+        "\"elapsed_ms\":2000,\"captured\":120,\"usb_done\":110,\"jpeg_bytes\":4294967301,"
+        "\"timing_us\":{\"usb\":{\"count\":110,\"total\":330000,\"max\":5400}}}");
+    return n < 0 || (size_t)n >= capacity ? -1 : 0;
+}
+static int tone_read_state;
+const char *liveview_read_tone_curve(LIVEVIEW_TONE_CURVE *out)
+{
+    if (tone_read_state == 1) return "TONE_CURVE_LIVEVIEW_REQUIRED";
+    if (tone_read_state == 2) return "TONE_CURVE_READ_FAILED";
+    memset(out, 0, sizeof(*out));
+    out->pipeline_id = 2;
+    out->revision = UINT64_C(4294967301);
+    out->agc = "weighted_mapping";
+    out->enabled = tone_read_state != 3;
+    out->normalization_offset_dn = 2380;
+    out->normalization_gain = 32;
+    out->manual = tone_read_state != 4;
+    out->mode = out->manual;
+    for (unsigned i = 0; i < 65; ++i) out->left[i] = i * 32U;
+    for (unsigned i = 0; i < 17; ++i) out->right[i] = i == 16 ? 4095 : 2048U + i * 128U;
+    for (unsigned i = 0; i < 9; ++i) out->input_yv_blend[i] = i * 7U;
+    return NULL;
+}
 const char *liveview_install_tdc_table(const char *path, int sensor)
 { return config_file_commit(path, sensor ? TDC_FILE_DCC : TDC_FILE_LC) ? "TDC_SAVE_FAILED" : NULL; }
 const char *liveview_remote_tdc_capture(void *destination, float *sensor, float *lens)
@@ -337,6 +374,10 @@ int main(int argc,char **argv)
     assert(vcom_crc32(0,"123456789",9)==0xcbf43926U);
     raw_packet_alignment_test();
     assert(!virtual_com_start());virtual_com_link_up();assert(!virtual_com_ready());
+    rx("hello\r");
+    assert(echo_count == 0);
+    rx("\n");
+    assert(echo_count == 1);
     rx("@1 GET system status\r\n");wait_reply(1,"HELLO_REQUIRED");
     rx("@2 HEL");rx("LO\r");rx("\n");wait_reply(2,"\"protocol\":1");assert(virtual_com_ready());
     assert(strstr(reply,"\"table_targets\":{\"dpc\":"));
@@ -369,7 +410,7 @@ int main(int argc,char **argv)
     rx("@4 SET weighted_mapping clip_limit 1\r\n");wait_reply(4,"\"apply\":\"frame\"");
     rx("@5 SET weighted_mapping clip_limit 9\r\n");wait_reply(5,"SETTING_REJECTED");
     rx("@6 EXEC raw SNAPSHOT all\r\n");wait_reply(6,"snapshot");assert(stage==-1);
-    rx("@7 EXEC raw RECORD dns 3\r\n");wait_reply(7,"recording");assert(stage==3 && count==3);
+    rx("@7 EXEC raw RECORD agc 3\r\n");wait_reply(7,"recording");assert(stage==2 && count==3);
     rx("@8 EXEC raw RECORD all 3\r\n");wait_reply(8,"BAD_RECORD_REQUEST");
     rx("@83 EXEC raw RECORD corrected 12 BPR\r\n");wait_reply(83,"BAD_RECORD_REQUEST");
     rx("@84 EXEC raw RECORD original 12 BPR extra\r\n");wait_reply(84,"BAD_REQUEST");
@@ -383,9 +424,11 @@ int main(int argc,char **argv)
     raw_start_result=LIVEVIEW_RAW_START_AGC_DISABLED;
     rx("@13 EXEC raw SNAPSHOT agc\r\n");wait_reply(13,"RAW_AGC_DISABLED");
     rx("@14 EXEC raw RECORD agc 30\r\n");wait_reply(14,"RAW_AGC_DISABLED");
-    raw_start_result=LIVEVIEW_RAW_START_DENOISE_DISABLED;
-    rx("@15 EXEC raw RECORD dns 30\r\n");wait_reply(15,"RAW_DENOISE_DISABLED");
     raw_start_result=LIVEVIEW_RAW_START_OK;
+    before_bad_commands=actions;
+    rx("@15 EXEC raw RECORD dns 30\r\n");wait_reply(15,"BAD_RECORD_REQUEST");
+    rx("@16 EXEC raw SNAPSHOT dns\r\n");wait_reply(16,"BAD_RAW_REQUEST");
+    assert(actions==before_bad_commands);
     rx("@40 EXEC nuc START extra\r\n");wait_reply(40,"BAD_REQUEST");
     rx("@39 EXEC nuc START 65\r\n");wait_reply(39,"BAD_REQUEST");
     rx("@41 EXEC nuc START\r\n");wait_reply(41,"\"nuc_phase\":1");
