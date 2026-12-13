@@ -13,7 +13,6 @@
 */
 
 #include "liveview.h"
-#include "liveview_performance.h"
 #include "menu.h"
 #include "frame_lease.h"
 #include "command/virtual_com.h"
@@ -76,16 +75,17 @@
 #define VDO_YUV_BUFSIZE(w, h, pxlfmt)	(ALIGN_CEIL_4((w) * HD_VIDEO_PXLFMT_BPP(pxlfmt) / 8) * (h))
 ///////////////////////////////////////////////////////////////////////////////
 
-#define SEN_OUT_FMT     HD_VIDEO_PXLFMT_RAW16
 #define CAP_OUT_FMT     (HD_VIDEO_PXLFMT_RAW16 | HD_VIDEO_PIX_PACK_LSB)
-#define VCAP_SOURCE_FPS 60U
+/* HDAL uses zero-based indices for CTL_SEN_MODE_1 and CTL_SEN_MODE_2. */
+#define ATTO640_MODE_30_FPS 0U
+#define ATTO640_MODE_60_FPS 1U
 #define CA_WIN_NUM_W    32
 #define CA_WIN_NUM_H    32
 #define LA_WIN_NUM_W    32
 #define LA_WIN_NUM_H    32
 
 #define DEFAULT_STARTUP_SKIP_FRAMES   30
-#define DEFAULT_RUNTIME_SKIP_FRAMES   0
+#define STARTUP_VCAP_STALL_MS         2000U
 #define DEFAULT_SHUTTER_CLOSE_WAIT_MS 200
 #define SHUTTER_CALIBRATION_PAUSED    1
 #define SNAPSHOT_FRAME_BYTES          \
@@ -128,12 +128,10 @@ _Static_assert(RAW_SIZE_W == TDC_RAW_WIDTH && RAW_SIZE_H == TDC_RAW_HEIGHT,
 
 #define VIDEOCAP_ALG_FUNC 0//HD_VIDEOCAP_FUNC_AE | HD_VIDEOCAP_FUNC_AWB
 
-static UINT32 g_fps = 30;
+static UINT32 g_fps = LIVEVIEW_MIN_UVC_FPS;
 static int g_liveview_mirror = 1;
 
 static UINT32 g_startup_skip_frames = DEFAULT_STARTUP_SKIP_FRAMES;
-/* VCAP frames dropped after each frame successfully submitted to VideoProc. */
-static UINT32 g_runtime_skip_frames = DEFAULT_RUNTIME_SKIP_FRAMES;
 static UINT32 g_shutter_close_wait_ms = DEFAULT_SHUTTER_CLOSE_WAIT_MS;
 
 static pthread_mutex_t g_raw_copy_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -193,11 +191,10 @@ static int liveview_copy_next_raw(UINTPTR dst_va, UINT32 size)
 
 static UINT64 liveview_get_time_ms(void)
 {
-	return liveview_now_us() / 1000U;
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+	return (UINT64)ts.tv_sec * 1000U + (UINT64)ts.tv_nsec / 1000000U;
 }
-
-
-
 
 static void liveview_sleep_ms(UINT32 duration_ms)
 {
@@ -248,12 +245,6 @@ static HD_RESULT mem_exit(void)
 
 ///////////////////////////////////////////////////////////////////////////////
 
-static HD_RESULT get_cap_caps(HD_PATH_ID video_cap_ctrl, HD_VIDEOCAP_SYSCAPS *p_video_cap_syscaps)
-{
-	return hd_videocap_get(video_cap_ctrl, HD_VIDEOCAP_PARAM_SYSCAPS,
-		p_video_cap_syscaps);
-}
-
 static HD_RESULT set_cap_cfg(HD_PATH_ID *p_video_cap_ctrl)
 {
 	HD_RESULT ret = HD_OK;
@@ -283,17 +274,14 @@ static HD_RESULT set_cap_cfg(HD_PATH_ID *p_video_cap_ctrl)
 	return ret;
 }
 
-static HD_RESULT set_cap_param(HD_PATH_ID video_cap_path, HD_DIM *p_dim)
+static HD_RESULT set_cap_param(HD_PATH_ID video_cap_path)
 {
 	HD_RESULT ret = HD_OK;
-	{//select sensor mode, manually or automatically
+	{
 		HD_VIDEOCAP_IN video_in_param = {0};
 
-		video_in_param.sen_mode = HD_VIDEOCAP_SEN_MODE_AUTO; //auto select sensor mode by the parameter of HD_VIDEOCAP_PARAM_OUT
-		video_in_param.frc = HD_VIDEO_FRC_RATIO(VCAP_SOURCE_FPS, 1);
-		video_in_param.dim.w = p_dim->w;
-		video_in_param.dim.h = p_dim->h;
-		video_in_param.pxlfmt = SEN_OUT_FMT;
+		video_in_param.sen_mode = g_fps == LIVEVIEW_MAX_UVC_FPS ? ATTO640_MODE_60_FPS : ATTO640_MODE_30_FPS;
+		video_in_param.frc = HD_VIDEO_FRC_RATIO(g_fps, 1);
 		video_in_param.out_frame_num = HD_VIDEOCAP_SEN_FRAME_NUM_1;
 		ret = hd_videocap_set(video_cap_path, HD_VIDEOCAP_PARAM_IN, &video_in_param);
 		if (ret != HD_OK) {
@@ -518,11 +506,9 @@ typedef struct {
 typedef struct _VIDEO_LIVEVIEW {
 
 	// (1)
-	HD_VIDEOCAP_SYSCAPS cap_syscaps;
 	HD_PATH_ID cap_ctrl;
 	HD_PATH_ID cap_path;
 
-	HD_DIM  cap_dim;
 
 	// RAW pipeline worker state
 	pthread_t  cap_thread_id;
@@ -666,7 +652,6 @@ static SNAPSHOT_WRITER g_snapshot_writer = {
 };
 static LIVEVIEW_FFC_RAW_CAPTURE *g_ffc_raw_owner; /* Protected by g_snapshot_writer.lock. */
 static pthread_mutex_t g_raw_input_lock = PTHREAD_MUTEX_INITIALIZER;
-static LIVEVIEW_PERFORMANCE g_performance;
 static pthread_cond_t g_raw_input_cond = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t g_liveview_lifecycle_lock;
 static pthread_once_t g_lifecycle_once=PTHREAD_ONCE_INIT;
@@ -1743,25 +1728,30 @@ static HD_RESULT exit_thermal_frame(VIDEO_LIVEVIEW *p_stream)
 	return HD_OK;
 }
 
-static void skip_vcap_frame(VIDEO_LIVEVIEW *p_stream0, UINT32 skip_cnt)
+static void skip_vcap_frame(VIDEO_LIVEVIEW *stream, UINT32 skip_cnt)
 {
-	UINT32 i;
-	HD_VIDEO_FRAME vcap_video_frame = {0};
-	HD_RESULT ret = HD_OK;
+	HD_VIDEO_FRAME frame = {0};
+	UINT64 first_failure_ms = 0;
 
-	for (i = 0; i < skip_cnt && !liveview_is_stopping(p_stream0);) {
-		ret = liveview_cap_pull(p_stream0, &vcap_video_frame, 100);
-		if (ret != HD_OK) {
-			if (ret != HD_ERR_UNDERRUN) {
-				printf("skip_vcap_frame vcap pull error=%d !!\r\n\r\n", ret);
-			}
+	while (skip_cnt && !liveview_is_stopping(stream)) {
+		HD_RESULT ret = liveview_cap_pull(stream, &frame, 100);
+		if (ret == HD_OK) {
+			if (liveview_cap_release(stream) != HD_OK) return;
+			--skip_cnt;
+			first_failure_ms = 0;
 			continue;
 		}
-		ret = liveview_cap_release(p_stream0);
-		if (ret != HD_OK) {
-			printf("skip_vcap_frame cap_release error=%d !!\r\n\r\n", ret);
+		if (liveview_is_stopping(stream)) return;
+
+		/* Bound a continuous outage, not the configured number of warm-up frames. */
+		UINT64 now = liveview_get_time_ms();
+		if (!first_failure_ms) first_failure_ms = now;
+		if (!now || now - first_failure_ms >= STARTUP_VCAP_STALL_MS) {
+			printf("Startup VCAP stalled, pull failed=%d\n", ret);
+			liveview_request_fault_stop(stream, 0);
+			return;
 		}
-		i++;
+		usleep(10000); /* HDAL may return immediately on a device error. */
 	}
 }
 
@@ -1855,8 +1845,8 @@ static HD_RESULT close_module(VIDEO_LIVEVIEW *p_stream)
 	return ret;
 }
 
-/* Runtime RAW pipeline helpers. */
-static void liveview_update_temperature_tables_if_needed(
+/* Caller holds g_manual_calibration_lock through TDC publication and FFC sync. */
+static void liveview_update_temperature_tables_locked(
 	UINT64 *tdc_next_update_ms)
 {
 	if (!tdc_update_needed()) return;
@@ -1866,12 +1856,10 @@ static void liveview_update_temperature_tables_if_needed(
 	 * Keep active corrections fixed during manual BPR/NUC calibration.
 	 * Postpone new requests until one full interval after calibration.
 	 */
-	pthread_mutex_lock(&g_manual_calibration_lock);
 	if (g_manual_calibration_active || tdc_poll_update(now_ms >= *tdc_next_update_ms, now_ms)) {
 		*tdc_next_update_ms =
 			now_ms + (UINT64)tdc_get_interval_sec() * 1000U;
 	}
-	pthread_mutex_unlock(&g_manual_calibration_lock);
 }
 
 /* Call under g_manual_calibration_lock, before consuming/publishing FFC. */
@@ -1885,9 +1873,10 @@ static int liveview_sync_ffc_upstream(void)
 		__atomic_load_n(&g_correction_calibration_generation, __ATOMIC_RELAXED));
 }
 
-static int liveview_ffc_needs_refresh(void)
+static int liveview_poll_corrections(UINT64 *tdc_next_update_ms)
 {
 	pthread_mutex_lock(&g_manual_calibration_lock);
+	liveview_update_temperature_tables_locked(tdc_next_update_ms);
 	int pending = liveview_sync_ffc_upstream() && ffc_is_enabled();
 	pthread_mutex_unlock(&g_manual_calibration_lock);
 	return pending;
@@ -2014,9 +2003,8 @@ static int liveview_run_shading_calibration(VIDEO_LIVEVIEW *stream,
 	int shutter_touched = 0;
 
 	pthread_mutex_lock(&g_shutter_calibration_lock);
-	/* Refresh once, before taking exclusive ownership of correction tables. */
-	liveview_update_temperature_tables_if_needed(tdc_next);
 	pthread_mutex_lock(&g_manual_calibration_lock);
+	liveview_update_temperature_tables_locked(tdc_next);
 	if (g_manual_calibration_active || liveview_bpr_capture_active()) {
 		goto done;
 	}
@@ -2091,8 +2079,8 @@ static int liveview_run_shutter_calibration_cycle(
 		pthread_mutex_unlock(&g_shutter_calibration_lock);
 		return SHUTTER_CALIBRATION_PAUSED;
 	}
-	liveview_update_temperature_tables_if_needed(tdc_next_update_ms);
 	pthread_mutex_lock(&g_manual_calibration_lock);
+	liveview_update_temperature_tables_locked(tdc_next_update_ms);
 	if (g_manual_calibration_active || liveview_bpr_capture_active()) {
 		pthread_mutex_unlock(&g_manual_calibration_lock);
 		pthread_mutex_unlock(&g_shutter_calibration_lock);
@@ -2155,7 +2143,7 @@ static int liveview_prepare_agc_lut(
 	VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *input, HD_VIDEO_FRAME *output,
 	const RAW_INPUT_SLOT *slot, HD_VIDEO_FRAME *scaled_input, int capture_raw,
 	const AGC_WEIGHTED_PARAMS *params, const AGC_HISTOGRAM_P1_P99_PARAMS *histogram_params,
-	const AGC_WEIGHTED_LUT **lut)
+	const AGC_WEIGHTED_LUT **lut, int *use_isp_tone)
 {
 	const UINT32 output_stride = RAW_SIZE_W * sizeof(uint16_t);
 	RAW_CPU_READ read;
@@ -2179,7 +2167,8 @@ static int liveview_prepare_agc_lut(
 		stream->thermal_lut_source = *read.correction;
 		*read.correction = previous;
 	}
-	unsigned apply_mode = params ? params->lut_apply_mode : histogram_params->lut_apply_mode;
+	*use_isp_tone = (params ? params->lut_apply_mode : histogram_params->lut_apply_mode)
+		== AGC_WEIGHTED_APPLY_ISP_TONE;
 	if (status == 0 && !*lut)
 		status = 1; /* The initial LUT is still being built. */
 	uint16_t *capture = NULL;
@@ -2188,14 +2177,14 @@ static int liveview_prepare_agc_lut(
 		if (!capture || !stream->thermal_agc_histogram_p1_p99_out_pa ||
 		    !stream->thermal_agc_histogram_p1_p99_out_blk) {
 			status = AGC_HISTOGRAM_P1_P99_STATUS_INVALID_ARGUMENT;
-		} else if (apply_mode == AGC_WEIGHTED_APPLY_ISP_TONE) {
+		} else if (*use_isp_tone) {
 			status = agc_weighted_apply_lut_u12(read.data, read.stride, capture, output_stride,
 				RAW_SIZE_W, RAW_SIZE_H, (*lut)->points);
 		}
 	}
 	if (status == 0) {
 		uint16_t *pixels = preview.pixels;
-		if (apply_mode == AGC_WEIGHTED_APPLY_ISP_TONE) {
+		if (*use_isp_tone) {
 			if (!preview.ready)
 				status = agc_weighted_prepare_tone_u12(read.data, read.stride, pixels,
 					RAW_SIZE_W, RAW_SIZE_H, &(*lut)->tone);
@@ -2243,7 +2232,6 @@ static HD_RESULT raw_input_begin(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *i
     pthread_mutex_lock(&g_raw_input_lock);
     if (!liveview_is_stopping(stream) && !raw_input_pending_locked(stream) &&
         (input->timestamp || input->count)) {
-        g_performance.isp_since_us = liveview_now_us();
         stream->raw_input_timestamp = input->timestamp;
         stream->raw_input_count = input->timestamp ? 0 : input->count;
         stream->raw_input_next_slot = (stream->raw_input_next_slot + 1U) % RAW_INPUT_SLOT_COUNT;
@@ -2276,11 +2264,7 @@ static void raw_input_complete(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *out
     if (stream->raw_input_timestamp ? output->timestamp == stream->raw_input_timestamp :
         stream->raw_input_count && output->count == stream->raw_input_count) {
         stream->raw_input_timestamp = stream->raw_input_count = 0;
-        ++g_performance.processed;
-        liveview_measure(&g_performance.isp, g_performance.isp_since_us, liveview_now_us());
         pthread_cond_broadcast(&g_raw_input_cond);
-    } else {
-        ++g_performance.unmatched;
     }
     pthread_mutex_unlock(&g_raw_input_lock);
 }
@@ -2405,73 +2389,23 @@ static void liveview_recover_agc_failure(VIDEO_LIVEVIEW *stream)
     printf("AGC recovery: restored ISP tone, runtime AGC off; failed frame dropped (CFG unchanged)\n");
 }
 
-typedef struct {
-	UINT64 next_us;
-	UINT64 previous_us;
-	UINT32 period_us;
-	UINT32 runtime_skip_frames;
-	UINT32 runtime_skip_remaining;
-	int capture_clock;
-} VCAP_RATE_LIMIT;
-
-static int liveview_vcap_rate_skip(VCAP_RATE_LIMIT *limit,
-	const HD_VIDEO_FRAME *frame, int bypass_skip)
-{
-	if (!limit->period_us) return 0;
-	if (bypass_skip) {
-		limit->next_us = 0;
-		return 0;
-	}
-
-	int capture_clock = frame->timestamp != 0;
-	UINT64 now_us = capture_clock ? frame->timestamp : liveview_get_time_ms() * 1000U;
-	if (capture_clock != limit->capture_clock || now_us < limit->previous_us)
-		limit->next_us = 0;
-	limit->capture_clock = capture_clock;
-	limit->previous_us = now_us;
-	if (!now_us) {
-		limit->next_us = 0;
-		return 0;
-	}
-
-	/* Allow capture timestamp jitter without letting it shift future deadlines. */
-	if (limit->next_us > now_us && limit->next_us - now_us > 1000U)
-		return 1;
-	if (!limit->next_us || (now_us >= limit->next_us &&
-	    now_us - limit->next_us >= limit->period_us))
-		limit->next_us = now_us + limit->period_us;
-	else
-		limit->next_us += limit->period_us;
-	return 0;
-}
-
-static int liveview_runtime_skip(VCAP_RATE_LIMIT *limit, int bypass_skip)
-{
-	if (bypass_skip || !limit->runtime_skip_remaining) return 0;
-	--limit->runtime_skip_remaining;
-	return 1;
-}
-
-static int liveview_service_raw_copy(VIDEO_LIVEVIEW *stream, HD_VIDEO_FRAME *frame)
+static void liveview_service_raw_copy(VIDEO_LIVEVIEW *stream, HD_VIDEO_FRAME *frame)
 {
 	if (!__atomic_load_n(&g_raw_copy_pending, __ATOMIC_ACQUIRE))
-		return 0;
+		return;
 
 	pthread_mutex_lock(&g_raw_copy_lock);
-	int handled = __atomic_load_n(&g_raw_copy_pending, __ATOMIC_RELAXED) && !g_raw_copy_done;
-	if (handled) {
+	if (__atomic_load_n(&g_raw_copy_pending, __ATOMIC_RELAXED) && !g_raw_copy_done) {
 		g_raw_copy_result = g_raw_copy_require_open && gpio_shutter_get_state() != GPIO_SHUTTER_OPEN
 			? -1 : copy_active_raw_frame(stream, frame, (unsigned char *)g_raw_copy_dst_va, g_raw_copy_size);
 		g_raw_copy_done = 1;
 		pthread_cond_signal(&g_raw_copy_cond);
 	}
 	pthread_mutex_unlock(&g_raw_copy_lock);
-	return handled;
 }
 
 /* Returns whether this frame was submitted to VideoProc. */
-static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_frame,
-	VCAP_RATE_LIMIT *rate_limit, LIVEVIEW_RAW_STATS *stats)
+static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_frame)
 {
 	HD_VIDEO_FRAME vcap_video_frame = {0};
 	HD_VIDEO_FRAME tdc_video_frame;
@@ -2490,43 +2424,20 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 	RAW_INPUT_SLOT *raw_slot;
 	unsigned correction_epoch;
 
-	uint64_t start = liveview_now_us();
 	ret = liveview_cap_pull(p_stream0, &vcap_video_frame, 100);
-	uint64_t pulled = liveview_now_us();
-	liveview_measure(&stats->pull, start, pulled);
 	if (ret != HD_OK) {
-		++stats->pull_failed;
 		if (ret != HD_ERR_UNDERRUN) {
 			printf("cap_pull error=%d !!\r\n\r\n", ret);
 		}
 		return 0;
 	}
-	liveview_count_capture(stats, vcap_video_frame.timestamp, VCAP_SOURCE_FPS);
 	if (liveview_is_stopping(p_stream0) || liveview_apply_agc_request(p_stream0) != HD_OK)
 		goto release_vcap_frame;
 	/* Only RAW advances the index, and it does so when arming an idle ISP.
 	 * The selected slot therefore can't belong to the preceding submission. */
 	raw_slot = &p_stream0->raw_input_slots[p_stream0->raw_input_next_slot];
 
-	const int raw_copy_handled = liveview_service_raw_copy(p_stream0, &vcap_video_frame);
-
-	const UINT32 runtime_skip_frames = liveview_get_runtime_skip_frames();
-	if (rate_limit->runtime_skip_frames != runtime_skip_frames) {
-		rate_limit->runtime_skip_frames = runtime_skip_frames;
-		rate_limit->runtime_skip_remaining = 0;
-	}
-	const int bypass_skip = raw_copy_handled ||
-		((rate_limit->period_us || runtime_skip_frames) &&
-		 (liveview_manual_calibration_busy() || liveview_bpr_capture_active()));
-	if (liveview_vcap_rate_skip(rate_limit, &vcap_video_frame, bypass_skip)) {
-		++stats->fps_skipped;
-		goto release_vcap_frame;
-	}
-	/* Runtime skip counts only frames accepted by the FPS selector. */
-	if (liveview_runtime_skip(rate_limit, bypass_skip)) {
-		++stats->runtime_skipped;
-		goto release_vcap_frame;
-	}
+	liveview_service_raw_copy(p_stream0, &vcap_video_frame);
 
 	/*
 	 * A calibration callback first waits for any in-flight correction here,
@@ -2534,7 +2445,6 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 	 * frames for calibration RAW requests but bypass TDC/NUC/FFC so none of
 	 * them reads a table buffer that calibration may be replacing.
 	 */
-	start = liveview_now_us();
 	pthread_mutex_lock(&g_manual_calibration_lock);
 	correction_lock_held = 1;
 	correction_epoch = __atomic_load_n(&g_correction_calibration_generation, __ATOMIC_RELAXED);
@@ -2563,14 +2473,12 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 
 	const unsigned nuc_generation = nuc_correction_generation();
 	const unsigned tdc_generation = tdc_correction_generation();
-	FFC_FRAME_STATE ffc_state;
-	if (manual_calibration) {
-		ffc_set_shading_input_mode(nuc_enabled, tdc_active);
-		ffc_state = ffc_get_frame_state();
-	} else {
-		ffc_state = ffc_prepare_live_frame(nuc_enabled, tdc_active,
+	/* Manual calibration can replace upstream tables outside this lock.
+	 * Keep the last published generations until calibration completes. */
+	FFC_FRAME_STATE ffc_state = manual_calibration ?
+		ffc_set_shading_input_mode(nuc_enabled, tdc_active) :
+		ffc_prepare_live_frame(nuc_enabled, tdc_active,
 			nuc_generation, tdc_generation, correction_epoch);
-	}
 	const int apply_ffc = !manual_calibration && ffc_enabled && ffc_state.table_ready;
 	UINTPTR deferred_minus_pa = 0;
 	if (!manual_calibration && nuc_enabled) {
@@ -2620,8 +2528,6 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 	}
 
     /* Corrected RAW is also the input to AGC or the display scale pass. */
-    liveview_measure(&stats->correction, start, liveview_now_us());
-    if (ffc_state.reused_combined) ++stats->combined_reused;
     snapshot_final_frame = current_frame;
     AGC_MODE agc_mode = agc_mode_get();
     const int agc_enabled = agc_mode != AGC_MODE_OFF;
@@ -2666,23 +2572,16 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 	if (agc_enabled) {
 		if (weighted_enabled) {
 			agc_weighted_get_params(&weighted_params);
-			use_isp_tone = weighted_params.lut_apply_mode == AGC_WEIGHTED_APPLY_ISP_TONE;
 		} else {
 			agc_histogram_p1_p99_get_params(&histogram_params);
-			use_isp_tone = histogram_params.lut_apply_mode == AGC_WEIGHTED_APPLY_ISP_TONE;
 		}
 		const int capture_agc = (capture_stages & 4U) != 0;
 
-		HD_COMMON_MEM_VB_BLK previous_source = p_stream0->thermal_lut_source.blk;
-		start = liveview_now_us();
 		agc_status = liveview_prepare_agc_lut(p_stream0, current_frame,
 			&agc_histogram_p1_p99_video_frame, raw_slot, &mul16_video_frame,
 			capture_agc, weighted_enabled ? &weighted_params : NULL,
-			weighted_enabled ? NULL : &histogram_params, &agc_lut);
-		liveview_measure(&stats->agc, start, liveview_now_us());
-		if (previous_source != p_stream0->thermal_lut_source.blk) ++stats->lut_borrowed;
+			weighted_enabled ? NULL : &histogram_params, &agc_lut, &use_isp_tone);
 		if (agc_status > 0) {
-			++stats->lut_pending;
 			goto release_vcap_frame;
 		}
 		if (agc_status < 0) {
@@ -2742,22 +2641,18 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 				snapshot_agc_output_frame);
 
 	/* A processed frame no longer depends on the held VCAP buffer. */
-	if (liveview_cap_release(p_stream0) != HD_OK)
+	if (raw_capture_ready && liveview_cap_release(p_stream0) != HD_OK)
 		return 0;
 
 	/* N+1 is fully prepared in the other slot while N was in RAWALL. */
 	pthread_mutex_lock(&g_manual_calibration_lock);
-	start = liveview_now_us();
 	if (correction_epoch != __atomic_load_n(&g_correction_calibration_generation, __ATOMIC_RELAXED) ||
 	    raw_input_drain(p_stream0) != HD_OK || liveview_is_stopping(p_stream0)) {
 		pthread_mutex_unlock(&g_manual_calibration_lock);
 		return 0;
 	}
-	uint64_t drained = liveview_now_us();
-	liveview_measure(&stats->isp_wait, start, drained);
 	if (agc_enabled) {
 		ret = liveview_program_weighted_tone(p_stream0, use_isp_tone ? agc_lut : NULL);
-		liveview_measure(&stats->tone, drained, liveview_now_us());
 		if (ret != HD_OK) {
 			pthread_mutex_unlock(&g_manual_calibration_lock);
 			printf("AGC ISP tone update failed=%d; dropping frame\n", ret);
@@ -2781,11 +2676,6 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 		return 0;
 	}
 
-	++stats->submitted;
-	liveview_measure(&stats->raw, pulled, liveview_now_us());
-	if (!bypass_skip) {
-		rate_limit->runtime_skip_remaining = runtime_skip_frames;
-	}
 	return 1;
 
 release_vcap_frame:
@@ -2793,7 +2683,7 @@ release_vcap_frame:
 	if (correction_lock_held) {
 		pthread_mutex_unlock(&g_manual_calibration_lock);
 	}
-	liveview_cap_release(p_stream0);
+	if (p_stream0->cap_lease.held) liveview_cap_release(p_stream0);
 	return 0;
 }
 
@@ -2802,18 +2692,7 @@ static void *raw_pipeline_thread(void *arg)
 	VIDEO_LIVEVIEW* p_stream0 = (VIDEO_LIVEVIEW *)arg;
 	UINT64 tdc_next_update_ms = 0;
 	UINT64 next_shutter_ms = 0;
-	int shutter_calibration_result;
-	int shutter_calibration_paused;
-    int ffc_operation;
-    int startup_ffc_pending, refresh_ffc_pending;
-
-	LIVEVIEW_RAW_STATS stats = {0};
-	VCAP_RATE_LIMIT rate_limit = {0};
-	if (g_fps < VCAP_SOURCE_FPS) {
-		rate_limit.period_us = 1000000U / g_fps;
-		printf("VCAP APP pacing enabled: source %u fps -> target %u fps\n",
-		       VCAP_SOURCE_FPS, g_fps);
-	}
+	int startup_ffc_pending;
 
 	// Skip unstable frames once when the liveview pipeline starts.
 	printf("startup skip %u frame ++\r\n", g_startup_skip_frames);
@@ -2830,85 +2709,64 @@ static void *raw_pipeline_thread(void *arg)
 
 	startup_ffc_pending = ffc_is_startup_enabled();
 	while (!liveview_is_stopping(p_stream0)) {
-		/* Publish one consistent snapshot, including skip and failure paths. */
-		pthread_mutex_lock(&g_raw_input_lock);
-		g_performance.raw = stats;
-		pthread_mutex_unlock(&g_raw_input_lock);
-		shutter_calibration_paused = liveview_prepare_shutter_interval(&next_shutter_ms);
+		const int paused = liveview_prepare_shutter_interval(&next_shutter_ms);
+		const int requested = !paused && liveview_ffc_request_pending();
+		int force_ffc = 0;
+		int operation = 0;
+		LIVEVIEW_FFC_RAW_CAPTURE *capture = NULL;
+		int result;
 
-		if (!shutter_calibration_paused && liveview_ffc_request_pending()) {
-			if (raw_recording_transfer_pending()) {
-				liveview_process_live_frame(p_stream0, 0, &rate_limit, &stats);
+		/* Explicit requests take priority. Otherwise publish TDC before
+		 * deciding whether the shutter must refresh its reference. */
+		if (!requested) {
+			int refresh = liveview_poll_corrections(&tdc_next_update_ms);
+			force_ffc = startup_ffc_pending || refresh;
+			const int due = !paused && (force_ffc ||
+				(next_shutter_ms && liveview_get_time_ms() >= next_shutter_ms));
+			if (!due) {
+				/* VCAP paces successful frames. Back off only on failure. */
+				if (!liveview_process_live_frame(p_stream0, 1))
+					usleep(100);
 				continue;
 			}
-			LIVEVIEW_FFC_RAW_CAPTURE *ffc_capture;
-			ffc_operation = liveview_take_ffc_test_request(&ffc_capture);
-			if (!ffc_operation) continue;
-			if (raw_input_drain(p_stream0) != HD_OK || liveview_is_stopping(p_stream0)) break;
-			uint64_t calibration_start = liveview_now_us();
-			__atomic_store_n(&g_shutter_calibrating, 1, __ATOMIC_RELEASE);
-			shutter_calibration_result = ffc_operation == 2 ?
-                liveview_run_shading_calibration(p_stream0, &tdc_next_update_ms) :
-				liveview_run_shutter_calibration_cycle(
-					p_stream0,
-					&tdc_next_update_ms,
-					1, 0, ffc_capture);
-			__atomic_store_n(&g_shutter_calibrating, 0, __ATOMIC_RELEASE);
-			liveview_measure(&stats.calibration, calibration_start, liveview_now_us());
-			stats.last_capture_us = 0;
-			liveview_finish_ffc_test(shutter_calibration_result);
-            if (shutter_calibration_result == 0) startup_ffc_pending = 0;
-			next_shutter_ms = 0;
-			usleep(100);
-			continue;
 		}
 
-		liveview_update_temperature_tables_if_needed(
-			&tdc_next_update_ms);
+		/* Finish the current PC file without starting another transfer.
+		 * Leave explicit requests queued until we can service them. */
+		if (raw_recording_transfer_pending()) {
+			liveview_process_live_frame(p_stream0, 0);
+			continue;
+		}
+		if (requested) {
+			operation = liveview_take_ffc_test_request(&capture);
+			if (!operation) continue;
+		}
+		if (raw_input_drain(p_stream0) != HD_OK || liveview_is_stopping(p_stream0))
+			break;
 
-        refresh_ffc_pending = liveview_ffc_needs_refresh();
-        if (!shutter_calibration_paused &&
-            (startup_ffc_pending || refresh_ffc_pending ||
-            (next_shutter_ms && liveview_get_time_ms() >= next_shutter_ms))) {
-			/* Complete the current PC file before switching the shutter. Keep
-			 * serving preview frames without starting another RAW transfer. */
-			if (raw_recording_transfer_pending()) {
-				liveview_process_live_frame(p_stream0, 0, &rate_limit, &stats);
-				continue;
-			}
-			if (raw_input_drain(p_stream0) != HD_OK || liveview_is_stopping(p_stream0)) break;
-			uint64_t calibration_start = liveview_now_us();
-			__atomic_store_n(&g_shutter_calibrating, 1, __ATOMIC_RELEASE);
-			printf("Automatic shutter calibration started\n");
-			shutter_calibration_result =
-				liveview_run_shutter_calibration_cycle(
-					p_stream0,
-					&tdc_next_update_ms,
-					0, startup_ffc_pending || refresh_ffc_pending, NULL);
-			__atomic_store_n(&g_shutter_calibrating, 0, __ATOMIC_RELEASE);
-			liveview_measure(&stats.calibration, calibration_start, liveview_now_us());
-			stats.last_capture_us = 0;
-			printf("Automatic shutter calibration result=%d\n", shutter_calibration_result);
-			if (shutter_calibration_result < 0) {
+		__atomic_store_n(&g_shutter_calibrating, 1, __ATOMIC_RELEASE);
+		if (!requested) printf("Automatic shutter calibration started\n");
+		result = operation == 2 ?
+			liveview_run_shading_calibration(p_stream0, &tdc_next_update_ms) :
+			liveview_run_shutter_calibration_cycle(p_stream0, &tdc_next_update_ms,
+				requested, force_ffc, capture);
+		__atomic_store_n(&g_shutter_calibrating, 0, __ATOMIC_RELEASE);
+
+		if (requested) {
+			liveview_finish_ffc_test(result);
+		} else {
+			printf("Automatic shutter calibration result=%d\n", result);
+			if (result < 0) {
 				pthread_mutex_lock(&g_snapshot_writer.lock);
 				raw_recording_stop_locked("shutter calibration failed");
 				pthread_mutex_unlock(&g_snapshot_writer.lock);
-                liveview_request_fault_stop(p_stream0, 0);
+				liveview_request_fault_stop(p_stream0, 0);
 				break;
 			}
-
-			if (shutter_calibration_result == 0) {
-                startup_ffc_pending = 0;
-				next_shutter_ms = 0;
-			}
-			usleep(100);
-			continue;
 		}
-
-		int submitted = liveview_process_live_frame(p_stream0, 1, &rate_limit, &stats);
-		/* Successful frames are paced by VCAP and the ISP completion. */
-		if (!submitted)
-			usleep(100);
+		if (result == 0) startup_ffc_pending = 0;
+		if (requested || result == 0) next_shutter_ms = 0;
+		usleep(100);
 	}
 
 	pthread_mutex_lock(&g_snapshot_writer.lock);
@@ -2976,9 +2834,6 @@ static void *display_pipeline_thread(void *arg)
 			break;
 		}
 		if (!host_session) {
-			pthread_mutex_lock(&g_raw_input_lock);
-			++g_performance.no_host;
-			pthread_mutex_unlock(&g_raw_input_lock);
 			/* RAW completion and VideoProc release still run with only CDC open. */
 			if (liveview_proc_release(stream) != HD_OK) break;
 			if (liveview_retire_mirrored_jpeg(stream, &pending) != HD_OK) break;
@@ -2988,7 +2843,6 @@ static void *display_pipeline_thread(void *arg)
 		HD_VIDEO_FRAME *mirrored = NULL;
 		HD_VIDEO_FRAME *display = &proc_frame;
 		int separate_output = 0;
-		uint64_t mirror_start = mirror_enabled ? liveview_now_us() : 0;
 		if (mirror_enabled) {
 			ret = vpe_mirror_process(&proc_frame, &mirrored, &separate_output);
 			if (ret != HD_OK) {
@@ -3001,14 +2855,7 @@ static void *display_pipeline_thread(void *arg)
 		}
 
 		/* Prepare this frame while JPEG reads the previous mirror slot. */
-		uint64_t color_start = liveview_now_us();
 		int color_result = PseudoColor_YUV420(display);
-		uint64_t color_end = liveview_now_us();
-		pthread_mutex_lock(&g_raw_input_lock);
-		liveview_measure(&g_performance.mirror, mirror_start, color_start);
-		liveview_measure(&g_performance.pseudo, color_start, color_end);
-		if (color_result != 0) ++g_performance.color_failed;
-		pthread_mutex_unlock(&g_raw_input_lock);
 		if (liveview_retire_mirrored_jpeg(stream, &pending) != HD_OK) break;
 		if (color_result != 0) {
 			printf("PseudoColor YUV processing failed; frame dropped\n");
@@ -3204,17 +3051,8 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 		goto exit;
 	}
 
-	// get videocap capability
-	ret = get_cap_caps(stream[0].cap_ctrl, &stream[0].cap_syscaps);
-	if (ret != HD_OK) {
-		printf("get cap-caps fail=%d\n", ret);
-		goto exit;
-	}
-
 	// set videocap parameter
-	stream[0].cap_dim.w = SENSOR_MODE_W;
-	stream[0].cap_dim.h = SENSOR_MODE_H;
-	ret = set_cap_param(stream[0].cap_path, &stream[0].cap_dim);
+	ret = set_cap_param(stream[0].cap_path);
 	if (ret != HD_OK) {
 		printf("set cap fail=%d\n", ret);
 		goto exit;
@@ -3305,7 +3143,6 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 	}
 
 	/* Start the workers once capture, VideoProc and UVC are ready. */
-	g_performance = (LIVEVIEW_PERFORMANCE){.started_us = liveview_now_us()};
 	ret = pthread_create(&stream[0].proc_thread_id, NULL, display_pipeline_thread, &stream[0]);
 	if (ret != 0) {
 		printf("create display_pipeline_thread failed\n");
@@ -3858,8 +3695,8 @@ int liveview_get_mirror(void)
 
 int liveview_set_fps(unsigned int fps)
 {
-	if (fps == 0 || fps > LIVEVIEW_MAX_UVC_FPS) {
-		printf("FPS must be between 1 and %u\n", LIVEVIEW_MAX_UVC_FPS);
+	if (!liveview_fps_supported(fps)) {
+		printf("FPS must be 30 or 60\n");
 		return -1;
 	}
 
@@ -3880,16 +3717,6 @@ void liveview_set_startup_skip_frames(unsigned int frame_count)
 unsigned int liveview_get_startup_skip_frames(void)
 {
 	return g_startup_skip_frames;
-}
-
-void liveview_set_runtime_skip_frames(unsigned int frame_count)
-{
-	__atomic_store_n(&g_runtime_skip_frames, frame_count, __ATOMIC_RELAXED);
-}
-
-unsigned int liveview_get_runtime_skip_frames(void)
-{
-	return __atomic_load_n(&g_runtime_skip_frames, __ATOMIC_RELAXED);
 }
 
 void liveview_set_shutter_close_wait_ms(unsigned int wait_ms)
@@ -4037,6 +3864,9 @@ static int liveview_record_start(int stage,unsigned frames,uint32_t request_id,i
     }
     pthread_mutex_lock(&g_snapshot_writer.lock);
     int ret = raw_capture_start_check_locked(stage);
+    /* The writer still needs the previous request ID and stop reason. */
+    if (ret == LIVEVIEW_RAW_START_OK && g_raw_recording.event_pending)
+        ret = LIVEVIEW_RAW_START_BUSY;
     if (ret == LIVEVIEW_RAW_START_OK && bpr_capture) {
         int was_enabled = 0;
         if (gpio_shutter_get_state() != GPIO_SHUTTER_OPEN)
@@ -4058,7 +3888,7 @@ static int liveview_record_start(int stage,unsigned frames,uint32_t request_id,i
         g_raw_recording.link_session=virtual_com_session();
         g_raw_recording.started_ms=liveview_get_time_ms(); g_raw_recording.target_frames=frames;
         g_raw_recording.saved=g_raw_recording.skipped=g_raw_recording.sequence=0;
-        g_raw_recording.reason=NULL; g_raw_recording.event_pending=0;
+        g_raw_recording.reason=NULL;
         __atomic_store_n(&g_raw_recording.active, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_snapshot_writer.lock);
@@ -4095,64 +3925,6 @@ int liveview_remote_capture_busy(void)
         g_raw_recording.bpr_capture || g_ffc_raw_owner;
     pthread_mutex_unlock(&g_snapshot_writer.lock);
     return busy || liveview_manual_calibration_busy();
-}
-int liveview_format_performance(char *buffer, size_t size)
-{
-	if (!buffer || !size) return -1;
-	LIVEVIEW_PERFORMANCE snapshot = {0};
-	UVC_OUTPUT_STATS usb = {0};
-	liveview_control_lock();
-	int running = g_liveview.running;
-	if (running) {
-		pthread_mutex_lock(&g_raw_input_lock);
-		snapshot = g_performance;
-		pthread_mutex_unlock(&g_raw_input_lock);
-		/* Never nest the RAW completion and UVC transfer locks. */
-		uvc_output_get_stats(&g_liveview.stream[0].uvc_output, &usb);
-	}
-	uint64_t now = liveview_now_us();
-	unsigned fps = g_fps, skip = liveview_get_runtime_skip_frames();
-	const char *mode = agc_mode_name(agc_mode_get());
-	liveview_control_unlock();
-
-	uint64_t elapsed_ms = snapshot.started_us && now >= snapshot.started_us ?
-		(now - snapshot.started_us) / 1000U : 0;
-	const LIVEVIEW_RAW_STATS *raw = &snapshot.raw;
-	const LIVEVIEW_TIMING jpeg = {usb.jpeg_completed, usb.jpeg_us, usb.jpeg_max_us};
-	const LIVEVIEW_TIMING transfer = {usb.usb_done, usb.usb_us, usb.usb_max_us};
-#define TIME_JSON(key) "\"" key "\":{\"count\":%" PRIu64 ",\"total\":%" PRIu64 ",\"max\":%" PRIu64 "}"
-#define TIME_VALUES(t) (t).count, (t).total, (t).max
-	int n = snprintf(buffer, size,
-		"{\"ok\":true,\"module\":\"liveview\",\"parameter\":\"performance\","
-		"\"liveview\":%s,\"configured_fps\":%u,\"runtime_skip_frames\":%u,\"agc\":\"%s\","
-		"\"started_us\":%" PRIu64 ",\"elapsed_ms\":%" PRIu64 ","
-		"\"captured\":%" PRIu64 ",\"pull_failed\":%" PRIu64 ",\"capture_gaps\":%" PRIu64 ","
-		"\"fps_skipped\":%" PRIu64 ",\"runtime_skipped\":%" PRIu64 ",\"lut_pending\":%" PRIu64 ","
-		"\"combined_reused\":%" PRIu64 ",\"lut_borrowed\":%" PRIu64 ","
-		"\"submitted\":%" PRIu64 ",\"processed\":%" PRIu64 ",\"unmatched\":%" PRIu64 ","
-		"\"no_host\":%" PRIu64 ",\"color_failed\":%" PRIu64 ","
-		"\"jpeg_submitted\":%" PRIu64 ",\"jpeg_completed\":%" PRIu64 ","
-		"\"jpeg_bytes\":%" PRIu64 ",\"jpeg_max_bytes\":%" PRIu64 ",\"queue_full\":%" PRIu64 ","
-		"\"usb_queued\":%" PRIu64 ",\"usb_done\":%" PRIu64 ",\"usb_errors\":%" PRIu64 ","
-		"\"timing_us\":{"
-		TIME_JSON("pull") "," TIME_JSON("correction") "," TIME_JSON("agc") ","
-		TIME_JSON("isp_wait") "," TIME_JSON("tone") "," TIME_JSON("raw") ","
-		TIME_JSON("calibration") "," TIME_JSON("isp") "," TIME_JSON("mirror") ","
-		TIME_JSON("pseudo") "," TIME_JSON("jpeg") "," TIME_JSON("usb") "}}",
-		running ? "true" : "false", fps, skip, mode, snapshot.started_us, elapsed_ms,
-		raw->captured, raw->pull_failed, raw->capture_gaps, raw->fps_skipped,
-		raw->runtime_skipped, raw->lut_pending, raw->combined_reused, raw->lut_borrowed,
-		raw->submitted, snapshot.processed, snapshot.unmatched, snapshot.no_host, snapshot.color_failed,
-		(uint64_t)usb.jpeg_submitted, (uint64_t)usb.jpeg_completed, (uint64_t)usb.jpeg_bytes,
-		(uint64_t)usb.jpeg_max_bytes, (uint64_t)usb.queue_full, (uint64_t)usb.usb_queued,
-		(uint64_t)usb.usb_done, (uint64_t)usb.usb_errors,
-		TIME_VALUES(raw->pull), TIME_VALUES(raw->correction), TIME_VALUES(raw->agc),
-		TIME_VALUES(raw->isp_wait), TIME_VALUES(raw->tone), TIME_VALUES(raw->raw),
-		TIME_VALUES(raw->calibration), TIME_VALUES(snapshot.isp), TIME_VALUES(snapshot.mirror),
-		TIME_VALUES(snapshot.pseudo), TIME_VALUES(jpeg), TIME_VALUES(transfer));
-#undef TIME_JSON
-#undef TIME_VALUES
-	return n < 0 || (size_t)n >= size ? -1 : 0;
 }
 
 int liveview_remote_status(char *out,size_t capacity)
@@ -4407,11 +4179,11 @@ int liveview_menu_run(void)
 		option = menu_read_option();
 		switch (option) {
 		case 1:
-			printf("UVC Liveview: %s, result=%d, shutter_fault=%s, fps=%u, startup_skip=%u, runtime_skip=%u\n",
+			printf("UVC Liveview: %s, result=%d, shutter_fault=%s, fps=%u, startup_skip=%u\n",
 			       liveview_is_running() ? "running" : "stopped",
 			       liveview_get_result(),
 			       liveview_get_shutter_fault() ? "yes" : "no", g_fps,
-			       g_startup_skip_frames, liveview_get_runtime_skip_frames());
+			       g_startup_skip_frames);
 			break;
 
 		case 2:

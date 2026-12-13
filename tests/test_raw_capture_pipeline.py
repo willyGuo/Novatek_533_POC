@@ -186,6 +186,7 @@ int main(void) {
     const RAW_INPUT_SLOT slot = {.blk = (UINTPTR)scaled, .pa = (UINTPTR)scaled, .va = (UINTPTR)scaled};
     HD_VIDEO_FRAME rawall_input = {0};
     const AGC_WEIGHTED_LUT *lut = NULL;
+    int use_isp_tone = -1;
     corrected[0][0]=0;
     corrected[0][1]=1000;
     corrected[0][2]=4095;
@@ -194,18 +195,18 @@ int main(void) {
     memset(mapped, 0x33, sizeof(mapped));
     memset(&agc, 0, sizeof(agc));
     fail_cache_direction=HD_COMMON_MEM_DMA_FROM_DEVICE;
-    assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,0,&weighted_params,NULL,&lut)<0);
+    assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,0,&weighted_params,NULL,&lut, &use_isp_tone)<0);
     assert(from_device==1 && !fault_stops && !to_device && !rawall_input.blk);
     fail_cache_direction=0;
-    assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,0,&weighted_params,NULL,&lut)==1);
+    assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,0,&weighted_params,NULL,&lut, &use_isp_tone)==1);
     assert(from_device==2 && !lut && !rawall_input.blk && !agc.blk);
     int weighted_status=1;
     const struct timespec delay={0,1000000};
     for (int i=0; i<200 && weighted_status==1; ++i) {
         nanosleep(&delay,NULL);
-        weighted_status=liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,0,&weighted_params,NULL,&lut);
+        weighted_status=liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,0,&weighted_params,NULL,&lut, &use_isp_tone);
     }
-    assert(weighted_status==0 && lut);
+    assert(weighted_status==0 && lut && use_isp_tone);
     assert(!agc.blk && mapped[0][0]==0x3333);
     assert(rawall_input.blk==slot.blk && rawall_input.phy_addr[0]==slot.pa);
     assert(rawall_input.timestamp==corr.timestamp && rawall_input.loff[0]==sizeof(scaled[0]));
@@ -214,7 +215,7 @@ int main(void) {
         for (UINT32 x=0; x<RAW_SIZE_W; ++x)
             assert(scaled[y][x]==expected_tone_pixel(corrected[y][x], &lut->tone));
     assert(corrected[0][3]==4096 && corrected[0][4]==65535);
-    assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,1,&weighted_params,NULL,&lut)==0);
+    assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,1,&weighted_params,NULL,&lut, &use_isp_tone)==0);
     assert(agc.phy_addr[0]==(UINTPTR)mapped);
     assert(mapped[0][3]==lut->points[4095] && mapped[0][4]==lut->points[4095]);
     memset(&rawall_input, 0, sizeof(rawall_input));
@@ -222,13 +223,13 @@ int main(void) {
     memset(mapped, 0x33, sizeof(mapped));
     weighted_params.lut_apply_mode=AGC_WEIGHTED_APPLY_CPU_LUT;
     int before_cpu_map=to_device;
-    assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,0,&weighted_params,NULL,&lut)==0);
+    assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,0,&weighted_params,NULL,&lut, &use_isp_tone)==0);
     assert(!agc.blk && mapped[0][0]==0x3333);
     assert(rawall_input.blk==slot.blk && rawall_input.phy_addr[0]==slot.pa);
     assert(rawall_input.timestamp==corr.timestamp && rawall_input.loff[0]==sizeof(scaled[0]));
     assert(to_device==before_cpu_map+1 && to_device_buffer==scaled);
     assert(scaled[0][1]==lut->points[1000]*16U && scaled[0][4]==lut->points[4095]*16U);
-    assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,1,&weighted_params,NULL,&lut)==0);
+    assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,1,&weighted_params,NULL,&lut, &use_isp_tone)==0);
     assert(agc.phy_addr[0]==(UINTPTR)mapped && rawall_input.blk==slot.blk);
     assert(to_device==before_cpu_map+2 && to_device_buffer==scaled);
     assert(mapped[0][3]==lut->points[4095] && mapped[0][4]==lut->points[4095]);
@@ -237,7 +238,7 @@ int main(void) {
             assert(scaled[y][x]==mapped[y][x]*16U);
     memset(&rawall_input, 0, sizeof(rawall_input));
     fail_cache_direction=HD_COMMON_MEM_DMA_TO_DEVICE;
-    assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,0,&weighted_params,NULL,&lut)<0);
+    assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,0,&weighted_params,NULL,&lut, &use_isp_tone)<0);
     assert(fault_stops==1 && !rawall_input.blk);
     fail_cache_direction=0;
     weighted_params.lut_apply_mode=AGC_WEIGHTED_APPLY_ISP_TONE;
@@ -247,15 +248,15 @@ int main(void) {
     memset(mapped, 0x33, sizeof(mapped));
     memset(&agc, 0, sizeof(agc));
     int scaled_writes=to_device;
-    int tone_status=liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,0,&weighted_params,NULL,&lut);
+    int tone_status=liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,0,&weighted_params,NULL,&lut, &use_isp_tone);
     for (int i=0; i<200 && tone_status==1; ++i) {
         nanosleep(&delay,NULL);
-        tone_status=liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,0,&weighted_params,NULL,&lut);
+        tone_status=liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,0,&weighted_params,NULL,&lut, &use_isp_tone);
     }
     assert(tone_status==0 && lut);
     assert(!agc.blk && mapped[0][0]==0x3333 && rawall_input.blk==slot.blk && to_device==scaled_writes+1);
     assert(scaled[0][0] == expected_tone_pixel(3000U, &lut->tone));
-    assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,1,&weighted_params,NULL,&lut)==0);
+    assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,1,&weighted_params,NULL,&lut, &use_isp_tone)==0);
     assert(agc.phy_addr[0]==(UINTPTR)mapped && agc.timestamp==corr.timestamp);
     assert(mapped[0][0]==lut->points[corrected[0][0]]);
     assert(mapped[RAW_SIZE_H-1][RAW_SIZE_W-1]==lut->points[corrected[RAW_SIZE_H-1][RAW_SIZE_W-1]]);
@@ -270,7 +271,7 @@ int main(void) {
             unsigned mask=raw_recording_reserve();
             assert(!mask && g_raw_recording.skipped==(unsigned)burst+1);
             assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,
-                (mask & 4U)!=0, &weighted_params,NULL,&lut)==0);
+                (mask & 4U)!=0, &weighted_params,NULL,&lut, &use_isp_tone)==0);
             for (UINT32 y=0; y<RAW_SIZE_H; ++y)
                 for (UINT32 x=0; x<RAW_SIZE_W; ++x) {
                     assert(mapped[y][x]==0x5555);
@@ -281,7 +282,7 @@ int main(void) {
         g_snapshot_writer.busy=0;
         assert(raw_recording_reserve()==4U);
         assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,1,
-            &weighted_params,NULL,&lut)==0);
+            &weighted_params,NULL,&lut, &use_isp_tone)==0);
         assert(mapped[0][0]==lut->points[corrected[0][0]]);
         raw_recording_cancel_reservation();
     }
@@ -308,14 +309,14 @@ int main(void) {
     rawall_input = (HD_VIDEO_FRAME){0};
     agc = (HD_VIDEO_FRAME){0};
     int histogram_status = liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,1,
-        NULL,&histogram_params,&lut);
+        NULL,&histogram_params,&lut, &use_isp_tone);
     assert(histogram_status==1 && !lut && !rawall_input.blk && !agc.blk);
     for (int i=0; i<200 && histogram_status==1; ++i) {
         nanosleep(&delay,NULL);
         histogram_status=liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,1,
-            NULL,&histogram_params,&lut);
+            NULL,&histogram_params,&lut, &use_isp_tone);
     }
-    assert(histogram_status==0 && lut && rawall_input.blk==slot.blk && agc.blk==(UINTPTR)mapped);
+    assert(histogram_status==0 && lut && !use_isp_tone && rawall_input.blk==slot.blk && agc.blk==(UINTPTR)mapped);
     assert(!memcmp(mapped,expected_histogram,sizeof(mapped)));
     for (UINT32 y=0; y<RAW_SIZE_H; ++y)
         for (UINT32 x=0; x<RAW_SIZE_W; ++x)
@@ -324,14 +325,14 @@ int main(void) {
     uint64_t revision=lut->revision;
     histogram_params.lut_apply_mode=AGC_WEIGHTED_APPLY_ISP_TONE;
     histogram_status=liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,1,
-        NULL,&histogram_params,&lut);
+        NULL,&histogram_params,&lut, &use_isp_tone);
     assert(histogram_status==1 && !lut); /* CPU result has no fitted ISP curve. */
     for (int i=0; i<200 && histogram_status==1; ++i) {
         nanosleep(&delay,NULL);
         histogram_status=liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,1,
-            NULL,&histogram_params,&lut);
+            NULL,&histogram_params,&lut, &use_isp_tone);
     }
-    assert(histogram_status==0 && lut && lut->revision>revision);
+    assert(histogram_status==0 && lut && use_isp_tone && lut->revision>revision);
     assert(!memcmp(mapped,expected_histogram,sizeof(mapped)));
     for (UINT32 y=0; y<RAW_SIZE_H; ++y)
         for (UINT32 x=0; x<RAW_SIZE_W; ++x)
@@ -339,7 +340,7 @@ int main(void) {
     revision=lut->revision;
     for (int i=0; i<200 && lut->revision==revision; ++i) {
         assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,1,
-            NULL,&histogram_params,&lut)==0);
+            NULL,&histogram_params,&lut, &use_isp_tone)==0);
         nanosleep(&delay,NULL);
     }
     assert(lut->revision==revision+1);
@@ -410,11 +411,11 @@ int main(void) {
             int status = -1;
             for (int attempt = 0; attempt < 1000 && plane->blk == frame.blk; ++attempt) {
                 status = liveview_prepare_agc_lut(&stream, &frame, &agc, &slot,
-                    &rawall_input, 0, &weighted_params, NULL, &lut);
+                    &rawall_input, 0, &weighted_params, NULL, &lut, &use_isp_tone);
                 assert(status >= 0);
                 if (plane->blk == frame.blk) nanosleep(&delay,NULL);
             }
-            assert(status == (i == 0));
+            assert(status == (i == 0) && use_isp_tone == isp);
             assert(stream.thermal_lut_source.blk == frame.blk && stream.thermal_lut_source.va == (UINTPTR)pixels);
             assert(plane->blk == old.blk && plane->pa == old.pa && plane->va == old.va);
             memset((void *)plane->va, 0xff, sizeof spare);

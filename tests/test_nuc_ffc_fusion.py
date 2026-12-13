@@ -91,7 +91,7 @@ int vendor_gfx_grph_trigger(int id, VENDOR_GFX_GRPH_TRIGGER_PARAM *p)
     return HD_OK;
 }
 
-static int frame(int nuc_enabled, int ffc_enabled, int manual_calibration, int saved)
+static int frame(int nuc_enabled, int ffc_enabled, int manual_calibration)
 {
     const int tdc_active = 0;
     const unsigned correction_epoch = 0;
@@ -102,7 +102,6 @@ static int frame(int nuc_enabled, int ffc_enabled, int manual_calibration, int s
     HD_RESULT ret;
     calls = builds = 0;
 #include "live.inc"
-    assert(ffc_state.reused_combined == saved);
     const UINT16 *pixels = (const UINT16 *)current_frame->phy_addr[0];
     assert(current_frame->timestamp == input.timestamp);
     assert(current_frame->blk == (pixels == raw ? 1 : pixels == nuc_out ? 2 : 3));
@@ -152,26 +151,26 @@ int main(void)
         ffc_set_upstream_state(1, 0, nuc_correction_generation(), 0, 0);
         publish_ffc();
         const unsigned original = 2 + add_n + sub_n + sub_f + add_f;
-        assert(frame(1, 1, 0, 0) == HD_OK && calls == original && builds == (unsigned)merged);
+        assert(frame(1, 1, 0) == HD_OK && calls == original && builds == (unsigned)merged);
         if (merged) assert(combined[0] == 65535);
-        assert(frame(1, 1, 0, merged) == HD_OK && calls == original - merged && !builds);
-        assert(frame(1, 0, 0, 0) == HD_OK && calls == 2U + add_n + sub_n);
-        assert(frame(1, 1, 1, 0) == HD_OK && !calls);
-        assert(frame(1, 1, 0, merged) == HD_OK && calls == original - merged);
+        assert(frame(1, 1, 0) == HD_OK && calls == original - merged && !builds);
+        assert(frame(1, 0, 0) == HD_OK && calls == 2U + add_n + sub_n);
+        assert(frame(1, 1, 1) == HD_OK && !calls);
+        assert(frame(1, 1, 0) == HD_OK && calls == original - merged);
     }
     puts("PASS: 16 sign-plane combinations, per-step clipping, zero, bypass and cached GFX counts");
     memcpy(ffc_out, raw, sizeof(raw));
     calls = 0;
     assert(liveview_run_ffc_gfx_test(&stream, RAW_SIZE_W * 2) == HD_OK);
     assert(calls == 2 && diagnostic_reads == 1 && !builds);
-    assert(frame(1, 1, 0, 1) == HD_OK && calls == 5 && !builds);
+    assert(frame(1, 1, 0) == HD_OK && calls == 5 && !builds);
     puts("PASS: standalone GFX diagnostic reads the original FFC table and leaves the combined table intact");
     for (fail_at = 1; fail_at <= 6; ++fail_at) {
         publish_ffc();
-        assert(frame(1, 1, 0, 0) == -7 && calls == fail_at);
+        assert(frame(1, 1, 0) == -7 && calls == fail_at);
         unsigned failed = fail_at;
         fail_at = 0;
-        assert(frame(1, 1, 0, failed > 4) == HD_OK);
+        assert(frame(1, 1, 0) == HD_OK);
         assert(builds == (failed <= 4));
         fail_at = failed;
     }
@@ -182,27 +181,27 @@ int main(void)
     for (unsigned i = 0; i < N; ++i) if (fp[i]) shading[i] = -(INT16)fp[i];
     ffc_publish_shading(shading, 0);
     ffc_set_shading_enabled(1);
-    assert(frame(1, 1, 0, 0) == HD_OK && !builds && !g_ffc.has_b_plus);
+    assert(frame(1, 1, 0) == HD_OK && !builds && !g_ffc.has_b_plus);
     ffc_set_shading_enabled(0);
-    assert(frame(1, 1, 0, 0) == HD_OK && g_ffc.has_b_plus);
-    assert(frame(1, 1, 0, 0) == HD_OK && builds == 1);
-    assert(frame(1, 1, 0, 1) == HD_OK && calls == 5);
+    assert(frame(1, 1, 0) == HD_OK && g_ffc.has_b_plus);
+    assert(frame(1, 1, 0) == HD_OK && builds == 1);
+    assert(frame(1, 1, 0) == HD_OK && calls == 5);
     fail_cache_after = 2;
     ffc_set_shading_enabled(1);
-    assert(frame(1, 1, 0, 0) != HD_OK && !ffc_table_is_ready());
-    assert(frame(1, 1, 0, 0) == HD_OK && calls == 4);
+    assert(frame(1, 1, 0) != HD_OK && !ffc_table_is_ready());
+    assert(frame(1, 1, 0) == HD_OK && calls == 4);
     ffc_set_shading_enabled(0);
     publish_ffc();
-    assert(frame(1, 1, 0, 0) == HD_OK && builds == 1);
+    assert(frame(1, 1, 0) == HD_OK && builds == 1);
     offsets[0] = (UINT16)-1;
     assert(nuc_write_pair(gains, offsets) == 0);
     nuc_publish_pair();
-    assert(frame(1, 1, 0, 0) == HD_OK && calls == 4 && ffc_refresh_is_required());
+    assert(frame(1, 1, 0) == HD_OK && calls == 4 && ffc_refresh_is_required());
     publish_ffc();
-    assert(frame(1, 1, 0, 0) == HD_OK && builds == 1 && combined[0] == 32768);
+    assert(frame(1, 1, 0) == HD_OK && builds == 1 && combined[0] == 32768);
     ffc_set_upstream_state(0, 0, 0, 0, 0);
     publish_ffc();
-    assert(frame(0, 1, 0, 0) == HD_OK && calls == 2 && !builds);
+    assert(frame(0, 1, 0) == HD_OK && calls == 2 && !builds);
     ffc_bind_runtime(0, 0, 0);
     puts("PASS: all six GFX failure positions, shading changes, cache failure and NUC reload");
 }

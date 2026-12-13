@@ -16,8 +16,6 @@ PREFIX = r'''
 #include <string.h>
 #include <unistd.h>
 #include "Pipeline/frame_lease.h"
-#include "Pipeline/liveview_performance.h"
-static LIVEVIEW_PERFORMANCE g_performance;
 #include "Enhancement/AGC/agc_mode.h"
 #include "Enhancement/AGC/agc_histogram_p1_p99.h"
 #include "Enhancement/AGC/agc_weighted.h"
@@ -229,7 +227,7 @@ static void test_raw_copy_fast_path(void)
     VIDEO_LIVEVIEW stream = {0};
     HD_VIDEO_FRAME frame = {.timestamp = 12345};
     pthread_mutex_lock(&g_raw_copy_lock);
-    assert(!liveview_service_raw_copy(&stream, &frame)); /* Idle path does not acquire the held lock. */
+    liveview_service_raw_copy(&stream, &frame); /* Idle path does not acquire the held lock. */
     pthread_mutex_unlock(&g_raw_copy_lock);
 
     for (shutter_open = 0; shutter_open <= 1; ++shutter_open) {
@@ -240,11 +238,11 @@ static void test_raw_copy_fast_path(void)
             struct timespec pause = {.tv_nsec = 1000000L};
             nanosleep(&pause, NULL);
         }
-        assert(liveview_service_raw_copy(&stream, &frame));
+        liveview_service_raw_copy(&stream, &frame);
         pthread_join(worker, NULL);
         assert(capture.result == (shutter_open ? 0 : -1));
         assert(capture.pixel == (shutter_open ? frame.timestamp : 0));
-        assert(!liveview_service_raw_copy(&stream, &frame));
+        liveview_service_raw_copy(&stream, &frame);
     }
     assert(raw_copy_calls == 1);
     puts("PASS: idle RAW copy bypasses its mutex; queued requests keep the shutter check and completion");
@@ -292,14 +290,12 @@ int main(void) {
     assert(pthread_create(&worker,NULL,complete_later,&state)==0);
     assert(raw_input_wait(&state)==HD_OK);
     pthread_join(worker,NULL);
-    assert(g_performance.processed == 1 && g_performance.unmatched == 1 && g_performance.isp.count == 1);
     /* Completion can arrive before the caller starts waiting. */
     assert(raw_input_begin(&state,&input)==HD_OK);
     raw_input_complete(&state,&input);
     assert(!raw_input_pending_locked(&state));
     raw_input_complete(&state,&input); /* A duplicate cannot restore ownership. */
     assert(!raw_input_pending_locked(&state));
-    assert(g_performance.processed == 2 && g_performance.unmatched == 2 && g_performance.isp.count == 2);
     int reads_before_completed = deadline_reads;
     assert(raw_input_wait(&state)==HD_OK && deadline_reads==reads_before_completed);
     input.timestamp=0; input.count=88;
@@ -433,7 +429,6 @@ int main(void) {
     raw_input_reset_after_stop(&state);
 
     agc_weighted_worker_stop(state.agc_weighted_worker);
-    g_performance=(LIVEVIEW_PERFORMANCE){0};
     VIDEO_LIVEVIEW display={.proc_path=1};
     display_stream=&display;
     pseudo_failure_pull=2;
@@ -442,8 +437,6 @@ int main(void) {
     display_pipeline_thread(&display);
     assert(display_pulls==3 && display_releases==3 && displayed==2);
     assert(pseudo_calls==3 && !display.proc_lease.held);
-    assert(g_performance.processed==1 && g_performance.unmatched==2 && g_performance.color_failed==1);
-    assert(g_performance.pseudo.count==3 && !g_performance.mirror.count);
     assert(!raw_input_pending_locked(&display));
 
     display=(VIDEO_LIVEVIEW){.proc_path=1};
@@ -468,7 +461,6 @@ int main(void) {
         assert(mirror_overlaps==(mirror_uv_alias ? 0U : 2U));
         assert(jpeg_waits==(mirror_uv_alias ? 0U : 3U));
         assert(idle_with_jpeg==(mirror_uv_alias ? 0U : 1U));
-        assert(g_performance.mirror.count==3U*(1U+mirror_uv_alias));
     }
     puts("PASS: VPE prepares N+1 while JPEG owns N and retires the last frame during an underrun; an aliased output stays serial");
 
@@ -485,7 +477,6 @@ int main(void) {
         assert(!raw_input_pending_locked(&display) && display_pulls==3 && display_releases==3);
         assert(!display.proc_lease.held && !mirror_held && !mirror_releases && !jpeg_waits);
         assert(displayed==old_displayed && pseudo_calls==old_pseudo && fault_stops==before);
-        assert(g_performance.no_host==3U*(1U+mirror));
     }
     display=(VIDEO_LIVEVIEW){.proc_path=1};
     reset_mirror_test();
@@ -600,7 +591,7 @@ typedef struct { UINT64 timestamp, count; HD_COMMON_MEM_VB_BLK blk; UINTPTR phy_
 ''', encoding="utf-8")
         unit = tmp / "completion.c"
         c = source.index('static HD_RESULT liveview_program_weighted_tone(')
-        d = source.index('typedef struct {\n\tUINT64 next_us;', c)
+        d = source.index('static void liveview_service_raw_copy(', c)
         e = source.index('static HD_RESULT release_thermal_frame_buffer(')
         f = source.index('static HD_RESULT exit_thermal_frame',e)
         release_start = source.index('static HD_RESULT liveview_proc_release(')
@@ -609,7 +600,7 @@ typedef struct { UINT64 timestamp, count; HD_COMMON_MEM_VB_BLK blk; UINTPTR phy_
         display_end = source.index('static void liveview_apply_startup_gsk(', display_start)
         request_start = source.index('static int liveview_request_raw_copy(')
         request_end = source.index('\n}', request_start) + 2
-        copy_start = source.index('static int liveview_service_raw_copy(')
+        copy_start = d
         copy_end = source.index('\n}', copy_start) + 2
         unit.write_text(PREFIX +
                         "\n#define clock_gettime raw_deadline_clock\n" + source[a:b] +

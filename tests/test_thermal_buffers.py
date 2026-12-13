@@ -190,7 +190,7 @@ def main():
     assert slot and len(macros) == 7
     fields = source[source.index("RAW_INPUT_SLOT raw_input_slots["):source.index("} VIDEO_LIVEVIEW;")]
     video = "typedef struct {\n" + fields.replace("UVC_OUTPUT uvc_output;", "") + "} VIDEO_LIVEVIEW;\n"
-    pool = source[source.index("static HD_COMMON_MEM_POOL_INFO common_pool("):source.index("static HD_RESULT get_cap_caps(")]
+    pool = source[source.index("static HD_COMMON_MEM_POOL_INFO common_pool("):source.index("static HD_RESULT set_cap_cfg(")]
     frames = source[source.index("typedef enum {\n\tTHERMAL_ZERO,"):source.index("static void skip_vcap_frame(")]
     code = "\n".join([HDAL, *macros, slot.group(), video, MOCK, pool, frames, CASES])
     with tempfile.TemporaryDirectory(prefix="thermal_buffers_") as tmp:

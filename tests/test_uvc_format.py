@@ -61,9 +61,9 @@ int main(void)
     assert(advertised_resolution.fpsCnt == 1 && advertised_resolution.fps[0] == 30);
     assert(max_size == UVC_MJPEG_MAX_FRAME_SIZE);
     /* A restart changes the descriptor to the configured size and frame rate. */
-    configure_formats(320, 240, 15);
+    configure_formats(320, 240, 60);
     assert(advertised_resolution.width == 320 && advertised_resolution.height == 240);
-    assert(advertised_resolution.fps[0] == 15 && !h264_calls);
+    assert(advertised_resolution.fps[0] == 60 && !h264_calls);
 
     output.width = 640; output.height = 480; output.fps = 30;
     assert(uvc_start_video_cb(0, &stream) != E_OK); /* no output owner */

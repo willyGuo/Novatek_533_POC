@@ -74,7 +74,7 @@ int tdc_is_enabled(void) { return tdc_enabled; }
 int tdc_is_active(void) { return tdc_enabled; }
 UINT32 nuc_correction_generation(void) { return 1; }
 UINT32 tdc_correction_generation(void) { return 1; }
-static void liveview_update_temperature_tables_if_needed(UINT64 *next)
+static void liveview_update_temperature_tables_locked(UINT64 *next)
 { ++temp_updates; *next=1; }
 static void liveview_sleep_ms(UINT32 ms) { (void)ms; }
 static int gpio_shutter_open(void)
@@ -359,12 +359,12 @@ int main(void)
         for (size_t i=0; i<PIXELS; ++i) assert(out[i]==1000);
         assert(ffc_shading_is_active());
     }
-    const FFC_FRAME_STATE before_toggle = ffc_get_frame_state();
+    const FFC_FRAME_STATE before_toggle = ffc_set_shading_input_mode(1, 0);
     assert(before_toggle.table_ready);
     ffc_set_shading_enabled(2); /* Same normalized value, no full table rebuild. */
     assert(!g_shading_dirty && apply(raw_frame).table_generation==before_toggle.table_generation);
     ffc_set_shading_enabled(0);
-    const FFC_FRAME_STATE requested = ffc_get_frame_state();
+    const FFC_FRAME_STATE requested = ffc_set_shading_input_mode(1, 0);
     assert(requested.table_ready && requested.table_generation == before_toggle.table_generation);
     ffc_set_shading_enabled(0); /* Same value must not cancel a pending rebuild. */
     assert(g_shading_dirty);
@@ -492,7 +492,7 @@ int main(void)
         (UINTPTR)out,(UINTPTR)out,RAW_SIZE_W,RAW_SIZE_H,NULL,0,0)==-7 && gfx_calls==1);
     ffc_set_upstream_state(1,0,1,1,0);
     assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)==0);
-    const FFC_FRAME_STATE ready = ffc_get_frame_state();
+    const FFC_FRAME_STATE ready = ffc_set_shading_input_mode(1, 0);
     assert(ready.table_ready);
     const FFC_FRAME_STATE prepared = ffc_prepare_live_frame(1,0,1,2,0);
     assert(prepared.table_ready && prepared.table_generation == ready.table_generation);
@@ -505,9 +505,9 @@ int main(void)
     assert(ffc_get_shutter_interval_sec()==0);
     ffc_set_startup_enabled(0); assert(!ffc_is_startup_enabled());
     ffc_set_startup_enabled(1); assert(ffc_is_startup_enabled());
-    assert(liveview_ffc_needs_refresh());
+    assert(liveview_poll_corrections(&next));
     assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)==0);
-    assert(!liveview_ffc_needs_refresh());
+    assert(!liveview_poll_corrections(&next));
     test_ffc_controls(&stream,&next);
     fail_cache_after = 2;
     assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)<0);

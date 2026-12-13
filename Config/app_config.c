@@ -46,7 +46,6 @@ typedef struct {
 	int liveview_mirror;
 	int pseudo_color_mode;
 	unsigned int startup_skip_frames;
-	unsigned int runtime_skip_frames;
 	int sensor_gsk;
 	int nuc_correction;
 	int bpr_correction;
@@ -123,6 +122,32 @@ static char *cfg_trim(char *str)
 	return str;
 }
 
+static FILE *cfg_open_read(const char *path)
+{
+	FILE *fp = fopen(path, "rb");
+	unsigned char bom[3];
+
+	if (fp && (fread(bom, 1, sizeof(bom), fp) != sizeof(bom) ||
+	           memcmp(bom, "\xef\xbb\xbf", sizeof(bom))))
+		rewind(fp);
+	return fp;
+}
+
+static int cfg_read_pair(FILE *fp, char *line, int size, char **key, char **value)
+{
+	while (fgets(line, size, fp)) {
+		char *name = cfg_trim(line);
+		if (!*name || *name == '#') continue;
+		char *equal = strchr(name, '=');
+		if (!equal) continue;
+		*equal = '\0';
+		*key = cfg_trim(name);
+		*value = cfg_trim(equal + 1);
+		return 1;
+	}
+	return 0;
+}
+
 static int cfg_make_dir(void)
 {
 	if (mkdir(APP_CONFIG_DIR, 0755) != 0 &&
@@ -147,8 +172,6 @@ static void cfg_initialize_from_runtime(void)
 	g_app_config.pseudo_color_mode = pseudo_get_mode();
 	g_app_config.startup_skip_frames =
 		liveview_get_startup_skip_frames();
-	g_app_config.runtime_skip_frames =
-		liveview_get_runtime_skip_frames();
 	g_app_config.nuc_correction = nuc_is_enabled();
 	g_app_config.bpr_correction = bpr_is_enabled();
 	g_app_config.bpr_threshold = bpr_get_threshold();
@@ -197,6 +220,15 @@ static int cfg_parse_long(const char *value, long *parsed)
 	}
 
 	*parsed = result;
+	return 0;
+}
+
+static int cfg_parse_fps(const char *value, unsigned int *fps)
+{
+	long parsed;
+	if (cfg_parse_long(value, &parsed) || !liveview_fps_supported(parsed))
+		return -1;
+	*fps = (unsigned int)parsed;
 	return 0;
 }
 
@@ -280,9 +312,7 @@ static int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char
 			return -1;
 		config->sensor_gsk = (int)int_value;
 	} else if (strcmp(key, "fps") == 0) {
-		if (cfg_parse_long(value, &int_value) != 0 ||
-		    int_value < 1 || int_value > (long)LIVEVIEW_MAX_UVC_FPS) return -1;
-		config->fps = (unsigned int)int_value;
+		return cfg_parse_fps(value, &config->fps);
 	} else if (strcmp(key, "liveview_mirror") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0 ||
 		    (int_value != 0 && int_value != 1)) return -1;
@@ -293,9 +323,6 @@ static int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char
 	} else if (strcmp(key, "startup_skip_frames") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0 || int_value < 0) return -1;
 		config->startup_skip_frames = (unsigned int)int_value;
-	} else if (strcmp(key, "runtime_skip_frames") == 0) {
-		if (cfg_parse_long(value, &int_value) != 0 || int_value < 0) return -1;
-		config->runtime_skip_frames = (unsigned int)int_value;
 	} else if (strcmp(key, "nuc_correction") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0) return -1;
 		config->nuc_correction = int_value ? 1 : 0;
@@ -379,7 +406,6 @@ static int cfg_apply_runtime(const APP_CONFIG_VALUES *config)
 	liveview_set_mirror(config->liveview_mirror);
 	if (pseudo_set_mode(config->pseudo_color_mode) != 0) apply_result = -1;
 	liveview_set_startup_skip_frames(config->startup_skip_frames);
-	liveview_set_runtime_skip_frames(config->runtime_skip_frames);
 
 	nuc_set_enabled(config->nuc_correction);
 
@@ -404,6 +430,7 @@ static int app_config_load_impl(void)
 {
 	FILE *fp;
 	char line[512];
+	char *key, *value;
 	APP_CONFIG_VALUES loaded_config;
 	int shared_tdc_reference = TDC_DEFAULT_REFERENCE_TEMPERATURE_TENTHS;
 	int sensor_reference_loaded = 0;
@@ -425,7 +452,7 @@ static int app_config_load_impl(void)
 	if (copied > 0)
 		printf("application CFG copied to %s\n", APP_CONFIG_PATH);
 
-	fp = fopen(APP_CONFIG_PATH, "r");
+	fp = cfg_open_read(APP_CONFIG_PATH);
 	if (fp == NULL) {
 		if (errno != ENOENT) {
 			printf("cannot open config %s: %s\n", APP_CONFIG_PATH, strerror(errno));
@@ -438,27 +465,9 @@ static int app_config_load_impl(void)
 		return cfg_apply_runtime(&g_app_config);
 	}
 
-    unsigned char bom[3];size_t first=fread(bom,1,3,fp);
-    if (first!=3 || memcmp(bom,"\xef\xbb\xbf",3)) rewind(fp);
-	while (fgets(line, sizeof(line), fp) != 0) {
-		char *key;
-		char *value;
-		char *equal;
+	while (cfg_read_pair(fp, line, sizeof(line), &key, &value)) {
 		int store_ret;
 
-		key = cfg_trim(line);
-		if (key[0] == '\0' || key[0] == '#') {
-			continue;
-		}
-
-		equal = strchr(key, '=');
-		if (equal == 0) {
-			continue;
-		}
-
-		*equal = '\0';
-		value = cfg_trim(equal + 1);
-		key = cfg_trim(key);
 		if (!strcmp(key, "tdc_reference_temperature_c")) {
 			store_ret = cfg_parse_tdc_reference_temperature(value, &shared_tdc_reference);
 		} else if (!strcmp(key, "tdc_correction")) {
@@ -479,7 +488,10 @@ static int app_config_load_impl(void)
 					lens_enable_loaded = 1;
 			}
 		}
-		if (store_ret < 0) {
+		if (store_ret < 0 && !strcmp(key, "fps")) {
+			loaded_config.fps = LIVEVIEW_MIN_UVC_FPS;
+			printf("invalid cfg fps=%s, using default %u FPS\n", value, loaded_config.fps);
+		} else if (store_ret < 0) {
 			printf("invalid cfg %s=%s\n", key, value);
 		}
 	}
@@ -542,8 +554,6 @@ static int app_config_get_int_impl(const char *key, int *value)
 		*value = g_app_config.pseudo_color_mode;
 	} else if (strcmp(key, "startup_skip_frames") == 0) {
 		*value = (int)g_app_config.startup_skip_frames;
-	} else if (strcmp(key, "runtime_skip_frames") == 0) {
-		*value = (int)g_app_config.runtime_skip_frames;
 	} else if (strcmp(key, "nuc_correction") == 0) {
 		*value = g_app_config.nuc_correction;
 	} else if (strcmp(key, "bpr_correction") == 0) {
@@ -609,10 +619,7 @@ static int app_config_update_text_impl(const char *key, const char *value_text)
 		return -1;
 	}
 
-    if (strcmp(key, "runtime_skip_frames") == 0) {
-        liveview_set_runtime_skip_frames(g_app_config.runtime_skip_frames);
-        printf("Runtime skip saved. Applies on the next frame.\n");
-    } else if (!strcmp(key, "tdc_sensor_enable") || !strcmp(key, "tdc_lens_enable") ||
+    if (!strcmp(key, "tdc_sensor_enable") || !strcmp(key, "tdc_lens_enable") ||
                !strcmp(key, "tdc_sensor_reference_temperature_c") ||
                !strcmp(key, "tdc_lens_reference_temperature_c")) {
         cfg_apply_tdc_parameters(&g_app_config);
@@ -624,7 +631,6 @@ static int app_config_update_text_impl(const char *key, const char *value_text)
         else if (ret == 2) printf("FFC enable saved; calibration queued before compensation\n");
         else printf("FFC on/off saved and applied\n");
     } else if (strcmp(key, "ffc_startup_enable") == 0) {
-        ffc_set_startup_enabled(g_app_config.ffc_startup_enable);
         printf("Startup FFC saved; applies on next Liveview Start/Restart\n");
     } else if (!strcmp(key, "shutter_interval_sec") || !strcmp(key, "ffc_interval_sec")) {
         ret = liveview_set_shutter_interval_sec(g_app_config.shutter_interval_sec);
@@ -696,14 +702,12 @@ static int app_config_show_file(void)
 	printf("1. %-31s = %u fps\n", "fps", view.fps);
 	printf("2. %-31s = %u frames\n", "startup_skip_frames",
 	       view.startup_skip_frames);
-	printf("3. %-31s = %u frames after FPS selection\n", "runtime_skip_frames",
-	       view.runtime_skip_frames);
 
-	printf("4. %-31s = %d (%s)\n", "liveview_mirror",
+	printf("3. %-31s = %d (%s)\n", "liveview_mirror",
 	       view.liveview_mirror,
 	       view.liveview_mirror ? "on" : "off");
 
-	printf("5. %-31s = %d (%s)\n", "pseudo_color_mode",
+	printf("4. %-31s = %d (%s)\n", "pseudo_color_mode",
 	       view.pseudo_color_mode, pseudo_mode_name(view.pseudo_color_mode));
 	printf("\n[BPR]\n");
 	printf("1. %-31s = %d (%s)\n", "bpr_correction",
@@ -838,33 +842,26 @@ static int app_config_liveview_menu_run(void)
         APP_CONFIG_VALUES view=cfg_snapshot();
 		printf("----------------------------------------\n");
 		printf("Liveview setting\n");
-		printf("1. FPS\n");
+		printf("1. Sensor FPS (30 or 60)\n");
 		printf("2. Startup skip frames\n");
-		printf("3. Runtime skip frames (after FPS selection)\n");
 		printf("0. Back\n");
 		printf("----------------------------------------\n");
-		printf("runtime: fps=%u, startup skip=%u, runtime skip=%u\n",
-		       liveview_get_fps(), liveview_get_startup_skip_frames(),
-		       liveview_get_runtime_skip_frames());
-		printf("pending CFG: fps=%u, startup skip=%u, runtime skip=%u\n",
-		       view.fps, view.startup_skip_frames,
-		       view.runtime_skip_frames);
+		printf("runtime: fps=%u, startup skip=%u\n",
+		       liveview_get_fps(), liveview_get_startup_skip_frames());
+		printf("pending CFG: fps=%u, startup skip=%u\n",
+		       view.fps, view.startup_skip_frames);
 		option = menu_read_option();
 		switch (option) {
 		case 1:
-			ret = app_config_prompt_int("FPS", "fps",
-				(int)view.fps, 1, LIVEVIEW_MAX_UVC_FPS, "");
+			printf("Sensor FPS (30 or 60, pending CFG %u)\n", view.fps);
+			option = menu_read_option();
+			if (option != -1 && option != MENU_OPTION_REFRESH)
+				ret = app_config_update_int("fps", option);
 			break;
 		case 2:
 			ret = app_config_prompt_int("Startup skip frames",
 				"startup_skip_frames",
 				(int)view.startup_skip_frames,
-				0, INT_MAX, "");
-			break;
-		case 3:
-			ret = app_config_prompt_int("Runtime skip frames",
-				"runtime_skip_frames",
-				(int)view.runtime_skip_frames,
 				0, INT_MAX, "");
 			break;
 		case 0:
@@ -1368,8 +1365,6 @@ static int app_config_save_impl(void)
 
 	fprintf(fp, "startup_skip_frames=%u\n",
 		g_app_config.startup_skip_frames);
-	fprintf(fp, "runtime_skip_frames=%u\n",
-		g_app_config.runtime_skip_frames);
 	if (g_app_config.sensor_gsk == SENSOR_GSK_OFF)
 		fprintf(fp, "sensor_gsk=off\n");
 	else
@@ -1529,9 +1524,8 @@ int app_config_update_text(const char *key,const char *value)
 static const APP_CONFIG_SETTING config_settings[] = {
     {"liveview_mirror","Display","restart",0,1,1},
     {"pseudo_color_mode","Display","frame",0,3,1},
-    {"fps","Liveview","restart",1,LIVEVIEW_MAX_UVC_FPS,1},
+    {"fps","Liveview","restart",LIVEVIEW_MIN_UVC_FPS,LIVEVIEW_MAX_UVC_FPS,30},
     {"startup_skip_frames","Liveview","restart",0,2147483647,1},
-    {"runtime_skip_frames","Liveview","frame",0,2147483647,1},
     {"nuc_correction","NUC","immediate",0,1,1},
     {"bpr_correction","BPR","immediate",0,1,1},
     {"bpr_threshold","BPR","restart",0,2147483647,1},
@@ -1594,11 +1588,30 @@ int app_config_set_remote(const char *key,const char *text)
 
 const char *app_config_path(void) { return APP_CONFIG_PATH; }
 
+static int cfg_validate_upload_fps(const char *path)
+{
+	FILE *fp = cfg_open_read(path);
+	char line[512], *key, *value;
+	unsigned int fps;
+	if (!fp) return -1;
+
+	while (cfg_read_pair(fp, line, sizeof(line), &key, &value)) {
+		if (!strcmp(key, "fps") && cfg_parse_fps(value, &fps)) {
+			printf("reject uploaded CFG: invalid fps=%s (expected 30 or 60)\n", value);
+			fclose(fp);
+			return APP_CONFIG_INVALID_FPS;
+		}
+	}
+	int read_error = ferror(fp);
+	return fclose(fp) || read_error ? -1 : 0;
+}
+
 int app_config_install_file(const char *temporary)
 {
     int ret;
     cfg_lock();
-    ret = config_file_commit(temporary, APP_CONFIG_PATH);
+    ret = cfg_validate_upload_fps(temporary);
+    if (!ret) ret = config_file_commit(temporary, APP_CONFIG_PATH);
     if (!ret) {
         g_app_config_uploaded = 1;
         printf("uploaded application CFG saved: %s; restart required\n", APP_CONFIG_PATH);

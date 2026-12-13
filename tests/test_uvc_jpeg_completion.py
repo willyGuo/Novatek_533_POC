@@ -15,17 +15,7 @@ typedef struct { UINT32 strmWidth, strmHeight, strmFps, strmCodec; } UVAC_STRM_I
 #define UVAC_VIDEO_FORMAT_MJPG 1
 static unsigned push_calls, deadline_reads;
 static int deadline_clock_offset;
-static UINT64 mock_us;
-static void set_time_us(UINT64 us) {
-    __atomic_store_n(&mock_us,us,__ATOMIC_RELAXED);
-}
 static int test_clock(int source, struct timespec *time) {
-    if (source==CLOCK_MONOTONIC) {
-        UINT64 now=__atomic_load_n(&mock_us,__ATOMIC_RELAXED);
-        time->tv_sec=now/1000000;
-        time->tv_nsec=(now%1000000)*1000;
-        return 0;
-    }
     assert(source==CLOCK_REALTIME);
     ++deadline_reads;
     int ret=clock_gettime(source, time);
@@ -36,7 +26,6 @@ static int push_fail, early_output;
 static void reset_submission(void) {
     push_calls=deadline_reads=0;
     push_fail=early_output=deadline_clock_offset=0;
-    set_time_us(1000000);
 }
 static int hd_videoenc_push_in_buf(int path, HD_VIDEO_FRAME *frame, void *out, int timeout) {
     assert(frame && !out && timeout==100);
@@ -92,56 +81,38 @@ static void finish(UVC_OUTPUT *o) {
     assert(uvc_output_close(o)==HD_OK);
     assert(o->jpeg_state==UVC_JPEG_IDLE && !o->encoder_started);
 }
-static void test_stats(void) {
+static void test_full_queue_and_restart(void) {
     UVC_OUTPUT o;
-    UVC_OUTPUT_STATS s;
     HD_VIDEO_FRAME frame={.timestamp=33000};
     setup(&o,1);
-    set_time_us(1999900);
     assert(uvc_output_submit_frame(&o,&frame,o.host_session)==HD_OK);
-    uvc_output_get_stats(&o,&s);
-    assert(s.jpeg_submitted==1 && !s.jpeg_completed && !s.jpeg_bytes && !s.jpeg_us);
-    set_time_us(2002250);
     supply(1);
     assert(uvc_output_wait_frame(&o)==HD_OK);
     wait_for(&usb_started,1);
-    uvc_output_get_stats(&o,&s);
-    assert(s.jpeg_completed==1 && s.jpeg_us==2350 && s.jpeg_bytes==16);
-    assert(s.usb_queued==1 && !s.usb_done && !s.usb_us);
-    set_time_us(2004000);
     frame.timestamp=66000;
     assert(uvc_output_submit_frame(&o,&frame,o.host_session)==HD_OK);
-    set_time_us(2008100);
     supply(1);
     assert(uvc_output_wait_frame(&o)==HD_OK);
     wait_queue(&o,2);
     frame.timestamp=99000;
-    set_time_us(2009000);
     assert(uvc_output_submit_frame(&o,&frame,o.host_session)==HD_OK);
-    set_time_us(2010050);
-    supply(1); /* Queue full, but still a released, measurable JPEG. */
+    supply(1); /* A full USB queue must not prevent YUV release. */
     assert(uvc_output_wait_frame(&o)==HD_OK);
-    uvc_output_get_stats(&o,&s);
-    assert(s.jpeg_submitted==3 && s.jpeg_completed==3 && s.queue_full==1);
-    assert(s.jpeg_us==7500 && s.jpeg_max_us==4100 && s.jpeg_bytes==48 && s.jpeg_max_bytes==16);
-    assert(s.usb_queued==2 && !s.usb_done && !s.usb_us);
-    set_time_us(2014250);
+    assert(released==3);
+    wait_queue(&o,2);
     permit_usb(1);
     wait_for(&usb_started,2);
-    set_time_us(2016750);
     permit_usb(1);
     wait_queue(&o,0);
-    assert(uvc_output_start(&o)==HD_OK); /* Already running, counters survive. */
-    uvc_output_get_stats(&o,&s);
-    assert(s.usb_queued==2 && s.usb_done==2 && !s.usb_errors && s.queue_full==1);
-    assert(s.usb_us==14500 && s.usb_max_us==12000);
+    assert(usb_started==2 && usb_completed==2);
+    assert(uvc_output_start(&o)==HD_OK && map_calls==1 && !unmap_calls);
     assert(uvc_output_stop(&o)==HD_OK && uvc_output_start(&o)==HD_OK);
-    uvc_output_get_stats(&o,&s);
-    assert(!s.jpeg_submitted && !s.jpeg_completed && !s.jpeg_bytes && !s.jpeg_max_bytes);
-    assert(!s.jpeg_us && !s.jpeg_max_us && !s.queue_full && !s.usb_queued && !s.usb_done);
-    assert(!s.usb_us && !s.usb_max_us && !s.usb_errors);
+    assert(map_calls==2 && unmap_calls==1);
+    expect_jpeg_state(&o,UVC_JPEG_IDLE);
+    wait_queue(&o,0);
     finish(&o);
-    puts("PASS: monotonic JPEG and USB totals, maxima, queue-full drops and restart reset");
+    assert(unmap_calls==2);
+    puts("PASS: full queue releases JPEG without overwriting a USB slot, restart drains cleanly");
 }
 static void test_host_change(int was_streaming, int before_submit) {
     UVC_OUTPUT o;
@@ -166,10 +137,6 @@ static void test_host_change(int was_streaming, int before_submit) {
     supply(1);
     assert(uvc_output_wait_frame(&o)==HD_OK && released==1);
     assert(!o.transfer[0].size && !o.transfer[1].size); /* Stale result was never copied. */
-    UVC_OUTPUT_STATS s;
-    uvc_output_get_stats(&o,&s);
-    assert(s.jpeg_submitted==1 && s.jpeg_completed==1 && s.jpeg_bytes==16);
-    assert(!s.queue_full && !s.usb_queued && !s.usb_done);
 
     frame.timestamp=66000;
     assert(uvc_output_submit_frame(&o,&frame,current)==HD_OK);
@@ -203,10 +170,6 @@ static void test_host_stop_with_backlog(void) {
     permit_usb(1);
     wait_for(&usb_completed,1);
     wait_queue(&o,0);
-    UVC_OUTPUT_STATS s;
-    uvc_output_get_stats(&o,&s);
-    assert(s.jpeg_submitted==3 && s.jpeg_completed==3 && s.jpeg_bytes==48);
-    assert(!s.queue_full && s.usb_queued==2 && s.usb_done==1 && !s.usb_errors);
     expect_jpeg_state(&o,UVC_JPEG_IDLE);
     assert(uvc_output_host_session(&o,&session)==HD_OK && !session);
     UVAC_STRM_INFO info={640,480,30,UVAC_VIDEO_FORMAT_MJPG};
@@ -218,21 +181,18 @@ static void test_host_stop_with_backlog(void) {
     permit_usb(1);
     wait_for(&usb_completed,2);
     wait_queue(&o,0);
-    uvc_output_get_stats(&o,&s);
-    assert(s.jpeg_completed==4 && s.usb_queued==3 && s.usb_done==2);
     finish(&o);
     assert(usb_started==2 && usb_timestamps[0]==33000 && usb_timestamps[1]==132000);
     puts("PASS: host stop drains pending JPEG, drops queued USB and resumes on a fresh session");
 }
 int main(void) {
-    test_stats();
+    test_full_queue_and_restart();
     test_host_stop_with_backlog();
     test_host_change(1,0);
     test_host_change(0,0);
     test_host_change(1,1);
     puts("PASS: opening or reopening during JPEG or VPE never forwards an old frame to the new host");
     UVC_OUTPUT o;
-    UVC_OUTPUT_STATS stats;
     SUBMIT s;
     HD_VIDEO_FRAME next={.timestamp=66000};
     pthread_t worker;
@@ -287,9 +247,6 @@ int main(void) {
         assert(o.jpeg_state==UVC_JPEG_IDLE && released==i);
     }
     assert(!o.exit_requested && released==100 && deadline_reads==0);
-    uvc_output_get_stats(&o,&stats);
-    assert(stats.jpeg_submitted==100 && stats.jpeg_completed==100 && stats.jpeg_bytes==1600);
-    assert(!stats.usb_queued && !stats.usb_done && !stats.queue_full);
     finish(&o);
     puts("PASS: 100 early completions before push returns; no lost wakeup or previous-frame completion reuse");
 
@@ -311,9 +268,6 @@ int main(void) {
     permit_usb(1);
     wait_for(&usb_completed,1);
     wait_queue(&o,0);
-    uvc_output_get_stats(&o,&stats);
-    assert(stats.jpeg_submitted==1 && stats.jpeg_completed==1 && stats.jpeg_bytes==16);
-    assert(stats.usb_queued==1 && stats.usb_done==1 && !stats.queue_full);
     finish(&o);
     assert(usb_started==1);
     puts("PASS: stale JPEG is drained without retiring the current YUV or reaching USB");
@@ -339,8 +293,6 @@ int main(void) {
     frame.timestamp=33000;
     assert(uvc_output_push_frame(&o,&frame,o.host_session)==HD_ERR_NG);
     assert(o.jpeg_state==UVC_JPEG_WAITING && o.exit_requested && deadline_reads==1);
-    uvc_output_get_stats(&o,&stats);
-    assert(stats.jpeg_submitted==1 && !stats.jpeg_completed && !stats.jpeg_bytes && !stats.usb_queued);
     UINT32 session;
     assert(uvc_output_host_session(&o,&session)==HD_ERR_NG);
     assert(uvc_output_push_frame(&o,&frame,o.host_session)==HD_ERR_NG && push_calls==1);
@@ -360,16 +312,12 @@ int main(void) {
 
     setup(&o,0); push_fail=1;
     assert(uvc_output_push_frame(&o,&frame,o.host_session)==-13 && o.jpeg_state==UVC_JPEG_IDLE && o.exit_requested);
-    uvc_output_get_stats(&o,&stats);
-    assert(!stats.jpeg_submitted && !stats.jpeg_completed && !stats.usb_errors);
     finish(&o);
 
     setup(&o,0); release_fail=2;
     worker=launch(&s,&o,33000); wait_for(&push_calls,1);
     supply(1); pthread_join(worker,NULL);
     assert(s.result==HD_ERR_NG && o.jpeg_state==UVC_JPEG_WAITING && o.bitstream_held);
-    uvc_output_get_stats(&o,&stats);
-    assert(stats.jpeg_submitted==1 && !stats.jpeg_completed && !stats.jpeg_bytes);
     assert(uvc_output_close(&o)==-7 && o.jpeg_state==UVC_JPEG_WAITING && o.bitstream_held);
     finish(&o);
 
@@ -377,8 +325,6 @@ int main(void) {
     worker=launch(&s,&o,33000); wait_for(&push_calls,1);
     supply(1); pthread_join(worker,NULL);
     assert(s.result==HD_ERR_NG && o.jpeg_state==UVC_JPEG_WAITING && !usb_started);
-    uvc_output_get_stats(&o,&stats);
-    assert(stats.jpeg_submitted==1 && !stats.jpeg_completed && !stats.usb_queued && !stats.usb_errors);
     finish(&o);
     puts("PASS: rejected push, encoder release failure and JPEG copy failure cannot report a successful completion");
 }

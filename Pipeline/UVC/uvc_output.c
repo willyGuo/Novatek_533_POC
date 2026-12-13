@@ -224,41 +224,6 @@ static HD_RESULT uvc_copy_mjpeg(UVC_TRANSFER_BUFFER *slot, UINT32 capacity,
 	return HD_OK;
 }
 
-/* A skipped preview has no slot size. Read only the pack lengths before
- * releasing the descriptor, without mapping or copying any JPEG bytes. */
-static UINT64 uvc_uncopied_jpeg_size(const HD_VIDEOENC_BS *bitstream)
-{
-	UINT64 size = 0;
-	if (bitstream->pack_num > sizeof(bitstream->video_pack) / sizeof(bitstream->video_pack[0]))
-		return 0;
-	for (UINT32 i = 0; i < bitstream->pack_num; ++i)
-		size += bitstream->video_pack[i].size;
-	return size;
-}
-
-static UINT64 uvc_now_us(void)
-{
-	struct timespec now;
-	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
-	return (UINT64)now.tv_sec * 1000000U + (UINT64)now.tv_nsec / 1000U;
-}
-
-static void uvc_add_time(UINT64 *total, UINT64 *maximum, UINT64 start, UINT64 end)
-{
-	if (!start || end < start) return;
-	UINT64 elapsed = end - start;
-	*total += elapsed;
-	if (elapsed > *maximum) *maximum = elapsed;
-}
-
-void uvc_output_get_stats(UVC_OUTPUT *output, UVC_OUTPUT_STATS *stats)
-{
-	if (!stats) return;
-	pthread_mutex_lock(&g_uvc_transfer_lock);
-	*stats = output ? output->stats : (UVC_OUTPUT_STATS){0};
-	pthread_mutex_unlock(&g_uvc_transfer_lock);
-}
-
 static void uvc_request_stop_locked(UVC_OUTPUT *output)
 {
 	__atomic_store_n(&output->exit_requested, 1, __ATOMIC_RELAXED);
@@ -292,21 +257,11 @@ static int uvc_jpeg_matches(const UVC_OUTPUT *output, UINT64 timestamp)
 }
 
 /* Only a released JPEG matching the pending input can retire that YUV. */
-static int uvc_jpeg_complete(UVC_OUTPUT *output, UINT64 timestamp, UINT64 bytes, int queue_full)
+static int uvc_jpeg_complete(UVC_OUTPUT *output, UINT64 timestamp)
 {
-	/* Include the optional copy and bitstream release in the YUV hold time. */
-	UINT64 released_us = uvc_now_us();
 	pthread_mutex_lock(&g_uvc_transfer_lock);
 	int matched = uvc_jpeg_matches(output, timestamp);
 	if (matched) {
-		UVC_OUTPUT_STATS *stats = &output->stats;
-		/* A matching result can confirm acceptance before push returns. */
-		if (stats->jpeg_submitted == stats->jpeg_completed) ++stats->jpeg_submitted;
-		++stats->jpeg_completed;
-		uvc_add_time(&stats->jpeg_us, &stats->jpeg_max_us, output->jpeg_started_us, released_us);
-		stats->jpeg_bytes += bytes;
-		if (bytes > stats->jpeg_max_bytes) stats->jpeg_max_bytes = bytes;
-		if (queue_full) ++stats->queue_full;
 		output->jpeg_state = UVC_JPEG_DONE;
 		pthread_cond_signal(&g_uvc_jpeg_cond);
 	}
@@ -359,7 +314,6 @@ static HD_RESULT uvc_output_begin_frame(UVC_OUTPUT *output, HD_VIDEO_FRAME *fram
 	 * timestamp must still complete the JPEG and release its input YUV. */
 	output->jpeg_host_session = output->host_streaming && host_session == output->host_session
 		? host_session : 0;
-	output->jpeg_started_us = uvc_now_us();
 	pthread_mutex_unlock(&g_uvc_transfer_lock);
 
 	HD_RESULT ret = hd_videoenc_push_in_buf(output->enc_path, frame, NULL, 100);
@@ -371,8 +325,6 @@ static HD_RESULT uvc_output_begin_frame(UVC_OUTPUT *output, HD_VIDEO_FRAME *fram
 		pthread_mutex_unlock(&g_uvc_transfer_lock);
 		return ret;
 	}
-	/* Early completion already counted this submission. */
-	if (output->jpeg_state == UVC_JPEG_WAITING) ++output->stats.jpeg_submitted;
 	if (output->exit_requested) {
 		pthread_mutex_unlock(&g_uvc_transfer_lock);
 		return HD_ERR_NG;
@@ -419,21 +371,16 @@ HD_RESULT uvc_output_push_frame(UVC_OUTPUT *output, HD_VIDEO_FRAME *frame, UINT3
 
 /* transfer_count includes the USB-owned head. Only the encoder worker writes
  * the unqueued tail, so it stays reserved while the USB worker pops the head. */
-static UVC_TRANSFER_BUFFER *uvc_get_copy_slot(UVC_OUTPUT *output, UINT64 timestamp, int *queue_full)
+static UVC_TRANSFER_BUFFER *uvc_get_copy_slot(UVC_OUTPUT *output, UINT64 timestamp)
 {
 	UVC_TRANSFER_BUFFER *slot = NULL;
-	*queue_full = 0;
 	pthread_mutex_lock(&g_uvc_transfer_lock);
 	if (output->host_streaming && output->jpeg_host_session == output->host_session &&
-	    uvc_jpeg_matches(output, timestamp)) {
-		if (output->transfer_count >= UVC_TRANSFER_BUFFER_COUNT) {
-			*queue_full = 1;
-		} else {
-			unsigned int tail = (output->transfer_head + output->transfer_count) %
-				UVC_TRANSFER_BUFFER_COUNT;
-			slot = &output->transfer[tail];
-			slot->host_session = output->jpeg_host_session;
-		}
+	    uvc_jpeg_matches(output, timestamp) && output->transfer_count < UVC_TRANSFER_BUFFER_COUNT) {
+		unsigned int tail = (output->transfer_head + output->transfer_count) %
+			UVC_TRANSFER_BUFFER_COUNT;
+		slot = &output->transfer[tail];
+		slot->host_session = output->jpeg_host_session;
 	}
 	pthread_mutex_unlock(&g_uvc_transfer_lock);
 	return slot;
@@ -468,21 +415,16 @@ static void *uvc_usb_thread(void *arg)
 		output->uvac_frame_pending = 1;
 		/* Serialize the nonblocking UVAC enqueue with host callbacks. The
 		 * potentially blocking USB completion wait must stay outside the lock. */
-		UINT64 started_us = uvc_now_us();
 		UVAC_SetEachStrmInfo(&stream_frame);
 		pthread_mutex_unlock(&g_uvc_transfer_lock);
 		ER wait_ret = UVAC_WaitStrmDone(UVAC_STRM_VID);
-		UINT64 done_us = uvc_now_us();
 		pthread_mutex_lock(&g_uvc_transfer_lock);
 		if (wait_ret != E_OK) {
-			++output->stats.usb_errors;
 			uvc_request_stop_locked(output);
 			pthread_mutex_unlock(&g_uvc_transfer_lock);
 			printf("UVC wait failed=%d; retain transfer buffer until UVAC close\n", wait_ret);
 			return NULL;
 		}
-		++output->stats.usb_done;
-		uvc_add_time(&output->stats.usb_us, &output->stats.usb_max_us, started_us, done_us);
 		output->uvac_frame_pending = 0;
 		uvc_pop_transfer_locked(output);
 	}
@@ -493,29 +435,9 @@ static void *uvc_usb_thread(void *arg)
 static void *uvc_encoder_thread(void *arg)
 {
 	UVC_OUTPUT *output = (UVC_OUTPUT *)arg;
-	HD_VIDEOENC_BUFINFO encoder_buffer = {0};
 	HD_VIDEOENC_BS bitstream = {0};
-	uintptr_t encoder_va;
 	HD_RESULT ret;
 
-	ret = hd_videoenc_get(output->enc_path, HD_VIDEOENC_PARAM_BUFINFO,
-		&encoder_buffer);
-	if (ret != HD_OK) {
-		printf("get UVC MJPEG buffer info failed=%d\n", ret);
-		uvc_output_request_stop(output);
-		return NULL;
-	}
-	encoder_va = (uintptr_t)hd_common_mem_mmap(
-		HD_COMMON_MEM_MEM_TYPE_CACHE, encoder_buffer.buf_info.phy_addr,
-		encoder_buffer.buf_info.buf_size);
-	if (encoder_va == 0 || encoder_va == (uintptr_t)-1) {
-		printf("map UVC MJPEG buffer failed\n");
-		uvc_output_request_stop(output);
-		return NULL;
-	}
-
-	output->encoder_va = encoder_va;
-	output->encoder_map_size = encoder_buffer.buf_info.buf_size;
 	while (!__atomic_load_n(&output->exit_requested, __ATOMIC_RELAXED)) {
 		ret = hd_videoenc_pull_out_buf(output->enc_path, &bitstream,
 			UVC_FRAME_TIMEOUT_MS);
@@ -530,11 +452,9 @@ static void *uvc_encoder_thread(void *arg)
 		output->held_bitstream = bitstream;
 		output->bitstream_held = 1;
 		UINT64 completed_timestamp = bitstream.timestamp;
-		int queue_full;
-		UVC_TRANSFER_BUFFER *slot = uvc_get_copy_slot(output, completed_timestamp, &queue_full);
+		UVC_TRANSFER_BUFFER *slot = uvc_get_copy_slot(output, completed_timestamp);
 		HD_RESULT copy_ret = slot ? uvc_copy_mjpeg(slot, output->frame_size,
-			&encoder_buffer, encoder_va, &bitstream) : HD_OK;
-		UINT64 bytes = slot ? slot->size : uvc_uncopied_jpeg_size(&bitstream);
+			&output->encoder_buffer, output->encoder_va, &bitstream) : HD_OK;
 
 		/* Encoder storage can be recycled before the USB slot is published. */
 		ret = hd_videoenc_release_out_buf(output->enc_path, &bitstream);
@@ -549,7 +469,7 @@ static void *uvc_encoder_thread(void *arg)
 			uvc_output_request_stop(output);
 			break;
 		}
-		if (!uvc_jpeg_complete(output, completed_timestamp, bytes, queue_full) || !slot) continue;
+		if (!uvc_jpeg_complete(output, completed_timestamp) || !slot) continue;
 		ret = hd_common_mem_cache_sync((void *)slot->va, slot->size, HD_COMMON_MEM_DMA_TO_DEVICE);
 		if (ret != HD_OK) {
 			printf("UVC transfer cache clean failed=%d\n", ret);
@@ -560,7 +480,6 @@ static void *uvc_encoder_thread(void *arg)
 		if (!output->exit_requested && output->host_streaming &&
 		    slot->host_session == output->host_session) {
 			++output->transfer_count;
-			++output->stats.usb_queued;
 			pthread_cond_signal(&g_uvc_transfer_cond);
 		}
 		pthread_mutex_unlock(&g_uvc_transfer_lock);
@@ -589,7 +508,7 @@ HD_RESULT uvc_output_open(UVC_OUTPUT *output, UINT32 width, UINT32 height,
 	HD_RESULT ret;
 
 	if (output == NULL || width == 0 || height == 0 ||
-	    fps == 0 || fps > LIVEVIEW_MAX_UVC_FPS) {
+	    !liveview_fps_supported(fps)) {
 		printf("Invalid UVC configuration: %ux%u %u fps\n",
 			width, height, fps);
 		return HD_ERR_NG;
@@ -720,6 +639,8 @@ fail:
 
 HD_RESULT uvc_output_start(UVC_OUTPUT *output)
 {
+	HD_VIDEOENC_BUFINFO encoder_buffer = {0};
+	uintptr_t encoder_va;
 	HD_RESULT ret;
 	int thread_ret;
 
@@ -738,10 +659,27 @@ HD_RESULT uvc_output_start(UVC_OUTPUT *output)
 		return ret;
 	}
 	output->encoder_started = 1;
+
+	/* Do not accept YUV input until the JPEG ring can be drained. */
+	ret = hd_videoenc_get(output->enc_path, HD_VIDEOENC_PARAM_BUFINFO, &encoder_buffer);
+	if (ret != HD_OK) {
+		printf("get UVC MJPEG buffer info failed=%d\n", ret);
+		goto fail;
+	}
+	encoder_va = (uintptr_t)hd_common_mem_mmap(
+		HD_COMMON_MEM_MEM_TYPE_CACHE, encoder_buffer.buf_info.phy_addr,
+		encoder_buffer.buf_info.buf_size);
+	if (encoder_va == 0 || encoder_va == (uintptr_t)-1) {
+		printf("map UVC MJPEG buffer failed\n");
+		ret = HD_ERR_NG;
+		goto fail;
+	}
+	output->encoder_buffer = encoder_buffer;
+	output->encoder_va = encoder_va;
+
 	pthread_mutex_lock(&g_uvc_transfer_lock);
 	__atomic_store_n(&output->exit_requested, 0, __ATOMIC_RELAXED);
 	output->jpeg_state = UVC_JPEG_IDLE;
-	memset(&output->stats, 0, sizeof(output->stats));
 	pthread_mutex_unlock(&g_uvc_transfer_lock);
 	thread_ret = pthread_create(&output->usb_thread_id, NULL, uvc_usb_thread, output);
 	if (thread_ret == 0) {
@@ -750,14 +688,18 @@ HD_RESULT uvc_output_start(UVC_OUTPUT *output)
 	}
 	if (thread_ret != 0) {
 		printf("create UVC output thread failed=%d\n", thread_ret);
-		if (uvc_output_stop(output) != HD_OK)
-			printf("UVC start cleanup incomplete; retry Stop\n");
-		return HD_ERR_NG;
+		ret = HD_ERR_NG;
+		goto fail;
 	}
 	output->encoder_thread_started = 1;
 	printf("UVC JPEG completion wait enabled: one YUV in flight, timeout=%u ms\n",
 		UVC_JPEG_COMPLETION_TIMEOUT_MS);
 	return HD_OK;
+
+fail:
+	if (uvc_output_stop(output) != HD_OK)
+		printf("UVC start cleanup incomplete; retry Stop\n");
+	return ret;
 }
 
 HD_RESULT uvc_output_stop(UVC_OUTPUT *output)
@@ -799,7 +741,8 @@ HD_RESULT uvc_output_stop(UVC_OUTPUT *output)
 		output->bitstream_held = 0;
 	}
 	if (output->encoder_va) {
-		ret = hd_common_mem_munmap((void *)output->encoder_va, output->encoder_map_size);
+		ret = hd_common_mem_munmap((void *)output->encoder_va,
+			output->encoder_buffer.buf_info.buf_size);
 		if (ret != HD_OK) return ret;
 		output->encoder_va = 0;
 	}

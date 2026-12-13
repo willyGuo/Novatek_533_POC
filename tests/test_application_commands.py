@@ -13,7 +13,7 @@ from test_virtual_com import HARNESS, ROOT, TDC_DIAGNOSTIC_SOURCE
 
 CONFIG = r'''
 #include "Pipeline/command/application_command.h"
-#define CFG_SETTING_COUNT 30
+#define CFG_SETTING_COUNT 29
 static APP_CONFIG_SETTING fixture_settings[CFG_SETTING_COUNT];
 static char fixture_values[CFG_SETTING_COUNT][48], last_key[128];
 static int gamma_enabled;
@@ -38,7 +38,7 @@ int app_config_set_remote(const char *key,const char *value) {
 '''
 STATUS = r'''
 int liveview_remote_status(char *p,size_t n) {
-    snprintf(p,n,"{\"ok\":true,\"liveview\":true,\"fps\":25,\"liveview_mirror\":0,\"pseudo_color_mode\":0,"
+    snprintf(p,n,"{\"ok\":true,\"liveview\":true,\"fps\":30,\"liveview_mirror\":0,\"pseudo_color_mode\":0,"
         "\"agc\":\"weighted\",\"gamma\":%s,\"ffc\":true,\"ffc_ready\":true,\"capture_busy\":false,"
         "\"nuc_active\":true,\"nuc_table_loaded\":true,\"nuc_phase\":%d,\"recording\":false,"
         "\"shutter\":\"%s\",\"shutter_calibrating\":false,\"saved\":0,\"skipped\":0,\"target\":30,\"reason\":\"\"}",
@@ -67,8 +67,6 @@ int main(int argc,char **argv)
     assert(!virtual_com_start());virtual_com_link_up();
     rx("@1 GET sensor temperature\r\n");wait_reply(1,"HELLO_REQUIRED");
     assert(!sensor_reads && !lens_reads);
-    rx("@6100 GET liveview performance\r\n");wait_reply(6100,"HELLO_REQUIRED");
-    assert(!performance_reads);
     rx("@2 HELLO\r\n");wait_reply(2,"\"protocol\":1");assert(!strstr(reply,"command_api"));
     assert(strstr(reply,"\"sensor_temperature\":true") && strstr(reply,"\"lens_temperature\":true"));
     assert(strstr(reply,"\"tdc_raw_calibration\":true") && strstr(reply,"\"tdc_sensor\":"));
@@ -85,15 +83,7 @@ int main(int argc,char **argv)
     rx("@177 GET tdc diagnostic\r\n");wait_reply(177,"TDC_DIAGNOSTIC_LIVEVIEW_REQUIRED");
     mock_tdc_ready=1;
     rx("@6000 LIST liveview commands\r\n");wait_reply(6000,"GET liveview tone_curve");
-    assert(strstr(reply,"GET liveview performance"));
-    rx("@6101 GET liveview performance\r\n");wait_reply(6101,"\"usb_done\":110");
-    performance_failed=1;
-    rx("@6102 GET liveview performance\r\n");wait_reply(6102,"PERFORMANCE_RESPONSE_FAILED");
-    performance_failed=0;
-    rx("@6103 GET liveview performance extra\r\n");wait_reply(6103,"BAD_REQUEST");
-    rx("@6104 SET liveview performance 1\r\n");wait_reply(6104,"UNKNOWN_PARAMETER");
-    rx("@6105 GET system performance\r\n");wait_reply(6105,"UNKNOWN_PARAMETER");
-    assert(performance_reads==2 && !last_key[0]);
+    rx("@6101 GET liveview performance\r\n");wait_reply(6101,"UNKNOWN_PARAMETER");
     rx("@6001 GET liveview tone_curve\r\n");wait_reply(6001,"\"manual_right\"");
     tone_read_state=1;
     rx("@6002 GET liveview tone_curve\r\n");wait_reply(6002,"TONE_CURVE_LIVEVIEW_REQUIRED");
@@ -118,12 +108,14 @@ int main(int argc,char **argv)
     char line[1025],expected[256];uint32_t id=200;
     for (size_t i=0;i<CFG_SETTING_COUNT;++i) {
         const VCOM_APP_SETTING *s=&vcom_app_settings[i];
-        snprintf(line,sizeof(line),"@%u SET %s %s 1\r\n",++id,s->module,s->parameter);
+        snprintf(line,sizeof(line),"@%u SET %s %s %s\r\n",++id,s->module,s->parameter,!strcmp(s->key,"fps")?"60":"1");
         rx(line);wait_reply(id,"\"persistent\":true");assert(!strcmp(last_key,s->key));
         snprintf(line,sizeof(line),"@%u GET %s %s\r\n",++id,s->module,s->parameter);
         snprintf(expected,sizeof(expected),"\"key\":\"%s\"",s->key);
         rx(line);wait_reply(id,expected);
     }
+    rx("@6020 SET liveview runtime_skip_frames 1\r\n");wait_reply(6020,"UNKNOWN_PARAMETER");
+    rx("@6021 GET liveview runtime_skip_frames\r\n");wait_reply(6021,"UNKNOWN_PARAMETER");
     rx("@152 SET liveview sensor_fps 60\r\n");wait_reply(152,"UNKNOWN_PARAMETER");
     rx("@153 GET liveview sensor_fps\r\n");wait_reply(153,"UNKNOWN_PARAMETER");
     rx("@187 SET liveview output_mode 1\r\n");wait_reply(187,"UNKNOWN_PARAMETER");
@@ -181,7 +173,7 @@ int main(int argc,char **argv)
     rx("@112 GET gamma enable\r\n");wait_reply(112,"\"value\":\"1\"");
     rx("@113 SET shutter state CLOSE\r\n");wait_reply(113,"\"value\":\"closed\"");
     rx("@114 GET shutter state\r\n");wait_reply(114,"\"value\":\"closed\"");
-    rx("@115 GET liveview status\r\n");wait_reply(115,"\"fps\":25");assert(!strstr(reply,"nuc_phase"));
+    rx("@115 GET liveview status\r\n");wait_reply(115,"\"fps\":30");assert(!strstr(reply,"nuc_phase"));
     assert(!strstr(reply,"sensor_fps"));
     rx("@116 GET nuc status\r\n");wait_reply(116,"nuc_phase");assert(!strstr(reply,"fps"));
     rx("@117 GET ffc status\r\n");wait_reply(117,"ffc_ready");
@@ -204,7 +196,6 @@ int main(int argc,char **argv)
     rx("@133 SET weighted_mapping enable 1\r\n");wait_reply(133,"NUC_BUSY");
     rx("@134 GET nuc enable\r\n");wait_reply(134,"\"value\":\"1\"");
     rx("@135 GET nuc status\r\n");wait_reply(135,"\"nuc_phase\":1");
-    rx("@6106 GET liveview performance\r\n");wait_reply(6106,"\"captured\":120");
     assert(nuc_phase==1);
     rx("@136 EXEC nuc CAPTURE LOW\r\n");wait_reply(136,"\"nuc_phase\":1");
     rx("@137 EXEC nuc FINISH LOW\r\n");wait_reply(137,"\"nuc_phase\":2");
@@ -230,9 +221,8 @@ int main(int argc,char **argv)
     int lens_before=lens_reads;
     rx("@148 GET lens temperature\r\n");wait_reply(148,"CFG_UPLOAD_BUSY");assert(lens_reads==lens_before);
     rx("@149 SET liveview fps 30\r\n");wait_reply(149,"CFG_UPLOAD_BUSY");
-    rx("@150 GET liveview fps\r\n");wait_reply(150,"\"value\":\"1\"");
-    rx("@6107 GET liveview performance\r\n");wait_reply(6107,"\"captured\":120");
-    assert(virtual_com_upload_busy() && performance_reads==4);
+    rx("@150 GET liveview fps\r\n");wait_reply(150,"\"value\":\"60\"");
+    assert(virtual_com_upload_busy());
     snprintf(line,sizeof(line),"@151 FILE ABORT %u\r\n",upload_token);
     rx(line);wait_reply(151,"upload_abort");
     /* Retired commands must fail without changing settings or runtime state. */
@@ -248,9 +238,9 @@ int main(int argc,char **argv)
         rx(line);wait_reply(200U+(unsigned)i,"\"ok\":false");
         assert(actions==prior_actions && stopped==prior_stopped && !nuc_phase && !dfu_requests);
         assert(gamma_enabled && sensor_reads+lens_reads==prior_reads);
-        assert(!strcmp(fixture_values[0],"1") && !strcmp(shutter_value,"closed"));
+        assert(!strcmp(fixture_values[0],"60") && !strcmp(shutter_value,"closed"));
     }
-    rx("@143 GET liveview fps\r\n");wait_reply(143,"\"value\":\"1\"");
+    rx("@143 GET liveview fps\r\n");wait_reply(143,"\"value\":\"60\"");
     rx("@144 GET system status\r\n");wait_reply(144,"liveview");
     uint32_t prior_session=virtual_com_session();
     rx("@230 HELLO extra\r\n");wait_reply(230,"BAD_REQUEST");
@@ -424,17 +414,9 @@ def main():
             if kind == 1:
                 replies[request] = json.loads(data)
         schema = replies[101]["settings"]
-        assert len(schema) == 32 and sum(item["persistent"] for item in schema) == 30
+        assert len(schema) == 31 and sum(item["persistent"] for item in schema) == 29
         for request in (102, 6000):
-            assert replies[request]["commands"].count("GET liveview performance") == 1
-        assert "GET liveview performance" not in replies[170]["commands"]
-        assert all(item["parameter"] != "performance" for item in schema)
-        perf = replies[6101]
-        assert perf == replies[6106] == replies[6107]
-        assert perf["ok"] and (perf["module"], perf["parameter"]) == ("liveview", "performance")
-        assert perf["jpeg_bytes"] == 4294967301 and perf["timing_us"]["usb"]["max"] == 5400
-        assert not replies[6102]["ok"] and replies[6102]["error"] == "PERFORMANCE_RESPONSE_FAILED"
-        print("PASS: performance GET is read-only during NUC/upload and returns one framed JSON object")
+            assert "GET liveview performance" not in replies[request]["commands"]
         retired_modules = {"spatial_mean", "temporal_basic", "temporal_motion"}
         assert retired_modules.isdisjoint(replies[100]["modules"])
         assert all(retired_modules.isdisjoint(cmd.split()) for cmd in replies[102]["commands"])
@@ -473,7 +455,7 @@ def main():
                                 "value": "0x016D", "apply": "immediate", "persistent": True}
         assert replies[165]["apply"] == "runtime_only" and replies[165]["persistent"] is False
         assert replies[186]["ok"] is False
-        print("PASS: 32 setting descriptors, exact 30-CFG coverage and binary CRC/header")
+        print("PASS: 31 setting descriptors, exact 29-CFG coverage and binary CRC/header")
 
 
 if __name__ == "__main__":

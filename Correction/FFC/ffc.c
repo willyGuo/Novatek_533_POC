@@ -249,13 +249,6 @@ static void ffc_update_shading_input_locked(int nuc_enabled, int tdc_enabled)
     }
 }
 
-void ffc_set_shading_input_mode(int nuc_enabled, int tdc_enabled)
-{
-    pthread_mutex_lock(&g_shading_lock);
-    ffc_update_shading_input_locked(nuc_enabled, tdc_enabled);
-    pthread_mutex_unlock(&g_shading_lock);
-}
-
 /* Caller holds g_shading_lock. */
 static FFC_FRAME_STATE ffc_frame_state_locked(void)
 {
@@ -278,9 +271,10 @@ FFC_FRAME_STATE ffc_prepare_live_frame(int nuc_enabled, int tdc_enabled,
     return state;
 }
 
-FFC_FRAME_STATE ffc_get_frame_state(void)
+FFC_FRAME_STATE ffc_set_shading_input_mode(int nuc_enabled, int tdc_enabled)
 {
     pthread_mutex_lock(&g_shading_lock);
+    ffc_update_shading_input_locked(nuc_enabled, tdc_enabled);
     FFC_FRAME_STATE state = ffc_frame_state_locked();
     pthread_mutex_unlock(&g_shading_lock);
     return state;
@@ -784,8 +778,6 @@ HD_RESULT ffc_apply(HD_VIDEO_FRAME *in_frame,
 				return ret;
 			}
 			g_ffc.combined_pa = combined_pa;
-		} else if (state) {
-			state->reused_combined = 1;
 		}
 		b_plus_pa = combined_pa;
 	} else if (nuc_minus_pa) {

@@ -18,7 +18,6 @@ PREFIX = r'''
 #include <time.h>
 #include "Pipeline/command/virtual_com.h"
 #include "Pipeline/liveview.h"
-#include "Pipeline/liveview_performance.h"
 #include "Driver/GPIO/gpio_control.h"
 #include "Enhancement/AGC/agc_mode.h"
 typedef uint32_t UINT32;
@@ -58,6 +57,8 @@ static int snapshot_get_next_id(UINT32 *out) { *out=1;return 0; }
 static pthread_mutex_t pc_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pc_cond=PTHREAD_COND_INITIALIZER;
 static int pc_entered,pc_release,pc_fail,sends,events;
+static uint32_t last_event_request;
+static int last_event_stopped;
 static int retrying, retry_attempts;
 static uint64_t retry_index;
 static uint32_t retry_session;
@@ -89,8 +90,11 @@ int virtual_com_raw(uint32_t request,uint32_t session,uint32_t link,const char *
 }
 void virtual_com_event(uint32_t request,const char *event)
 {
-    (void)request;assert(strstr(event,"\"link_session\":5"));
-    pthread_mutex_lock(&pc_lock);++events;pthread_cond_broadcast(&pc_cond);pthread_mutex_unlock(&pc_lock);
+    assert(strstr(event,"\"link_session\":5"));
+    pthread_mutex_lock(&pc_lock);
+    last_event_request=request;
+    last_event_stopped=strstr(event,"\"active\":false") && strstr(event,"\"reason\":\"user requested stop\"");
+    ++events;pthread_cond_broadcast(&pc_cond);pthread_mutex_unlock(&pc_lock);
 }
 '''
 SCHEDULER = r'''
@@ -109,16 +113,11 @@ static unsigned g_startup_skip_frames;
 static int g_shutter_calibrating;
 static int preview_only, calibrated, resumed, mock_transfer_pending;
 static int raw_submit_failure, sleep_calls;
-static int request_kind;
-static const unsigned g_fps=60;
-#define VCAP_SOURCE_FPS 60U
+static int request_kind, expected_request, finished_tests, forced_refresh, fail_cycle;
 static pthread_mutex_t g_manual_calibration_lock=PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t g_raw_input_lock=PTHREAD_MUTEX_INITIALIZER;
-static LIVEVIEW_PERFORMANCE g_performance;
 static int g_manual_calibration_active;
 static int tdc_update_correction_table(void) { return HD_OK; }
 static unsigned tdc_get_interval_sec(void) { return 60; }
-typedef struct { unsigned period_us; } VCAP_RATE_LIMIT;
 static int rawall_pending=1, drain_calls, drain_failure, fault_stops;
 static void skip_vcap_frame(VIDEO_LIVEVIEW *s,unsigned n) {(void)s;(void)n;}
 static int ffc_is_startup_enabled(void) { return 0; }
@@ -128,14 +127,22 @@ static int liveview_prepare_shutter_interval(UINT64 *next) {
 }
 static int liveview_ffc_request_pending(void) { return request_kind != 0; }
 static int liveview_take_ffc_test_request(LIVEVIEW_FFC_RAW_CAPTURE **capture) {
+    assert(!raw_recording_transfer_pending() && preview_only == 1);
     int kind=request_kind; request_kind=0; *capture=NULL; return kind;
 }
-static int liveview_ffc_needs_refresh(void) { return 0; }
-static void liveview_finish_ffc_test(int result) { (void)result; }
+static int liveview_poll_corrections(UINT64 *next) {
+    (void)next;
+    assert(!request_kind);
+    return forced_refresh && !calibrated;
+}
+static void liveview_finish_ffc_test(int result) {
+    assert(expected_request && calibrated && !g_shutter_calibrating);
+    assert(result == (fail_cycle ? -1 : 0));
+    ++finished_tests;
+}
 static void liveview_set_ffc_test_worker_active(int active) { (void)active; }
-static void liveview_update_temperature_tables_if_needed(UINT64 *next) { (void)next; }
 static void liveview_request_fault_stop(VIDEO_LIVEVIEW *s,int reason) {
-    assert(!reason && drain_failure); ++fault_stops; s->stop_requested=1;
+    assert(!reason && (drain_failure || fail_cycle)); ++fault_stops; s->stop_requested=1;
 }
 static HD_RESULT raw_input_drain(VIDEO_LIVEVIEW *s) {
     /* The real worker must finish the PC file before draining RAWALL, and
@@ -150,21 +157,26 @@ static HD_RESULT raw_input_drain(VIDEO_LIVEVIEW *s) {
     return HD_OK;
 }
 static void usleep(unsigned delay) { assert(delay == 100); ++sleep_calls; }
-static int liveview_run_shading_calibration(VIDEO_LIVEVIEW *s,UINT64 *next) { (void)s;(void)next;assert(0);return -1; }
+static int liveview_run_shading_calibration(VIDEO_LIVEVIEW *s,UINT64 *next) {
+    (void)s; (void)next;
+    assert(expected_request == 2 && g_shutter_calibrating && preview_only == 1);
+    assert(!raw_recording_transfer_pending() && drain_calls == 1 && !rawall_pending);
+    ++calibrated;
+    return fail_cycle ? -1 : 0;
+}
 static int liveview_run_shutter_calibration_cycle(VIDEO_LIVEVIEW *s,UINT64 *next,int test,int force,
     LIVEVIEW_FFC_RAW_CAPTURE *capture)
 {
-    (void)s;(void)next;assert(!test && !force && !capture && preview_only==1);
+    (void)s; (void)next;
+    assert(test == (expected_request == 1) && force == forced_refresh);
+    assert(!capture && preview_only == 1);
     assert(g_shutter_calibrating && !raw_recording_transfer_pending());
     assert(drain_calls==1 && !rawall_pending);
     ++calibrated;
-    return 0;
+    return fail_cycle ? -1 : 0;
 }
-static int liveview_process_live_frame(VIDEO_LIVEVIEW *s,int record_frame,VCAP_RATE_LIMIT *limit,
-    LIVEVIEW_RAW_STATS *stats)
+static int liveview_process_live_frame(VIDEO_LIVEVIEW *s,int record_frame)
 {
-    assert(stats->calibration.count == (unsigned)calibrated);
-    assert(limit->period_us==0);
     if (record_frame) {
         assert(calibrated==1 && !g_shutter_calibrating);
         if (raw_submit_failure) {
@@ -221,8 +233,20 @@ static void test_capture_start_checks(void)
 
     assert(liveview_remote_record_start(0,30,2)==LIVEVIEW_RAW_START_OK);
     assert(liveview_remote_snapshot(-1,1)==LIVEVIEW_RAW_START_BUSY);
-    g_raw_recording.active=0;
-    assert(liveview_remote_record_start(1,30,2)==LIVEVIEW_RAW_START_OK);
+    /* The writer has been joined, so Stop cannot race ahead of these checks. */
+    int before=events;
+    liveview_remote_record_stop();
+    assert(!g_raw_recording.active && !g_raw_recording.job && !g_snapshot_writer.busy);
+    assert(liveview_remote_record_start(1,30,3)==LIVEVIEW_RAW_START_BUSY);
+    assert(liveview_remote_bpr_record_start(1,4)==LIVEVIEW_RAW_START_BUSY);
+    assert(g_raw_recording.event_pending && g_raw_recording.request_id==2);
+    g_snapshot_writer.exit_requested=1;
+    snapshot_writer_thread(NULL); /* Drain the pending notification, then exit. */
+    g_snapshot_writer.exit_requested=0;
+    assert(events==before+1 && last_event_request==2 && last_event_stopped);
+    assert(!g_raw_recording.event_pending);
+    assert(liveview_remote_record_start(1,30,3)==LIVEVIEW_RAW_START_OK);
+    puts("PASS: Stop retains its recording event and request ID until the writer takes it");
     g_raw_recording.active=0;
     assert(liveview_remote_snapshot(-1,1)==LIVEVIEW_RAW_START_OK);
     g_snapshot_writer.busy=g_liveview.stream[0].cap_snap=0;
@@ -240,11 +264,11 @@ static void test_capture_start_checks(void)
     assert(liveview_remote_snapshot(-1,403)==LIVEVIEW_RAW_START_UNAVAILABLE);
     puts("PASS: actual Snapshot and Recording runtime checks agree for AGC, invalid stages and busy states");
 }
-static void wait_events(int target)
+static void wait_event(uint32_t request)
 {
     struct timespec deadline;clock_gettime(CLOCK_REALTIME,&deadline);deadline.tv_sec+=3;
     pthread_mutex_lock(&pc_lock);
-    while(events<target)assert(!pthread_cond_timedwait(&pc_cond,&pc_lock,&deadline));
+    while(last_event_request!=request)assert(!pthread_cond_timedwait(&pc_cond,&pc_lock,&deadline));
     pthread_mutex_unlock(&pc_lock);
 }
 static void test_bpr_recording(HD_VIDEO_FRAME *input)
@@ -259,7 +283,7 @@ static void test_bpr_recording(HD_VIDEO_FRAME *input)
     assert(dpc_enabled);
     dpc_error=0;
 
-    wait_events(4);
+    wait_event(20);
     assert(liveview_remote_bpr_record_start(1,2)==LIVEVIEW_RAW_START_OK);
     assert(!dpc_enabled);
     assert(liveview_remote_record_start(0,1,3)==LIVEVIEW_RAW_START_BUSY);
@@ -273,11 +297,11 @@ static void test_bpr_recording(HD_VIDEO_FRAME *input)
     assert(!dpc_enabled);
     release_pc(0);wait_idle();
     assert(dpc_enabled && g_raw_recording.saved==1);
-    wait_events(5);
+    wait_event(2);
 
     assert(liveview_remote_bpr_record_start(1,3)==LIVEVIEW_RAW_START_OK);
     liveview_remote_bpr_cancel(); /* Disconnect before the first frame. */
-    wait_events(6);
+    wait_event(3);
     assert(dpc_enabled);
 
     dpc_enabled=0;
@@ -285,7 +309,8 @@ static void test_bpr_recording(HD_VIDEO_FRAME *input)
     reset_pc();submit_recording(input,NULL,NULL);wait_pc();
     release_pc(1);wait_idle();
     assert(!dpc_enabled && !g_raw_recording.saved); /* Preserve the original DPC-off state. */
-    wait_events(7);
+    wait_event(4);
+    assert(events==7);
     clock_ms=123;
     puts("PASS: BPR captures Original RAW after bypass and restores the previous ISP DPC state");
 }
@@ -376,6 +401,7 @@ static void test_raw_capture_without_agc_output(HD_VIDEO_FRAME *input, HD_VIDEO_
     assert(liveview_remote_record_start(2,1,305)==LIVEVIEW_RAW_START_OK);
     service_preview_capture(stream,*input,corrected,NULL,0,1);
     assert(!g_raw_recording.active);
+    wait_event(305);
     /* STOP while the worker is producing a reserved image cannot let a
        new session take the buffer, or send a stale recording job. */
     assert(liveview_remote_record_start(2,1,307)==LIVEVIEW_RAW_START_OK);
@@ -463,7 +489,6 @@ int main(void)
     raw_submit_failure=1;
     raw_pipeline_thread(&stream);
     assert(preview_only==1 && calibrated==1 && resumed==1);
-    assert(g_performance.raw.calibration.count == 1);
     assert(drain_calls==1 && !rawall_pending && !fault_stops);
     assert(sleep_calls==2); /* One calibration delay and one failed submission. */
     /* An unconfirmed RAWALL input must prevent shutter changes and remain
@@ -474,6 +499,24 @@ int main(void)
     raw_pipeline_thread(&stream);
     assert(drain_calls==1 && fault_stops==1 && rawall_pending);
     assert(!calibrated && !resumed && !preview_only && !g_shutter_calibrating);
+    drain_failure = 0;
+    /* Both explicit operations, a rejected request, and a forced refresh
+       share the same recording and ISP barriers as periodic FFC. */
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        stream = (VIDEO_LIVEVIEW){0};
+        expected_request = request_kind = scenario < 3 ? (scenario == 1 ? 2 : 1) : 0;
+        forced_refresh = scenario >= 3;
+        fail_cycle = scenario == 2 || scenario == 4;
+        preview_only = calibrated = resumed = drain_calls = finished_tests = fault_stops = 0;
+        g_raw_recording.job = mock_transfer_pending = rawall_pending = 1;
+        clock_ms = 0; /* No periodic calibration is due. */
+        raw_pipeline_thread(&stream);
+        assert(preview_only == 1 && calibrated == 1 && drain_calls == 1);
+        assert(!g_shutter_calibrating && !request_kind);
+        assert(finished_tests == !!expected_request);
+        assert(fault_stops == (scenario == 4) && resumed == (scenario != 4));
+    }
+    puts("PASS: manual FFC, shading and forced refresh share drain gates and preserve failure handling");
     test_capture_start_checks();
     puts("PASS: real RAW writer thread holds copied buffers, skips while busy, and counts only PC-confirmed files");
     puts("PASS: Stop finishes the in-flight file; PC failure stops without counting; all three snapshot stages transmit");
@@ -508,7 +551,7 @@ def main():
         + capture_gate + "\n}\n"
     )
     start_checks = section(source, "static int raw_capture_start_check_locked(", "static int liveview_request_snapshot(")
-    start_checks += section(source, "static int liveview_record_start(", "void liveview_remote_record_stop(")
+    start_checks += section(source, "static int liveview_record_start(", "int liveview_remote_capture_busy(")
     env = dict(os.environ)
     env["PATH"] = str(Path(compiler).parent) + os.pathsep + env.get("PATH", "")
     with tempfile.TemporaryDirectory(prefix="vcom_capture_") as name:

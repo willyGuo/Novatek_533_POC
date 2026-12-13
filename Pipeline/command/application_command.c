@@ -26,7 +26,6 @@ const VCOM_APP_SETTING vcom_app_settings[] = {
     {"liveview", "mirror", "liveview_mirror"},
     {"liveview", "pseudo_color_mode", "pseudo_color_mode"},
     {"liveview", "startup_skip_frames", "startup_skip_frames"},
-    {"liveview", "runtime_skip_frames", "runtime_skip_frames"},
     {"weighted_mapping", "enable", "agc_weighted_enable"},
     {"weighted_mapping", "clip_limit", "agc_weighted_clip_limit"},
     {"weighted_mapping", "gain_limit", "agc_weighted_gain_limit"},
@@ -164,8 +163,6 @@ void vcom_app_parse(char *body,VCOM_APP_COMMAND *out)
          !strcmp(out->module,"ffc") || !strcmp(out->module,"raw"))) out->kind=VCOM_APP_STATUS;
     else if (!writing && !strcmp(out->module,"tdc") && !strcmp(out->parameter,"diagnostic"))
         out->kind=VCOM_APP_TDC_DIAGNOSTIC;
-    else if (!writing && !strcmp(out->module,"liveview") && !strcmp(out->parameter,"performance"))
-        out->kind=VCOM_APP_PERFORMANCE;
     else if (!writing && !strcmp(out->module,"liveview") && !strcmp(out->parameter,"tone_curve"))
         out->kind=VCOM_APP_TONE_CURVE;
     else if (!writing && !strcmp(out->parameter,"temperature") && !strcmp(out->module,"sensor")) out->kind=VCOM_APP_SENSOR_TEMPERATURE;

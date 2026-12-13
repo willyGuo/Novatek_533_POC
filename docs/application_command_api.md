@@ -13,7 +13,7 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 
 ## 設定參數
 
-下表 30 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 30 項及 Gamma、快門兩項 runtime-only 設定，共 32 項。
+下表 29 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 29 項及 Gamma、快門兩項 runtime-only 設定，共 31 項。
 
 | Module | Parameter | CFG key | apply |
 |---|---|---|---|
@@ -21,7 +21,6 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 | `liveview` | `mirror` | `liveview_mirror` | `restart` |
 | `liveview` | `pseudo_color_mode` | `pseudo_color_mode` | `frame` |
 | `liveview` | `startup_skip_frames` | `startup_skip_frames` | `restart` |
-| `liveview` | `runtime_skip_frames` | `runtime_skip_frames` | `frame` |
 | `weighted_mapping` | `enable` | `agc_weighted_enable` | `frame` |
 | `weighted_mapping` | `clip_limit` | `agc_weighted_clip_limit` | `frame` |
 | `weighted_mapping` | `gain_limit` | `agc_weighted_gain_limit` | `frame` |
@@ -109,21 +108,12 @@ SET 接受 `0x0000` 到 `0x03FF`，寫入後回讀驗證，並將 `sensor_gsk` �
 |---|---|
 | `GET system status` | 整體狀態與 firmware，包含目前 AGC 模式 |
 | `GET liveview status` | liveview、fps、liveview_mirror、pseudo_color_mode |
-| `GET liveview performance` | 讀取裝置端各階段的影格計數、JPEG 位元組數與處理耗時 |
 | `GET liveview tone_curve` | ISP API 讀回 Tone Curve 開關、模式、Y/V 混合及手動節點 |
 | `GET nuc status` | nuc_active、nuc_table_loaded、nuc_phase |
 | `GET tdc status` | tdc_active、sensor_active、lens_active、sensor_table_loaded、lens_table_loaded、interval_sec、sensor_reference_temperature_c、lens_reference_temperature_c、reference_update_pending |
 | `GET tdc diagnostic` | 10 點虛擬 TDC CPU 與 GFX 比對診斷 |
 | `GET ffc status` | ffc、ffc_ready、shutter_calibrating |
 | `GET raw status` | capture_busy、recording、saved、skipped、target、reason |
-
-### Liveview 效能
-
-開啟 UVC 預覽後，在 Toolkit 的 **Communication → Serial Terminal** 輸入 `GET liveview performance`。若要在切換功能時保留預覽，先雙擊 UVC 影像開啟獨立視窗。Toolkit 自動加入 request ID，Console 會顯示裝置回傳的 JSON。
-
-`GET liveview status` 中的 `fps` 是目前設定的目標幀率。評估實際輸出時，請比對 `GET liveview performance` 的 `elapsed_ms`、`captured`、`submitted`、`processed`、`queue_full`、`usb_done` 和 PC 端的 RX、Preview。各計數器與 `timing_us` 的定義見 [Liveview 效能量測](liveview_performance.md)。
-
-這項唯讀指令不接受額外參數，不會寫入 CFG。`LIST liveview commands` 和 `LIST system commands` 會列出它。若韌體無法產生完整回覆，會傳回 `PERFORMANCE_RESPONSE_FAILED`。
 
 ### Tone Curve 讀回
 
@@ -138,11 +128,11 @@ SET 接受 `0x0000` 到 `0x03FF`，寫入後回讀驗證，並將 `sensor_gsk` �
 `tdc_active` 表示至少一個元件正在套用補償，`sensor_active` 與 `lens_active` 顯示各自的套用狀態。`SET tdc sensor_enable 0` 或 `SET tdc lens_enable 0` 各自關閉該元件，存檔後排程背景更新。後續溫度讀取失敗時沿用最近一次有效補償表。
 `SET tdc sensor_reference_temperature_c 26.5` 和 `SET tdc lens_reference_temperature_c 30.0` 分別保存兩個元件的參考溫度。在 TDC 啟用時，存檔成功後就要求背景重算，完成後於影格間切換。兩者的範圍皆為 −40.0 至 125.0°C，步進 0.1°C，預設 25.0°C。`GET tdc status` 回傳目前補償表使用的值，有有效表且已保存的值仍待套用時，`reference_update_pending` 為 `true`。
 
-`SET liveview fps` 接受 1～60 的整數。`GET liveview fps` 讀取保存值，`GET liveview status` 回報現在套用的 FPS。保存值在 Liveview 重啟後生效。VCAP 固定以 60 FPS 設定擷取，`fps=30` 時 APP 在 RAW 運算前依擷取時間戳取樣到約 30 FPS。
+`SET liveview fps 30` 或 `SET liveview fps 60` 儲存感測器和 UVC 共用的幀率。`GET liveview fps` 讀取保存值，`GET liveview status` 回報目前套用的設定。舊 CFG 的 `runtime_skip_frames` 會被忽略，GET 和 SET 均不再支援此參數。
 
-`SET liveview runtime_skip_frames 1` 表示每處理一張，略過下一張通過 FPS 取樣的影格。指令成功儲存設定後，APP 從下一張影格套用。以 60→30 FPS 為例，設 `1` 後 RAWALL 輸入約為 15 FPS，UVC 仍宣告 30 FPS。舊版在此設定下以 `3` 達到約 15 FPS，更新後請改為 `1`。
+執行 `EXEC liveview RESTART` 或重新開機後，VCAP 依設定選擇 ATTO640 的 30 或 60 FPS 模式。USB 重新列舉後，使用對應幀率開啟 640×480 MJPEG 預覽。
 
-要使用 60 FPS 預覽，設定 `fps=60` 和 `runtime_skip_frames=0`，再執行 `EXEC liveview RESTART`。USB 重新列舉後，以 640×480 MJPEG 60 FPS 開啟預覽。實際幀率取決於擷取、影像處理與 USB 傳輸速度。
+`SET ffc startup_enable 0` 或 `SET ffc startup_enable 1` 只儲存下次 Liveview 啟動時的校正設定。即使在啟動略幀期間修改，本次啟動仍使用先前載入的值。
 
 ## 功能操作
 
@@ -182,6 +172,8 @@ Liveview 啟動後，`GET tdc diagnostic` 回傳 `diagnostic:"tdc_math"`、`synt
 `pass` 同時檢查 CPU 漂移及補償量與預期相符，且 GFX 讀回值和推算 RAW 一致。
 Liveview 停止時回覆 `TDC_DIAGNOSTIC_LIVEVIEW_REQUIRED`。
 
+停止錄影後，若背景執行緒還沒取出上一段的停止通知，新的 `EXEC raw RECORD`（含 BPR）會回覆 `RAW_CAPTURE_BUSY`。收到原錄影請求的 `recording` 事件且 `active` 為 `false` 後即可重試。
+
 Snapshot 和 Recording 支援 `original`、`corrected`、`agc`。Snapshot 另支援 `all`，會傳回所有可用階段。NUC／BPR 的取樣、PC 計算、FILE 上傳及裝置提交確認流程維持不變。NUC 校正與檔案交易期間，依既有互斥規則拒絕不允許的操作；狀態、設定讀取與列舉可使用。溫度讀取不列入校正期間允許的查詢。
 
 ## 列舉
@@ -219,7 +211,7 @@ FILE 指令仍需一般的非零 request ID。type 為 app_cfg／isp_cfg／dpc�
 
 Application 指令只有 GET／SET／EXEC／LIST 格式。舊版 GET key／SET key value、單獨的 LIST／HELP／STATUS，以及 GAMMA／SHUTTER／NUC／FFC／SNAPSHOT／RECORD／LIVEVIEW／FIRMWARE 入口均已移除，會回覆 `ok:false`。HELLO、FILE 及 ACK 為上節列出的特殊協定。
 
-- `Pipeline/command/application_command.c/.h` 提供 30 項設定對照、模組與 EXEC 註冊表，以及 Action／Module 解析。
+- `Pipeline/command/application_command.c/.h` 提供 29 項設定對照、模組與 EXEC 註冊表，以及 Action／Module 解析。
 - `Pipeline/command/virtual_com.c` 依解析結果直接呼叫 CFG、runtime、狀態、溫度、RAW、校正與 DFU 功能，不重建或重新解析舊指令字串。
 - PC 使用 API 2 指令，並讀取 HELLO 回覆的裝置能力。Framing v1 定義封包格式。
 

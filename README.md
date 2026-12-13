@@ -173,13 +173,18 @@ Shutter control
 0. Back
 ```
 
-FPS、startup skip 與 runtime skip 可在 `CFG Setting -> Liveview setting` 設定。啟用 `runtime_skip_frames` 後，每成功送入一張影像到 VideoProc，APP 會在下一輪略過指定張數的候選影格。`0` 表示保留所有通過 FPS 取樣的影格，`1` 表示再每兩張取一張。
+在 `CFG Setting -> Liveview setting` 設定 `fps` 和 `startup_skip_frames`。開機或重啟 Liveview 時，SoC 依 `fps` 選擇 ATTO640 模式，VCAP 輸入和 UVC 宣告使用同一幀率。一般預覽逐張處理收到的影格。實際 USB 預覽速度仍取決於影像處理和傳輸。
 
-CFG、UART 與 Virtual COM 的 `fps` 範圍均為 1～60。VCAP 固定以 60 FPS 設定擷取。設定 `fps=30` 並重啟 Liveview 後，APP 依擷取時間戳在 TDC、NUC、FFC 與 AGC 前取樣到約 30 FPS，其餘影格立即歸還 VCAP。設定 `fps=60` 時全速處理，UVC 使用對應的幀率。實際預覽幀率取決於擷取與後段處理速度。
+| CFG | HDAL 模式索引 | Driver 模式 | MCLK (Hz) | PCLK (Hz) |
+|---|---|---|---:|---:|
+| `fps=30` | 0 | `CTL_SEN_MODE_1` | 38,383,838 | 9,595,960 |
+| `fps=60` | 1 | `CTL_SEN_MODE_2` | 76,767,676 | 19,191,919 |
 
-在 Sensor 60 FPS、APP 取樣 30 FPS 的模式下，設定 `runtime_skip_frames=1` 可將處理幀率降到約 15 FPS。若先前以 `3` 達到約 15 FPS，更新後請改成 `1`。在 CFG 選單或 Virtual COM 單獨寫入此項並成功存檔後，APP 從下一張影格採用新值，UVC 仍宣告 30 FPS。
+部署時請同步更新 SDK 的 `code/hdal/ext_devices/sensor/sen_atto640/sen_atto640.c`，重建並載入 `nvt_sen_atto640.ko` 與對應的 APP。舊版單模式驅動不支援這組索引。兩種模式都使用 `0x0040=0x57` 和 GSK `0x167` 初始化。若 CFG 指定 `sensor_gsk`，VCAP 啟動後會再寫入該值。
 
-在 Toolkit 的 Serial Terminal 間隔約 10 秒輸入兩次 `GET liveview performance`，可比較 VCAP、RAW、ISP、JPEG、USB 各階段的幀率。量測時保持 UVC 預覽開啟。詳見 [Liveview 效能量測](docs/liveview_performance.md)。
+舊 CFG 的 `runtime_skip_frames` 會被忽略，重新儲存設定時會移除。`startup_skip_frames` 只在啟動時略過不穩定的影格，預設 30 張，在 30／60 FPS 下約為 1／0.5 秒。
+
+Liveview 先等待感測器穩定 2 秒，再確認 JPEG 緩衝區可用。取不到緩衝區資訊或映射失敗時，啟動會失敗。啟動略幀期間，VCAP 首次取幀失敗後若連續約 2 秒仍取不到影格，系統會停止 Liveview。成功取得並釋放一張後會重新計時，整段略幀時間可以超過 2 秒。
 
 自動 FFC 校正期間，`Shutter open` 與 `Shutter close` 指令會立即被拒絕。
 
@@ -229,7 +234,7 @@ CFG Setting
 
 所有手動調整的持久化參數都集中在這裡。目前應用 CFG 路徑為 `/mnt/userdata/tiffany_thermal.cfg`。各項設定依選單提示即時套用或在 Liveview Restart 後生效。舊版 CFG 中未識別的欄位會略過，下次儲存時只寫入目前支援的項目。所有 on/off 項目都會再要求明確輸入 `0: off` 或 `1: on`，不會直接反轉目前設定。
 
-- `Liveview setting` 提供 FPS、startup skip frames 和 runtime skip frames。
+- `Liveview setting` 提供感測器幀率（30 或 60 FPS）與 startup skip frames。
 - `BPR setting` 提供 BPR 開關與 Bright/Dark 校正門檻。
 - `Shutter / FFC setting` 提供 FFC 開關、週期性 FFC 間隔與關快門等待時間。
 - `NUC setting`：固定兩點 NUC enable；開關會立即套用。
@@ -259,11 +264,11 @@ Liveview 啟動時，若 `/mnt/userdata/` 缺少 CFG，會先從舊的 `/mnt/app
 # Tiffany thermal user settings
 fps=30
 startup_skip_frames=30
-runtime_skip_frames=0
 nuc_correction=1
 bpr_correction=1
 bpr_threshold=15
 ffc_correction=1
+ffc_startup_enable=1
 shutter_interval_sec=60
 shutter_close_wait_ms=200
 tdc_sensor_enable=1
@@ -278,13 +283,13 @@ agc_histogram_p1_p99_enable=0
 
 | Key | 說明 |
 |---|---|
-| `fps` | APP 取樣目標與 UVC 宣告 FPS，預設 `30`。VCAP 固定以 60 FPS 設定擷取 |
+| `fps` | ATTO640 及 UVC 幀率，可設 `30` 或 `60`，預設 `30`，開機或重啟 Liveview 時生效。若裝置上的 CFG 寫入無效幀率，會提示並採用 30 FPS |
 | `startup_skip_frames` | 每次 Liveview Start／Restart 後先跳過的 frame 數，預設 `30` |
-| `runtime_skip_frames` | 每成功送出一張後，再略過幾張通過 FPS 取樣的影格，預設 `0`，單項寫入後於下一張影格套用 |
 | `nuc_correction` | NUC runtime on/off |
 | `bpr_correction` | ISP DPC/BPR runtime on/off |
 | `bpr_threshold` | BPR calibration threshold，單位為 RAW8 DN，預設 `15` |
-| `ffc_correction` | FFC runtime on/off，程式預設為 `1`；啟動後等待第一個 interval 到期才校正 |
+| `ffc_correction` | 是否套用 FFC 補償，預設為 `1` |
+| `ffc_startup_enable` | 啟動略幀結束後是否先校正一次，預設為 `1`。修改後於下次 Liveview Start／Restart 生效 |
 | `shutter_interval_sec` | 週期性 FFC 間隔，單位為秒，預設 `60`。設為 `0` 可關閉週期性 FFC |
 | `shutter_close_wait_ms` | 快門關閉後開始 FFC 前的等待時間，預設 `200` ms |
 | `tdc_sensor_enable` | Sensor 補償開關，預設 `1`，存檔後於背景更新 |
@@ -390,7 +395,7 @@ Liveview 啟動後，UART 選 `5. Run TDC GFX Diagnostic`，或由 Virtual COM �
 表格並列推算值 `Pred RAW` 和從輸出緩衝區實際讀回的 `GFX RAW`，兩者相等且 CPU 檢查一致時顯示 `PASS`。
 Toolkit 的 **Serial Terminal → Sensor & Lens** 也可透過 `GET sensor temperature` 和 `GET lens temperature` 個別讀取溫度。
 
-Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 30 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
+Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 29 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
 
 ## FFC 與黑體／快門 Correction
 
@@ -515,6 +520,7 @@ python tests/test_raw_completion.py
 python tests/test_raw_capture_pipeline.py
 python tests/test_raw_stop_cleanup.py
 python tests/test_pipeline_initialization.py
+python tests/test_atto640_modes.py --sdk <SDK_ROOT>
 python tests/test_thermal_buffers.py
 python tests/test_bpr_reload.py
 python tests/test_pseudo_color.py
@@ -653,7 +659,7 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 - `Pipeline/liveview.c`：在 frame 仍有效時複製 RAW，背景傳送，等待 PC 存檔 ACK。
 - CDC 與 UVC 同時開啟。Liveview Restart 會讓 COM 重新列舉，須在 PC 重新連線。
 
-Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 30 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 Bright/Dark BPR、TDC 操作指引、重載與讀溫。
+Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 29 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 Bright/Dark BPR、TDC 操作指引、重載與讀溫。
 
 Toolkit **File Transfer** 支援原樣上傳 Application CFG 與 ISP CFG，目的地對應上表。韌體校驗完整檔案後替換並保留上一版 `.bak`。收到 Saved 後執行 Liveview Restart 套用。
 

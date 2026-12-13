@@ -143,7 +143,9 @@ static void raw_packet_alignment_test(void)
 }
 const char *app_get_version(void) { return "host-test"; }
 const char *app_config_path(void) { return app_target; }
-int app_config_install_file(const char *path) { return config_file_commit(path,app_target); }
+static int app_install_error;
+int app_config_install_file(const char *path)
+{ return app_install_error ? app_install_error : config_file_commit(path,app_target); }
 void liveview_control_lock(void) {}
 void liveview_control_unlock(void) {}
 static const APP_CONFIG_SETTING setting={"agc_weighted_clip_limit","Test","frame",0,1,1};
@@ -156,18 +158,6 @@ int liveview_tdc_can_load_tables(void) { return 0; }
 int liveview_reload_tdc_tables(void) { return 0; }
 int liveview_tdc_status(char *out, size_t capacity)
 { snprintf(out, capacity, "{\"ok\":true,\"tdc_active\":false}");return 0; }
-static int performance_failed, performance_reads;
-int liveview_format_performance(char *out, size_t capacity)
-{
-    assert(capacity == VCOM_PAYLOAD_MAX);
-    ++performance_reads;
-    if (performance_failed) return -1;
-    int n = snprintf(out, capacity,
-        "{\"ok\":true,\"module\":\"liveview\",\"parameter\":\"performance\","
-        "\"elapsed_ms\":2000,\"captured\":120,\"usb_done\":110,\"jpeg_bytes\":4294967301,"
-        "\"timing_us\":{\"usb\":{\"count\":110,\"total\":330000,\"max\":5400}}}");
-    return n < 0 || (size_t)n >= capacity ? -1 : 0;
-}
 static int tone_read_state;
 const char *liveview_read_tone_curve(LIVEVIEW_TONE_CURVE *out)
 {
@@ -346,8 +336,12 @@ static void upload_table(const char *kind, const unsigned char *table, size_t si
     }
     snprintf(command,sizeof(command),"@1100 FILE END %u\r\n",token);
     rx(command);wait_reply(1100,completed);
-    snprintf(command,sizeof(command),"\"apply\":\"%s\"",apply);
-    assert(strstr(reply,command));
+    if (apply) {
+        snprintf(command,sizeof(command),"\"apply\":\"%s\"",apply);
+        assert(strstr(reply,command));
+    } else {
+        assert(strstr(reply,"\"ok\":false"));
+    }
     assert(!virtual_com_upload_busy());
 }
 static void upload_dpc(void)
@@ -453,18 +447,24 @@ int main(int argc,char **argv)
     rx("@48 GET system status\r\n");wait_reply(48,"\"nuc_phase\":0");
     assert(!virtual_com_upload_busy());
     rx("@65 FILE GET nuc_raw\r\n");wait_reply(65,"UNSUPPORTED_FILE_TYPE");
-    const char *profile="fps=25\n";char command[1024];
+    const char *profile="fps=60\n";char command[1024];
     FILE *old=fopen(app_target,"wb");assert(old);fputs("previous profile",old);fclose(old);
     snprintf(command,sizeof(command),"@20 FILE BEGIN app_cfg %u %u\r\n",(unsigned)strlen(profile),vcom_crc32(0,profile,strlen(profile)));
     rx(command);wait_reply(20,"upload_id");assert(virtual_com_upload_busy());
     unsigned token;assert(sscanf(strstr(reply,"\"upload_id\":"),"\"upload_id\":%u",&token)==1);
     rx("@21 SET weighted_mapping clip_limit 1\r\n");wait_reply(21,"CFG_UPLOAD_BUSY");
     rx("@22 EXEC raw SNAPSHOT all\r\n");wait_reply(22,"CFG_UPLOAD_BUSY");
-    snprintf(command,sizeof(command),"@23 FILE DATA %u 0 6670733d32350a\r\n",token);
+    snprintf(command,sizeof(command),"@23 FILE DATA %u 0 6670733d36300a\r\n",token);
     rx(command);wait_reply(23,"\"received\":7");
     snprintf(command,sizeof(command),"@24 FILE END %u\r\n",token);
     rx(command);wait_reply(24,"cfg_upload");assert(!virtual_com_upload_busy());
     assert(strstr(reply,"\"apply\":\"restart\"") && !dpc_reloads && !nuc_reloads);
+    const unsigned char bad_fps[] = "fps=25\n";
+    app_install_error = APP_CONFIG_INVALID_FPS;
+    upload_table("app_cfg",bad_fps,sizeof(bad_fps)-1,app_target,"CFG_INVALID_FPS",NULL);
+    app_install_error = -1;
+    upload_table("app_cfg",(const unsigned char *)profile,strlen(profile),app_target,"CFG_SAVE_FAILED",NULL);
+    app_install_error = 0;
     old=fopen(app_target,"rb");assert(old);char contents[64]={0};assert(fread(contents,1,sizeof(contents)-1,old)==7);fclose(old);assert(!strcmp(contents,profile));
     snprintf(command,sizeof(command),"@25 FILE BEGIN app_cfg 7 0\r\n");rx(command);wait_reply(25,"upload_id");
     assert(sscanf(strstr(reply,"\"upload_id\":"),"\"upload_id\":%u",&token)==1);
@@ -481,7 +481,7 @@ int main(int argc,char **argv)
     rx("@1104 FILE GET app_cfg\r\n");wait_reply(1104,"\"bytes\":7");
     assert(sscanf(strstr(reply,"\"download_id\":"),"\"download_id\":%u",&token)==1);
     snprintf(command,sizeof(command),"@1105 FILE READ %u 0\r\n",token);
-    rx(command);wait_reply(1105,"\"hex\":\"6670733d32350a\"");
+    rx(command);wait_reply(1105,"\"hex\":\"6670733d36300a\"");
     snprintf(command,sizeof(command),"@1106 FILE DONE %u\r\n",token);
     rx(command);wait_reply(1106,"\"completed\":\"file_download\"");
     assert(!virtual_com_upload_busy());

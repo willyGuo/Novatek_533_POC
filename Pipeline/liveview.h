@@ -4,7 +4,13 @@
 #include <stdint.h>
 #include "../Correction/TDC/tdc_diagnostic.h"
 
+#define LIVEVIEW_MIN_UVC_FPS 30U
 #define LIVEVIEW_MAX_UVC_FPS 60U
+
+static inline int liveview_fps_supported(long fps)
+{
+	return fps == LIVEVIEW_MIN_UVC_FPS || fps == LIVEVIEW_MAX_UVC_FPS;
+}
 
 void liveview_control_lock(void);
 void liveview_control_unlock(void);
@@ -29,7 +35,6 @@ void liveview_remote_record_stop(void);
 int liveview_remote_capture_busy(void);
 int liveview_remote_status(char *out,size_t capacity);
 /* Read-only counters since the current pipeline start. */
-int liveview_format_performance(char *buffer, size_t size);
 /* SDK parameter readback, serialized with live frame curve updates and Stop. */
 typedef struct {
     uint32_t pipeline_id;
@@ -89,8 +94,6 @@ int liveview_set_fps(unsigned int fps);
 unsigned int liveview_get_fps(void);
 void liveview_set_startup_skip_frames(unsigned int frame_count);
 unsigned int liveview_get_startup_skip_frames(void);
-void liveview_set_runtime_skip_frames(unsigned int frame_count);
-unsigned int liveview_get_runtime_skip_frames(void);
 void liveview_set_shutter_close_wait_ms(unsigned int wait_ms);
 unsigned int liveview_get_shutter_close_wait_ms(void);
 int liveview_menu_run(void);

@@ -400,12 +400,12 @@ int main(void) {
     pthread_mutex_unlock(&read_lock);
     UINT64 next = time_ms;
     do {
-        liveview_update_temperature_tables_if_needed(&next);
+        liveview_update_temperature_tables_locked(&next);
     } while (next == time_ms);
     assert(next == time_ms + 60000);
     pthread_mutex_lock(&read_lock);
     while (!lens_read_started) pthread_cond_wait(&read_cond, &read_lock);
-    liveview_update_temperature_tables_if_needed(&next);
+    liveview_update_temperature_tables_locked(&next);
     assert(g_tdc_generation==epoch && g_tdc_active_bank==active_bank && plus[0]==2 && minus[1]==4);
     assert_gfx_correction(active_bank, TDC_OP_SUBTRACT | TDC_OP_ADD, 1998, 2004);
     hold_lens_read = 0;
@@ -415,10 +415,10 @@ int main(void) {
     assert(g_tdc_generation==epoch && g_tdc_active_bank==active_bank && plus[0]==2 && minus[1]==4);
     g_manual_calibration_active = 1;
     time_ms += 1000;
-    liveview_update_temperature_tables_if_needed(&next);
+    liveview_update_temperature_tables_locked(&next);
     assert(next == time_ms + 60000 && g_tdc_generation == epoch && g_tdc_active_bank == active_bank);
     g_manual_calibration_active = 0;
-    liveview_update_temperature_tables_if_needed(&next);
+    liveview_update_temperature_tables_locked(&next);
     assert(g_tdc_generation==epoch+1 && g_tdc_active_bank!=active_bank && plus[0]==4 && minus[1]==8);
     assert_gfx_correction(1U - active_bank, TDC_OP_SUBTRACT | TDC_OP_ADD, 1996, 2008);
     puts("PASS: blocked temperature read leaves the active table available and only RAW polling swaps the completed bank");
@@ -565,18 +565,18 @@ int main(void) {
     tdc_set_parameters(0, 0, 265, 280);
     assert(tdc_update_needed()); /* Commit the disable before dropping out of polling. */
     UINT64 next_update = time_ms + 60000;
-    liveview_update_temperature_tables_if_needed(&next_update);
+    liveview_update_temperature_tables_locked(&next_update);
     assert(!tdc_is_active() && !tdc_update_needed());
     assert(sensor_reads == prior_sensor_reads && lens_reads == prior_lens_reads);
     unsigned prior_clock_reads = scheduler_clock_reads;
     pthread_mutex_lock(&g_manual_calibration_lock);
-    liveview_update_temperature_tables_if_needed(&next_update);
+    liveview_update_temperature_tables_locked(&next_update);
     pthread_mutex_unlock(&g_manual_calibration_lock);
     assert(scheduler_clock_reads == prior_clock_reads && next_update == time_ms + 60000);
 
     tdc_set_parameters(0, 0, 266, 280);
     assert(tdc_update_needed()); /* Metadata edits must still be consumed in bypass. */
-    liveview_update_temperature_tables_if_needed(&next_update);
+    liveview_update_temperature_tables_locked(&next_update);
     assert(!tdc_update_needed() && !tdc_is_active());
     assert(!tdc_get_reference_temperatures(&sensor_reference, &lens_reference));
     assert(sensor_reference == 26.6f && lens_reference == 28.0f);
@@ -592,10 +592,10 @@ int main(void) {
     tdc_set_parameters(0, 1, 265, 280);
     assert(tdc_update_needed());
     next_update = time_ms + 1U;
-    liveview_update_temperature_tables_if_needed(&next_update);
+    liveview_update_temperature_tables_locked(&next_update);
     assert(next_update == time_ms + 60000);
     wait_for_job(1);
-    liveview_update_temperature_tables_if_needed(&next_update);
+    liveview_update_temperature_tables_locked(&next_update);
     assert(tdc_active_components() == TDC_COMPONENT_LENS && plus[0] == 21);
     puts("PASS: idle disabled TDC skips the clock and correction lock, while edits and re-enable resume polling");
 
@@ -621,7 +621,7 @@ def main():
     retry_interval = next(line for line in source.splitlines() if line.startswith('#define TDC_SETTINGS_RETRY_MS'))
     lifecycle = source[source.index('HD_RESULT init_thermal_TDC_mem'):a]
     liveview = (ROOT / "Pipeline/liveview.c").read_text(encoding="utf-8")
-    start = liveview.index("static void liveview_update_temperature_tables_if_needed")
+    start = liveview.index("static void liveview_update_temperature_tables_locked")
     scheduler = liveview[start:liveview.index("/* Call under g_manual_calibration_lock", start)]
     start = liveview.index("int liveview_tdc_status(")
     status = ("static void liveview_control_lock(void) {}\nstatic void liveview_control_unlock(void) {}\n"

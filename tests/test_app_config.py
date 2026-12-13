@@ -28,8 +28,6 @@ static unsigned host_fps;
 static int host_tdc_sensor_reference_temperature_tenths;
 static int host_tdc_lens_reference_temperature_tenths;
 static int host_tdc_sensor_enable, host_tdc_lens_enable;
-static unsigned host_runtime_skip_frames;
-static unsigned host_runtime_skip_updates;
 static int host_rename(const char *a, const char *b) {
     if (fail_rename) { fail_rename=0; errno=EIO; return -1; }
 #ifdef _WIN32
@@ -59,13 +57,19 @@ int liveview_write_gsk(uint16_t value) {
     host_gsk=value;
     return 0;
 }
-void liveview_set_runtime_skip_frames(unsigned frames) {
-    host_runtime_skip_frames=frames;
-    ++host_runtime_skip_updates;
-}
 unsigned liveview_get_fps(void) { return host_fps; }
+int liveview_set_fps(unsigned fps) { ++host_apply_calls; host_fps=fps; return 0; }
+void liveview_set_mirror(int enabled) { (void)enabled; }
+void liveview_set_startup_skip_frames(unsigned frames) { (void)frames; }
+void liveview_set_shutter_close_wait_ms(unsigned wait) { (void)wait; }
+int pseudo_set_mode(int mode) { (void)mode; return 0; }
+void nuc_set_enabled(int enabled) { (void)enabled; }
+void bpr_set_threshold(unsigned threshold) { (void)threshold; }
+int bpr_set_enabled(int enabled) { (void)enabled; return 0; }
+void ffc_set_shutter_interval_sec(UINT32 interval) { (void)interval; }
+void ffc_set_enabled(int enabled) { (void)enabled; }
+void tdc_set_interval_sec(UINT32 interval) { (void)interval; }
 unsigned liveview_get_startup_skip_frames(void) { return 0; }
-unsigned liveview_get_runtime_skip_frames(void) { return host_runtime_skip_frames; }
 static unsigned shutter_interval, shutter_wait;
 void ffc_set_startup_enabled(int enabled) { startup_requested=enabled; }
 int liveview_set_ffc_enabled(int enabled) { ffc_requested=enabled; return enabled ? 2 : 0; }
@@ -93,23 +97,23 @@ int main(void) {
     assert(app_config_startup_gsk()==-1);
     assert(g_app_config.histogram_p1_p99.temporal_previous_percent==90);
     assert(remove(APP_CONFIG_PATH)==0);
-    const char legacy_profile[]="\xef\xbb\xbf" "fps=27\r\nsensor_fps=60\r\n";
+    const char legacy_profile[]="\xef\xbb\xbf" "fps=30\r\nsensor_fps=60\r\n";
     FILE *legacy=fopen(APP_CONFIG_LEGACY_PATH,"wb");assert(legacy);
     assert(fwrite(legacy_profile,1,sizeof(legacy_profile)-1,legacy)==sizeof(legacy_profile)-1);
     assert(!fclose(legacy));
-    assert(app_config_load()==0 && g_app_config.fps==27);
+    assert(app_config_load()==0 && g_app_config.fps==30);
     char migrated_profile[sizeof(legacy_profile)];
     FILE *migrated=fopen(APP_CONFIG_PATH,"rb");assert(migrated);
     assert(fread(migrated_profile,1,sizeof(migrated_profile),migrated)==sizeof(legacy_profile)-1);
     fclose(migrated);
     assert(!memcmp(migrated_profile,legacy_profile,sizeof(legacy_profile)-1));
     assert(app_config_startup_gsk()==-1);
-    load_profile("fps=27\nsensor_gsk=0x016d\n");
+    load_profile("fps=30\nsensor_gsk=0x016d\n");
     assert(app_config_startup_gsk()==0x016D);
-    assert(app_config_set_remote("fps","28")==0);
+    assert(app_config_set_remote("fps","60")==0);
     assert(app_config_load()==0 && app_config_startup_gsk()==0x016D);
     assert(app_config_set_sensor_gsk(0x02AB)==NULL && host_gsk==0x02AB);
-    assert(app_config_load()==0 && app_config_startup_gsk()==0x02AB && host_fps==28);
+    assert(app_config_load()==0 && app_config_startup_gsk()==0x02AB && host_fps==60);
     host_gsk=0x0123;
     fail_rename=1;
     assert(!strcmp(app_config_set_sensor_gsk(0), "SENSOR_GSK_CFG_SAVE_FAILED"));
@@ -130,10 +134,10 @@ int main(void) {
     load_profile("sensor_gsk=0x016D\n");
     assert(app_config_startup_gsk()==0x016D);
     assert(host_tdc_sensor_enable && host_tdc_lens_enable);
-    load_profile("fps=27\ntdc_correction=0\n");
+    load_profile("fps=30\ntdc_correction=0\n");
     assert(app_config_startup_gsk()==-1);
     assert(!host_tdc_sensor_enable && !host_tdc_lens_enable);
-    load_profile("fps=27\ntdc_sensor_enable=1\ntdc_correction=0\n");
+    load_profile("fps=30\ntdc_sensor_enable=1\ntdc_correction=0\n");
     assert(host_tdc_sensor_enable && !host_tdc_lens_enable);
     fail_rename=1;
     assert(app_config_set_remote("tdc_sensor_enable","0")<0 && host_tdc_sensor_enable);
@@ -147,11 +151,11 @@ int main(void) {
     const char *lens_reference_key="tdc_lens_reference_temperature_c";
     char reference_value[32];
     assert(host_tdc_sensor_reference_temperature_tenths==250 && host_tdc_lens_reference_temperature_tenths==250);
-    load_profile("fps=27\ntdc_reference_temperature_c=27.5\n");
+    load_profile("fps=30\ntdc_reference_temperature_c=27.5\n");
     assert(host_tdc_sensor_reference_temperature_tenths==275 && host_tdc_lens_reference_temperature_tenths==275);
-    load_profile("fps=27\ntdc_sensor_reference_temperature_c=28.5\ntdc_reference_temperature_c=27.5\n");
+    load_profile("fps=30\ntdc_sensor_reference_temperature_c=28.5\ntdc_reference_temperature_c=27.5\n");
     assert(host_tdc_sensor_reference_temperature_tenths==285 && host_tdc_lens_reference_temperature_tenths==275);
-    load_profile("fps=27\ntdc_reference_temperature_c=27.5\ntdc_lens_reference_temperature_c=30.5\n");
+    load_profile("fps=30\ntdc_reference_temperature_c=27.5\ntdc_lens_reference_temperature_c=30.5\n");
     assert(host_tdc_sensor_reference_temperature_tenths==275 && host_tdc_lens_reference_temperature_tenths==305);
     fail_rename=1;
     assert(app_config_set_remote(sensor_reference_key,"-10.5")<0);
@@ -177,7 +181,7 @@ int main(void) {
         assert(!strstr(reference_line, "tdc_correction="));
     }
     fclose(references);
-    load_profile("fps=27\n");
+    load_profile("fps=30\n");
     assert(host_tdc_sensor_reference_temperature_tenths==250 && host_tdc_lens_reference_temperature_tenths==250);
     puts("PASS: successful TDC saves request an immediate update and persist, with legacy and default fallback");
     assert(app_config_set_remote("fps","30")==0);
@@ -193,36 +197,31 @@ int main(void) {
     assert(g_app_config.fps==30 && host_fps==30);
     assert(app_config_update_int("fps",61)<0 && g_app_config.fps==30);
     assert(app_config_liveview_menu_run()<0 && g_app_config.fps==30);
+    assert(app_config_liveview_menu_run()<0 && g_app_config.fps==30);
     assert(app_config_liveview_menu_run()==0 && g_app_config.fps==60 && host_fps==30);
     assert(app_config_load()==0 && host_fps==60);
-    load_profile("fps=1\n");
-    assert(g_app_config.fps==1 && host_fps==1);
-    load_profile("fps=30\n");
-    puts("PASS: CFG load, direct update and UART menu reject 61 FPS and preserve valid restart settings");
-    const unsigned runtime_skips[] = {1, 3, 0};
-    int before_skip_apply = host_apply_calls;
-    unsigned before_skip_updates = host_runtime_skip_updates;
-    assert(host_runtime_skip_frames==0);
-    for (size_t i=0; i<sizeof(runtime_skips)/sizeof(runtime_skips[0]); ++i) {
-        char setting[16];
-        snprintf(setting,sizeof(setting),"%u",runtime_skips[i]);
-        assert(app_config_set_remote("runtime_skip_frames",setting)==0);
-        assert(host_runtime_skip_frames==runtime_skips[i] && host_apply_calls==before_skip_apply);
-        assert(host_runtime_skip_updates==before_skip_updates+i+1);
-        assert(app_config_get_int("runtime_skip_frames",&value)==0 && value==(int)runtime_skips[i]);
-    }
-    before_skip_updates = host_runtime_skip_updates;
-    fail_rename=1;
+    assert(app_config_set_remote("fps","45")<0 && g_app_config.fps==60 && host_fps==60);
+    load_profile("fps=45\n");
+    assert(g_app_config.fps==30 && host_fps==30);
+    load_profile("fps=60\n");
+    load_profile("fps=bad\n");
+    assert(g_app_config.fps==30 && host_fps==30);
+    load_profile("fps=30\nruntime_skip_frames=3\n");
+    assert(g_app_config.fps==30 && host_fps==30);
+    puts("PASS: CFG, direct update and UART menu enforce the two sensor rates and restart semantics");
     assert(app_config_set_remote("runtime_skip_frames","2")<0);
-    assert(app_config_get_int("runtime_skip_frames",&value)==0 && value==0);
-    assert(host_runtime_skip_frames==0 && host_runtime_skip_updates==before_skip_updates);
-    assert(host_apply_calls==before_skip_apply && access(APP_CONFIG_TEMP_PATH,F_OK)!=0);
+    assert(app_config_get_int("runtime_skip_frames",&value)<0);
     assert(app_config_set_remote("sensor_fps","60")<0);
     assert(app_config_get_int("sensor_fps", &value)<0);
     load_profile("fps=30\nsensor_fps=0\n");
     assert(host_fps==30);
     assert(app_config_get_int("ffc_startup_enable", &value)==0 && value==1);
-    assert(app_config_update_int("ffc_startup_enable",0)==0 && !startup_requested);
+    assert(startup_requested);
+    assert(app_config_update_int("ffc_startup_enable",0)==0 && startup_requested);
+    assert(app_config_get_int("ffc_startup_enable", &value)==0 && value==0);
+    assert(app_config_load()==0 && !startup_requested);
+    assert(app_config_set_remote("ffc_startup_enable","1")==0 && !startup_requested);
+    assert(app_config_load()==0 && startup_requested);
     assert(app_config_update_int("shutter_interval_sec",0)==0 && shutter_interval==0);
     assert(app_config_update_int("shutter_close_wait_ms",321)==0 && shutter_wait==321);
     assert(app_config_update_int("ffc_correction",1)==0 && ffc_requested==1);
@@ -281,8 +280,8 @@ int main(void) {
     assert(app_config_load()==0);
     assert(!memcmp(&old_histogram,&g_app_config.histogram_p1_p99,sizeof(old_histogram)));
     char value_text[48];
-    assert(app_config_setting_count()==30);
-    const APP_CONFIG_SETTING *fps_setting=NULL, *runtime_skip_setting=NULL;
+    assert(app_config_setting_count()==29);
+    const APP_CONFIG_SETTING *fps_setting=NULL;
     unsigned required_settings=0;
     for (size_t i=0; i<app_config_setting_count(); ++i) {
         const APP_CONFIG_SETTING *setting=app_config_setting(i);
@@ -291,11 +290,10 @@ int main(void) {
         if (!strcmp(setting->key,"bpr_correction")) required_settings|=1;
         if (!strcmp(setting->key,"bpr_threshold")) required_settings|=2;
         if (!strcmp(setting->key,"fps")) fps_setting=setting;
-        if (!strcmp(setting->key,"runtime_skip_frames")) runtime_skip_setting=setting;
+        assert(strcmp(setting->key,"runtime_skip_frames"));
     }
     assert(fps_setting && !strcmp(fps_setting->apply,"restart"));
-    assert(fps_setting->minimum==1 && fps_setting->maximum==LIVEVIEW_MAX_UVC_FPS);
-    assert(runtime_skip_setting && !strcmp(runtime_skip_setting->apply,"frame"));
+    assert(fps_setting->minimum==30 && fps_setting->maximum==60 && fps_setting->step==30);
     assert(required_settings==3);
     assert(app_config_set_remote("runtime_bpr_enable","1")<0);
     assert(app_config_set_remote("runtime_bpr_threshold","15")<0);
@@ -337,7 +335,7 @@ int main(void) {
     assert(app_config_load()==0);
     assert(g_app_config.weighted.clip_tenths==25);
     assert(g_app_config.weighted.lut_apply_mode==AGC_WEIGHTED_APPLY_ISP_TONE);
-    /* Import a partial legacy CFG verbatim; the normal startup loader owns parsing. */
+    /* Reject invalid FPS before replacing the original or its backup. */
     assert(app_config_save()==0);
     char old_file[16384],current_file[16384];
     FILE *original=fopen(APP_CONFIG_PATH,"rb");assert(original);
@@ -348,40 +346,57 @@ int main(void) {
     assert(!strstr(old_file,"agc_weighted_fast_optimize_"));
     assert(!strstr(old_file,"agc_weighted_band_"));
     assert(!strstr(old_file,"_lut_update_interval_frames="));
-    const char profile[]="\xef\xbb\xbf" "fps=25\r\nruntime_skip_frames=2\r\noutput_mode=1\r\n# old profile\r\nunknown_setting=1\r\n";
+    const char profile[]="\xef\xbb\xbf" "fps=60\r\nruntime_skip_frames=2\r\noutput_mode=1\r\n# old profile\r\nunknown_setting=1\r\n";
     char staged[512];snprintf(staged,sizeof(staged),"%s/import.cfg",APP_CONFIG_DIR);
+    int before_apply=host_apply_calls;
+    assert(app_config_install_file(staged)==-1);
+    const char *invalid_profiles[]={"\xef\xbb\xbf" " fps = 45\r\n", "fps=\n", "fps=bad\n",
+                                    "fps=30\nfps=61\n", "fps=0\nfps=60\n", "fps=60.0"};
+    for (size_t i=0;i<sizeof(invalid_profiles)/sizeof(invalid_profiles[0]);++i) {
+        FILE *invalid=fopen(staged,"wb");assert(invalid);
+        assert(fputs(invalid_profiles[i],invalid)!=EOF && !fclose(invalid));
+        assert(app_config_install_file(staged)==APP_CONFIG_INVALID_FPS);
+        assert(!g_app_config_uploaded && g_app_config.fps==30 && host_apply_calls==before_apply);
+        original=fopen(APP_CONFIG_PATH,"rb");assert(original);
+        size_t unchanged=fread(current_file,1,sizeof(current_file),original);fclose(original);
+        assert(unchanged==old_size && !memcmp(current_file,old_file,old_size));
+    }
     FILE *incoming=fopen(staged,"wb");assert(incoming);
     fwrite(profile,1,sizeof(profile)-1,incoming);fclose(incoming);
-    int before_apply=host_apply_calls;
-    before_skip_updates=host_runtime_skip_updates;
     assert(app_config_install_file(staged)==0 && g_app_config.fps==30 && host_apply_calls==before_apply);
     unsigned before_gsk_writes=host_gsk_writes;
     assert(!strcmp(app_config_set_sensor_gsk(0x016D), "SENSOR_GSK_CFG_RESTART_REQUIRED"));
     assert(host_gsk_writes==before_gsk_writes);
-    assert(host_runtime_skip_frames==0 && host_runtime_skip_updates==before_skip_updates);
     assert(access(staged,F_OK)!=0);
     char backup[512];snprintf(backup,sizeof(backup),"%s.bak",APP_CONFIG_PATH);
     original=fopen(backup,"rb");assert(original);
     size_t backup_size=fread(current_file,1,sizeof(current_file),original);fclose(original);
     assert(backup_size==old_size && !memcmp(current_file,old_file,old_size));
-    assert(app_config_save()<0 && app_config_set_remote("fps","21")<0 && g_app_config.fps==30);
+    assert(app_config_save()<0 && app_config_set_remote("fps","30")<0 && g_app_config.fps==30);
     assert(app_config_set_remote("runtime_skip_frames","1")<0);
-    assert(host_runtime_skip_frames==0 && host_runtime_skip_updates==before_skip_updates);
     original=fopen(APP_CONFIG_PATH,"rb");assert(original);
     size_t new_size=fread(current_file,1,sizeof(current_file),original);fclose(original);
     assert(new_size==sizeof(profile)-1 && !memcmp(current_file,profile,new_size));
-    assert(app_config_load()==0 && g_app_config.fps==25 && host_apply_calls==before_apply+1);
-    assert(host_runtime_skip_frames==2 && host_runtime_skip_updates==before_skip_updates+1);
-    assert(app_config_set_remote("fps","21")==0 && g_app_config.fps==21);
+    assert(app_config_load()==0 && g_app_config.fps==60 && host_apply_calls==before_apply+1);
+    assert(app_config_get_int("runtime_skip_frames",&value)<0);
+    assert(app_config_set_remote("fps","30")==0 && g_app_config.fps==30);
     original=fopen(APP_CONFIG_PATH,"rb");assert(original);
     new_size=fread(current_file,1,sizeof(current_file)-1,original);fclose(original);current_file[new_size]=0;
-    assert(strstr(current_file,"fps=21") && !strstr(current_file,"output_mode="));
+    assert(strstr(current_file,"fps=30") && !strstr(current_file,"output_mode="));
+    assert(!strstr(current_file,"runtime_skip_frames="));
+    incoming=fopen(staged,"wb");assert(incoming);
+    assert(fputs("# fps=45\nunknown=1\nruntime_skip_frames=5\n",incoming)!=EOF && !fclose(incoming));
+    assert(app_config_install_file(staged)==0 && app_config_load()==0 && host_fps==30);
+    /* A cold start and a restart from 60 FPS must agree on a hand-edited invalid file. */
+    memset(&g_app_config,0,sizeof(g_app_config));
+    host_fps=0;
+    load_profile("fps=45\n");
+    assert(g_app_config.fps==30 && host_fps==30);
     puts("PASS: application CFG migrates once, remote SET replaces values, and restart prefers new path");
     puts("PASS: whole-file CFG upload, byte-exact backup, protection until restart and normal CFG loading");
-    puts("PASS: 30 persistent Virtual COM settings, retired keys ignored on load and omitted on save");
+    puts("PASS: 29 persistent Virtual COM settings, retired keys ignored on load and omitted on save");
     puts("PASS: legacy sensor_fps loads safely, is omitted on save and is unavailable for GET or SET");
-    puts("PASS: runtime skip SET applies only after save; full CFG uploads and FPS still require reload");
-    puts("PASS: startup/interval/wait/FFC immediate CFG controls and Histogram cross-field bounds");
+    puts("PASS: startup FFC deferred, interval/wait/FFC immediate and Histogram cross-field bounds");
     puts("PASS: previous RAW filter keys ignored, Histogram smoothing preserved across save and reload");
 }
 '''
@@ -409,20 +424,10 @@ def main():
         b = source.index('static APP_CONFIG_VALUES cfg_snapshot(', a)
         source = source[:a] + '''static void cfg_initialize_from_runtime(void) {
             if (g_app_config.initialized) return;
+            g_app_config.fps=30;
             agc_weighted_get_params(&g_app_config.weighted);
             agc_histogram_p1_p99_get_params(&g_app_config.histogram_p1_p99);
             g_app_config.initialized=1;
-        }
-        ''' + source[b:]
-        a = source.index('static int cfg_apply_runtime(')
-        b = source.index('static int app_config_load_impl(', a)
-        source = source[:a] + '''static int cfg_apply_runtime(const APP_CONFIG_VALUES *c) {
-            ++host_apply_calls;
-            host_fps=c->fps;
-            cfg_apply_tdc_parameters(c);
-            liveview_set_runtime_skip_frames(c->runtime_skip_frames);
-            if (agc_histogram_p1_p99_set_params(&c->histogram_p1_p99)) return -1;
-            return agc_weighted_set_params(&c->weighted);
         }
         ''' + source[b:]
         # Exercise the actual Liveview UART menu and input parser.
@@ -449,8 +454,8 @@ def main():
                         str(ROOT / "Config/config_file.c"),
                         str(ROOT / "Enhancement/AGC/agc_mode.c"), "-pthread", "-lm", "-o", str(exe)],
                        env=env, check=True)
-        # FPS 61 and Back, then FPS 60 and Back.
-        subprocess.run([str(exe)], input=b"1\n61\n0\n1\n60\n0\n", env=env, check=True)
+        # Reject 61 and 45 before selecting 60.
+        subprocess.run([str(exe)], input=b"1\n61\n0\n1\n45\n0\n1\n60\n0\n", env=env, check=True)
 
 
 if __name__ == "__main__":

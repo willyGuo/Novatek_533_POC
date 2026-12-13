@@ -719,7 +719,7 @@ static int app_list_settings(const char *module,char *out,size_t capacity)
 }
 static const char *const app_read_commands[] = {
     "GET system status", "GET liveview status", "GET nuc status", "GET tdc status", "GET ffc status", "GET raw status",
-    "GET tdc diagnostic", "GET liveview performance", "GET liveview tone_curve",
+    "GET tdc diagnostic", "GET liveview tone_curve",
     "GET gamma enable", "SET gamma enable <value>", "GET shutter state", "SET shutter state <value>",
     "GET sensor temperature", "GET lens temperature",
     "GET sensor gsk", "SET sensor gsk <0x0000-0x03FF>"
@@ -865,7 +865,7 @@ static void execute(char *line)
         return;
     }
     if (cmd.kind==VCOM_APP_EXECUTE) { execute_operation(id,&cmd);return; }
-    int readonly=cmd.kind==VCOM_APP_CFG_GET || cmd.kind==VCOM_APP_STATUS || cmd.kind==VCOM_APP_PERFORMANCE ||
+    int readonly=cmd.kind==VCOM_APP_CFG_GET || cmd.kind==VCOM_APP_STATUS ||
         cmd.kind==VCOM_APP_TONE_CURVE || cmd.kind==VCOM_APP_TDC_DIAGNOSTIC || cmd.kind==VCOM_APP_GAMMA_GET ||
         cmd.kind==VCOM_APP_SHUTTER_GET || cmd.kind==VCOM_APP_GSK_GET ||
         cmd.kind==VCOM_APP_LIST_MODULES || cmd.kind==VCOM_APP_LIST_COMMANDS || cmd.kind==VCOM_APP_LIST_SETTINGS;
@@ -929,12 +929,6 @@ runtime_reply:
     }
     case VCOM_APP_STATUS:
         if (app_status_json(cmd.module,json,sizeof(json))) { error_response(id,"STATUS_FAILED");return; }break;
-    case VCOM_APP_PERFORMANCE:
-        if (liveview_format_performance(json, sizeof(json))) {
-            error_response(id, "PERFORMANCE_RESPONSE_FAILED");
-            return;
-        }
-        break;
     case VCOM_APP_TDC_DIAGNOSTIC: {
         const char *error = app_tdc_diagnostic_json(json, sizeof(json));
         if (error) { error_response(id, error);return; }

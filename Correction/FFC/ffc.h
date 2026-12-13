@@ -9,7 +9,6 @@ typedef struct {
     int table_ready;
     UINT32 table_generation;
     int has_b_plus;
-    int reused_combined; /* One fewer GFX trigger on this frame. */
 } FFC_FRAME_STATE;
 
 int ffc_menu_run(void);
@@ -22,12 +21,12 @@ int ffc_refresh_is_required(void);
 /* Synchronize upstream correction and shading input, then return a state snapshot. */
 FFC_FRAME_STATE ffc_prepare_live_frame(int nuc_enabled, int tdc_enabled,
     UINT32 nuc_generation, UINT32 tdc_generation, UINT32 calibration_generation);
-FFC_FRAME_STATE ffc_get_frame_state(void);
 void ffc_bind_shading_callback(FFC_TEST_CB calibrate);
 void ffc_set_shading_enabled(int enabled);
 int ffc_is_shading_enabled(void);
 int ffc_shading_is_active(void);
-void ffc_set_shading_input_mode(int nuc_enabled, int tdc_enabled);
+/* Update shading and snapshot the table without publishing an upstream change. */
+FFC_FRAME_STATE ffc_set_shading_input_mode(int nuc_enabled, int tdc_enabled);
 int ffc_shading_calibrate(const UINT16 *open_raw, const UINT16 *shutter_raw, int tdc_enabled);
 void ffc_bind_test_callback(FFC_TEST_CB run_test);
 void ffc_bind_runtime(UINTPTR b_plus_va, UINTPTR b_minus_va, UINT32 table_size);

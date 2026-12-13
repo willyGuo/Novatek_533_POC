@@ -13,7 +13,8 @@ int app_config_get_text(const char *key,char *out,size_t capacity);
 int app_config_update_text(const char *key,const char *value);
 int app_config_set_remote(const char *key,const char *value);
 const char *app_config_path(void);
-/* Replace the staged file verbatim and defer loading to Liveview startup. */
+#define APP_CONFIG_INVALID_FPS (-2)
+/* Reject invalid fps before replacing the CFG. Apply saved values at startup. */
 int app_config_install_file(const char *temporary);
 int app_config_load(void);
 int app_config_save(void);

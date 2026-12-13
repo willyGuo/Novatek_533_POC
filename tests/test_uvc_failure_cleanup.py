@@ -53,10 +53,10 @@ static pthread_cond_t g_uvc_jpeg_cond = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t mock_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mock_cond = PTHREAD_COND_INITIALIZER;
 static unsigned char encoded[64], transfer[UVC_TRANSFER_BUFFER_COUNT][64];
-static int wait_fail, release_fail, map_fail, unmap_fail, enc_close_fail, free_fail;
+static int wait_fail, release_fail, get_fail, map_fail, unmap_fail, enc_close_fail, free_fail;
 static int cdc_stop_fail, thread_create_fail, thread_create_calls;
 static int enc_stop_fail, cache_fail;
-static unsigned encoder_stops;
+static unsigned encoder_stops, map_calls, unmap_calls;
 static unsigned cdc_stopped, cdc_freed, usb_closed, release_calls, free_calls;
 static unsigned supplied, pulled, released, usb_started, usb_completed, usb_permits;
 static UINT64 usb_timestamps[4];
@@ -84,9 +84,9 @@ static void fresh(UVC_OUTPUT *o)
         o->transfer[i].pa=o->transfer[i].va=(uintptr_t)transfer[i];
     o->host_streaming=1; o->host_session=1;
     g_uvc_output=o;
-    wait_fail=release_fail=map_fail=unmap_fail=enc_close_fail=free_fail=0;
+    wait_fail=release_fail=get_fail=map_fail=unmap_fail=enc_close_fail=free_fail=0;
     cdc_stop_fail=thread_create_fail=thread_create_calls=0;
-    enc_stop_fail=cache_fail=0; encoder_stops=0;
+    enc_stop_fail=cache_fail=0; encoder_stops=map_calls=unmap_calls=0;
     cdc_stopped=cdc_freed=usb_closed=release_calls=free_calls=0;
     supplied=pulled=released=usb_started=usb_completed=usb_permits=0;
 }
@@ -159,16 +159,23 @@ static int UVAC_WaitStrmDone(int stream)
 }
 static int hd_videoenc_get(int path, int key, HD_VIDEOENC_BUFINFO *b)
 {
-    assert(path && key==HD_VIDEOENC_PARAM_BUFINFO);
+    assert(path && key==HD_VIDEOENC_PARAM_BUFINFO && g_uvc_output->encoder_started);
+    if (get_fail) return -13;
     b->buf_info.phy_addr=(uintptr_t)encoded;
     b->buf_info.buf_size=sizeof(encoded);
     return HD_OK;
 }
 static void *hd_common_mem_mmap(int type, uintptr_t pa, unsigned size)
-{ assert(type && size==sizeof(encoded)); return map_fail ? NULL : (void *)pa; }
+{
+    assert(type && pa==(uintptr_t)encoded && size==sizeof(encoded));
+    ++map_calls;
+    if (map_fail==2) return (void *)(uintptr_t)-1;
+    return map_fail ? NULL : (void *)pa;
+}
 static int hd_common_mem_munmap(void *p, unsigned size)
 {
     assert(p==encoded && size==sizeof(encoded));
+    ++unmap_calls;
     if (unmap_fail) { --unmap_fail; return -5; } return HD_OK;
 }
 static int hd_videoenc_pull_out_buf(int path, HD_VIDEOENC_BS *b, int timeout)
@@ -282,10 +289,6 @@ static void test_jpeg_copy_runs(void)
     }};
     for (unsigned i = 0; i < sizeof(encoded); ++i) encoded[i] = (unsigned char)i;
     record_copy_sync = 1;
-    assert(uvc_uncopied_jpeg_size(&bs)==24);
-    bs.pack_num=5;
-    assert(!uvc_uncopied_jpeg_size(&bs));
-    bs.pack_num=4;
     assert(uvc_copy_mjpeg(&slot, 24, &buffer, (uintptr_t)encoded, &bs) == HD_OK);
     assert(copy_sync_calls == 2 && copy_sync_addresses[0] == encoded + 48 && copy_sync_sizes[0] == 16);
     assert(copy_sync_addresses[1] == encoded && copy_sync_sizes[1] == 8);
@@ -356,10 +359,6 @@ int main(void)
 
     fresh(&o); wait_fail=1; cdc_stop_fail=1;
     assert(uvc_output_start(&o)==HD_OK); supply(1); wait_stop_requested(&o);
-    UVC_OUTPUT_STATS stats;
-    uvc_output_get_stats(&o,&stats);
-    assert(stats.usb_queued==1 && !stats.usb_done && stats.usb_errors==1);
-    assert(!stats.usb_us && !stats.usb_max_us && !stats.queue_full);
     assert(uvc_output_close(&o)!=HD_OK && !usb_closed && !free_calls);
     assert(o.uvac_frame_pending && o.transfer[0].va && o.transfer[1].va);
     assert(uvc_output_close(&o)==HD_OK && usb_closed==1 && cdc_freed==1 && free_calls==3);
@@ -382,13 +381,34 @@ int main(void)
     assert(uvc_output_close(&o)==-6 && o.transfer[0].va && !o.enc_path);
     assert(uvc_output_close(&o)==HD_OK && free_calls==4);
 
-    fresh(&o); map_fail=1;
-    assert(uvc_output_start(&o)==HD_OK); wait_stop_requested(&o);
-    assert(uvc_output_close(&o)==HD_OK && !pulled);
-    fresh(&o); thread_create_fail=2;
-    assert(uvc_output_start(&o)!=HD_OK);
-    assert(!o.usb_thread_started && !o.encoder_thread_started && !o.encoder_started && !free_calls);
+    fresh(&o); get_fail=1;
+    assert(uvc_output_start(&o)==-13 && !map_calls && !thread_create_calls);
+    assert(!o.encoder_started && encoder_stops==1 && !unmap_calls);
     assert(uvc_output_close(&o)==HD_OK && free_calls==3);
+    for (int failure=1; failure<=2; ++failure) {
+        fresh(&o); map_fail=failure;
+        assert(uvc_output_start(&o)==HD_ERR_NG && map_calls==1 && !thread_create_calls);
+        assert(!o.encoder_va && !unmap_calls && !o.encoder_started && encoder_stops==1);
+        assert(uvc_output_close(&o)==HD_OK && free_calls==3);
+    }
+    fresh(&o); map_fail=1; enc_stop_fail=1;
+    assert(uvc_output_start(&o)==HD_ERR_NG && o.encoder_started && !free_calls);
+    assert(uvc_output_start(&o)==HD_ERR_NG && map_calls==1);
+    assert(uvc_output_stop(&o)==HD_OK && encoder_stops==1);
+    map_fail=0;
+    assert(uvc_output_start(&o)==HD_OK && map_calls==2);
+    assert(uvc_output_close(&o)==HD_OK && encoder_stops==2 && unmap_calls==1);
+    puts("PASS: JPEG get/map failures reject Start before workers and allow cleanup retry");
+
+    for (int failure=1; failure<=2; ++failure) {
+        fresh(&o); thread_create_fail=failure;
+        assert(uvc_output_start(&o)!=HD_OK && map_calls==1 && unmap_calls==1);
+        assert(!o.usb_thread_started && !o.encoder_thread_started && !o.encoder_started && !free_calls);
+        assert(uvc_output_close(&o)==HD_OK && free_calls==3 && unmap_calls==1);
+    }
+    fresh(&o); thread_create_fail=2; unmap_fail=1;
+    assert(uvc_output_start(&o)==HD_ERR_NG && o.encoder_va && o.encoder_started && !free_calls);
+    assert(uvc_output_close(&o)==HD_OK && unmap_calls==2 && encoder_stops==1 && free_calls==3);
     puts("PASS: USB timeout, CDC stop, encoder release/unmap, close/free and partial worker start can be cleaned up safely");
 }
 '''
