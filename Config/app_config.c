@@ -413,8 +413,10 @@ static int cfg_apply_runtime(const APP_CONFIG_VALUES *config)
 
 	nuc_set_enabled(config->nuc_correction);
 
-	/* Apply the DPC table and BPR switch together after VCAP starts. */
 	bpr_set_threshold(config->bpr_threshold);
+	if (bpr_set_enabled(config->bpr_correction) < 0) {
+		apply_result = -1;
+	}
 
 	ffc_set_shutter_interval_sec(config->shutter_interval_sec);
 	liveview_set_shutter_close_wait_ms(config->shutter_close_wait_ms);

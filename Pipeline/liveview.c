@@ -2983,6 +2983,12 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 		isp_cfg_loaded = 1;
 	}
 
+	ret = bpr_load_table();
+	if (ret != 0) {
+		printf("load BPR table from SD failed=%d; keep ISP cfg table\n", ret);
+		ret = HD_OK;
+	}
+
 	if (isp_cfg_loaded) {
 		ret = gamma_init_from_isp();
 		if (ret != HD_OK) {
@@ -3127,13 +3133,6 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 		goto exit;
 	}
 	ctx->proc_started = 1;
-
-	/* SIE initialization can reset DPC. Program it after both paths start,
-	 * before the settling interval, startup FFC and the first RAW frame. */
-	int bpr_enabled;
-	if (app_config_get_int("bpr_correction", &bpr_enabled) != 0 ||
-	    bpr_apply_startup(bpr_enabled) != 0)
-		printf("Startup BPR could not be verified; continuing with the ISP state\n");
 
 	// wait thermal stable
 	sleep(2);

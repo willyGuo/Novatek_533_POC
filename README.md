@@ -312,9 +312,9 @@ ISP cfg : /mnt/userdata/isp_atto640_0.cfg
 DPC bin : /mnt/userdata/thermal_op/dpc_table.bin
 ```
 
-每次啟動或 Restart Liveview 時，等 VideoCapture 和 VideoProc 都啟動後，才載入 DPC 表並套用 `bpr_correction`，接著才執行啟動 FFC 和正常取像。即使 BPR 關閉也會載入表格，方便稍後開啟。若檔案不存在或格式錯誤，會保留 ISP 原表並套用 CFG 開關。
+啟動或重新啟動 Liveview 時，SoC 先重載 ISP CFG，接著載入 DPC 表並恢復載表前的 BPR 開關，再套用 Application CFG 的 `bpr_correction`，最後啟動 VideoCapture 和 VideoProc。若 DPC 檔案不存在或格式錯誤，啟動時會保留 ISP 原表並繼續套用 CFG。
 
-UART 顯示 `DPC read-back verified` 時，表示 ISP API 讀回的整張表和開關符合寫入值。若寫入或讀回失敗，程式會嘗試還原原表和開關，記錄錯誤並繼續預覽。實際補點效果需以一般 Snapshot 的 Input RAW 檢查，BPR 校正擷取會暫時停用 DPC。
+要使用硬體補點，請在 `S10_SysInit2` 載入 `nvt_iq.ko` 時設定 `iq_dpc_en=1`。若 ISP 未回傳完整表格，NUC 仍可能完成。請用一般 Snapshot 的 Input RAW 確認實際補點效果，BPR 校正擷取會暫時停用 DPC。
 
 BPR 選單：
 
@@ -329,7 +329,7 @@ BPR menu
 功能說明：
 
 - `Bright/Dark BPR calibration`：依序取得 bright 與 dark calibration RAW，產生並保存 `dpc_table.bin`。
-- `Reload BPR table` 從 `/mnt/userdata/thermal_op/dpc_table.bin` 載入 DPC 表，保留原開關狀態。載入時驗證 ISP 讀回的完整表格與開關，失敗時嘗試回復原表及開關並再次讀回。如果回復也失敗，會記錄 ISP 狀態無法確認。
+- `Reload BPR table` 從 `/mnt/userdata/thermal_op/dpc_table.bin` 載入 DPC 表。韌體檢查檔案大小與格式，暫停補點寫入表格，再恢復並確認原開關。若 ISP 讀回的表格內容不同，UART 會提示無法確認硬體補點，校正可繼續。寫入、讀取失敗或最終開關不符時，韌體會嘗試回復原表及開關並回報錯誤。
 - `BPR debug on/off`：控制 DPC library log 與 `/mnt/userdata/` RAW dump。
 
 BPR 開關與 Bright/Dark 校正門檻位於 `CFG Setting -> BPR setting`。

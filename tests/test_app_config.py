@@ -61,7 +61,8 @@ int liveview_get_mirror(void) { return 1; }
 unsigned liveview_get_shutter_close_wait_ms(void) { return 200; }
 int pseudo_get_mode(void) { return 0; }
 int nuc_is_enabled(void) { return 1; }
-int bpr_is_enabled(void) { return 1; }
+static int host_bpr_enabled = 1;
+int bpr_is_enabled(void) { return host_bpr_enabled; }
 unsigned bpr_get_threshold(void) { return 15; }
 int ffc_is_enabled(void) { return 1; }
 int ffc_is_startup_enabled(void) { return 1; }
@@ -76,8 +77,7 @@ void liveview_set_shutter_close_wait_ms(unsigned wait) { (void)wait; }
 int pseudo_set_mode(int mode) { (void)mode; return 0; }
 void nuc_set_enabled(int enabled) { (void)enabled; }
 void bpr_set_threshold(unsigned threshold) { (void)threshold; }
-/* CFG loading precedes VCAP initialization and must not touch SIE. */
-int bpr_set_enabled(int enabled) { (void)enabled; assert(0); return -1; }
+int bpr_set_enabled(int enabled) { host_bpr_enabled = enabled; return 0; }
 void ffc_set_shutter_interval_sec(UINT32 interval) { (void)interval; }
 void ffc_set_enabled(int enabled) { (void)enabled; }
 void tdc_set_interval_sec(UINT32 interval) { (void)interval; }
@@ -111,8 +111,10 @@ int main(void) {
     assert(app_config_startup_gsk()==-1);
     assert(g_app_config.histogram_p1_p99.temporal_previous_percent==90);
     load_profile("bpr_correction=0\n");
+    assert(bpr_is_enabled()==0);
     assert(!app_config_get_int("bpr_correction",&value) && value==0);
     load_profile("bpr_correction=1\n");
+    assert(bpr_is_enabled()==1);
     assert(!app_config_get_int("bpr_correction",&value) && value==1);
     load_profile("tdc_sensor_enable=1\ntdc_lens_enable=1\n");
     assert(host_tdc_sensor_enable && host_tdc_lens_enable);

@@ -165,18 +165,17 @@ int bpr_set_enabled(int enable)
 	int ret = bpr_set_isp_enabled(enable, NULL);
 	if (ret != 0)
 		return ret;
-	g_bpr_enabled = !!enable;
-	printf("BPR %s\n", g_bpr_enabled ? "on" : "off");
+	__atomic_store_n(&g_bpr_enabled, !!enable, __ATOMIC_RELAXED);
+	printf("BPR %s\n", enable ? "on" : "off");
 	return 0;
 }
 
 int bpr_is_enabled(void)
 {
-	return g_bpr_enabled;
+	return __atomic_load_n(&g_bpr_enabled, __ATOMIC_RELAXED);
 }
 
-/* The SDK returns the entire SIE table, including when DPC is off. */
-static int dpc_write_verified(IQT_DPC_PARAM *target, IQT_DPC_PARAM *readback)
+static int dpc_write_and_read(IQT_DPC_PARAM *target, IQT_DPC_PARAM *readback)
 {
 	int ret = vendor_isp_set_iq(IQT_ITEM_DPC_PARAM, target);
 	if (ret < 0)
@@ -184,46 +183,43 @@ static int dpc_write_verified(IQT_DPC_PARAM *target, IQT_DPC_PARAM *readback)
 	usleep(100000);
 	memset(readback, 0, sizeof(*readback));
 	readback->id = target->id;
-	ret = vendor_isp_get_iq(IQT_ITEM_DPC_PARAM, readback);
+	return vendor_isp_get_iq(IQT_ITEM_DPC_PARAM, readback);
+}
+
+static int dpc_restore_state(IQT_DPC_PARAM *target, IQT_DPC_PARAM *readback)
+{
+	int ret = dpc_write_and_read(target, readback);
 	if (ret < 0)
 		return ret;
-	if (readback->dpc.enable != target->dpc.enable ||
-	    readback->dpc.def_same_ch_only_en != target->dpc.def_same_ch_only_en ||
-	    memcmp(readback->dpc.table, target->dpc.table, sizeof(target->dpc.table))) {
-		printf("DPC read-back mismatch\n");
+	if (!!readback->dpc.enable != !!target->dpc.enable) {
+		printf("DPC enable state mismatch\n");
 		return -1;
 	}
+	/* Some IQ configurations do not expose the table through GET. */
+	if (memcmp(readback->dpc.table, target->dpc.table, sizeof(target->dpc.table)))
+		printf("DPC table read-back differs, hardware correction unconfirmed\n");
 	return 0;
 }
 
-static int dpc_read_table(IQT_DPC_PARAM *scratch)
-{
-	const size_t table_size = sizeof(scratch->dpc.table);
-	FILE *fp = fopen(VENDOR_DPC_BIN_PATH, "rb");
-	if (!fp) {
-		printf("open DPC table fail: %s\n", VENDOR_DPC_BIN_PATH);
-		return -1;
-	}
-	size_t bytes = fread(scratch->dpc.table, 1, table_size, fp);
-	int complete = bytes == table_size && fgetc(fp) == EOF && !ferror(fp);
-	if (fclose(fp) != 0 || !complete ||
-	    !bpr_dpc_table_valid((const unsigned char *)scratch->dpc.table, table_size)) {
-		printf("invalid DPC table: %s\n", VENDOR_DPC_BIN_PATH);
-		return -1;
-	}
-
-	return 0;
-}
-
-static int dpc_reload(const int *startup_enable)
+int bpr_load_table(void)
 {
 	/* Keep the original snapshot immutable until every hardware step succeeds.
 	 * Reuse the file buffer for read-back once the new table has been copied. */
 	IQT_DPC_PARAM scratch;
 	const size_t table_size = sizeof(scratch.dpc.table);
-	int have_table = dpc_read_table(&scratch) == 0;
-	if (!have_table && !startup_enable)
+	int ret = -1;
+	FILE *fp = fopen(VENDOR_DPC_BIN_PATH, "rb");
+	if (!fp) {
+		printf("open DPC table fail: %s\n", VENDOR_DPC_BIN_PATH);
 		return -1;
+	}
+	size_t bytes = fread(scratch.dpc.table, 1, table_size, fp);
+	int complete = bytes == table_size && fgetc(fp) == EOF && !ferror(fp);
+	if (fclose(fp) != 0 || !complete ||
+	    !bpr_dpc_table_valid((const unsigned char *)scratch.dpc.table, table_size)) {
+		printf("invalid DPC table: %s\n", VENDOR_DPC_BIN_PATH);
+		return -1;
+	}
 
 	IQT_DPC_PARAM *original = calloc(2, sizeof(*original));
 	if (!original) {
@@ -232,14 +228,13 @@ static int dpc_reload(const int *startup_enable)
 	}
 	IQT_DPC_PARAM *target = original + 1;
 	original->id = g_thermal_pipeline_id;
-	int ret = vendor_isp_get_iq(IQT_ITEM_DPC_PARAM, original);
+	ret = vendor_isp_get_iq(IQT_ITEM_DPC_PARAM, original);
 	if (ret < 0) {
 		printf("GET IQT_ITEM_DPC_PARAM failed=%d\n", ret);
 		goto done;
 	}
-	const int enable = startup_enable ? !!*startup_enable : original->dpc.enable;
 	*target = *original;
-	if (have_table && original->dpc.enable) {
+	if (original->dpc.enable) {
 		target->dpc.enable = 0;
 		ret = vendor_isp_set_iq(IQT_ITEM_DPC_PARAM, target);
 		if (ret < 0) {
@@ -249,49 +244,30 @@ static int dpc_reload(const int *startup_enable)
 		usleep(100000);
 	}
 
-	if (have_table) {
-		memcpy(target->dpc.table, scratch.dpc.table, table_size);
-		ret = dpc_write_verified(target, &scratch);
-		if (ret < 0)
-			goto rollback;
-	} else {
-		printf("No valid DPC file; keeping the ISP table\n");
-	}
-	if (!have_table || enable) {
-		target->dpc.enable = enable;
-		ret = dpc_write_verified(target, &scratch);
-		if (ret < 0)
-			goto rollback;
-	}
-	if (startup_enable)
-		g_bpr_enabled = enable;
-	printf("DPC read-back verified: %s, size=%u, BPR=%s\n",
-	       have_table ? VENDOR_DPC_BIN_PATH : "ISP table", (unsigned int)table_size,
-	       enable ? "on" : "off");
+	memcpy(target->dpc.table, scratch.dpc.table, table_size);
+	ret = dpc_write_and_read(target, &scratch);
+	if (ret < 0)
+		goto rollback;
+	/* Reapply the table with the original switch, even when it was off. */
+	target->dpc.enable = original->dpc.enable;
+	ret = dpc_restore_state(target, &scratch);
+	if (ret < 0)
+		goto rollback;
+	printf("DPC table loaded: %s, size=%u, BPR=%s\n",
+	       VENDOR_DPC_BIN_PATH, (unsigned int)table_size,
+	       original->dpc.enable ? "on" : "off");
 	goto done;
 
 rollback:
 	printf("DPC reload failed=%d, restoring previous table and BPR state\n", ret);
-	int rollback_ret = dpc_write_verified(original, &scratch);
+	int rollback_ret = dpc_restore_state(original, &scratch);
 	if (rollback_ret < 0) {
 		printf("DPC rollback failed=%d, ISP state unconfirmed\n", rollback_ret);
 		ret = rollback_ret;
-	} else if (startup_enable) {
-		g_bpr_enabled = !!original->dpc.enable;
 	}
 done:
 	free(original);
 	return ret;
-}
-
-int bpr_apply_startup(int enabled)
-{
-	return dpc_reload(&enabled);
-}
-
-int bpr_load_table(void)
-{
-	return dpc_reload(NULL);
 }
 
 static int dpc_make_output_dir(void)

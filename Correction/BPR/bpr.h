@@ -19,8 +19,6 @@ unsigned int bpr_get_threshold(void);
 int bpr_set_isp_enabled(int enable, int *previous);
 int bpr_set_enabled(int enable);
 int bpr_is_enabled(void);
-/* Startup applies the CFG switch. A live reload preserves the ISP switch. */
-int bpr_apply_startup(int enabled);
 int bpr_load_table(void);
 
 #endif
