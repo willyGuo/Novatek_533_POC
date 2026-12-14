@@ -182,8 +182,6 @@ static void cfg_initialize_from_runtime(void)
 		ffc_get_shutter_interval_sec();
 	g_app_config.shutter_close_wait_ms =
 		liveview_get_shutter_close_wait_ms();
-	g_app_config.tdc_sensor_enable = 1;
-	g_app_config.tdc_lens_enable = 1;
 	g_app_config.tdc_interval_sec = tdc_get_interval_sec();
 	g_app_config.tdc_sensor_reference_temperature_tenths = TDC_DEFAULT_REFERENCE_TEMPERATURE_TENTHS;
 	g_app_config.tdc_lens_reference_temperature_tenths = TDC_DEFAULT_REFERENCE_TEMPERATURE_TENTHS;
@@ -255,6 +253,14 @@ static int cfg_weighted_tenths(const char *text, uint32_t max, uint32_t *out)
     if (cfg_parse_tenths(text, 0, max, &tenths) != 0) return -1;
     *out = (uint32_t)tenths;
     return 0;
+}
+
+static int cfg_parse_tdc_enable(const char *text, int *enabled)
+{
+	long value;
+	if (cfg_parse_long(text, &value) || value < 0 || value > 1) return -1;
+	*enabled = (int)value;
+	return 0;
 }
 
 static int cfg_parse_tdc_reference_temperature(const char *text, int *temperature)
@@ -349,11 +355,9 @@ static int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char
 		if (cfg_parse_long(value, &int_value) != 0 || int_value <= 0) return -1;
 		config->shutter_close_wait_ms = (unsigned int)int_value;
 	} else if (strcmp(key, "tdc_sensor_enable") == 0) {
-		if (cfg_parse_long(value, &int_value) != 0 || int_value < 0 || int_value > 1) return -1;
-		config->tdc_sensor_enable = (int)int_value;
+		return cfg_parse_tdc_enable(value, &config->tdc_sensor_enable);
 	} else if (strcmp(key, "tdc_lens_enable") == 0) {
-		if (cfg_parse_long(value, &int_value) != 0 || int_value < 0 || int_value > 1) return -1;
-		config->tdc_lens_enable = (int)int_value;
+		return cfg_parse_tdc_enable(value, &config->tdc_lens_enable);
 	} else if (strcmp(key, "tdc_interval_sec") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0 || int_value <= 0) return -1;
 		config->tdc_interval_sec = (unsigned int)int_value;
@@ -409,10 +413,8 @@ static int cfg_apply_runtime(const APP_CONFIG_VALUES *config)
 
 	nuc_set_enabled(config->nuc_correction);
 
+	/* Apply the DPC table and BPR switch together after VCAP starts. */
 	bpr_set_threshold(config->bpr_threshold);
-	if (bpr_set_enabled(config->bpr_correction) < 0) {
-		apply_result = -1;
-	}
 
 	ffc_set_shutter_interval_sec(config->shutter_interval_sec);
 	liveview_set_shutter_close_wait_ms(config->shutter_close_wait_ms);
@@ -435,7 +437,7 @@ static int app_config_load_impl(void)
 	int shared_tdc_reference = TDC_DEFAULT_REFERENCE_TEMPERATURE_TENTHS;
 	int sensor_reference_loaded = 0;
 	int lens_reference_loaded = 0;
-	int shared_tdc_enable = 1;
+	int shared_tdc_enable = 0;
 	int sensor_enable_loaded = 0;
 	int lens_enable_loaded = 0;
 
@@ -459,6 +461,9 @@ static int app_config_load_impl(void)
 			return -1;
 		}
 		printf("config not found, create default: %s\n", APP_CONFIG_PATH);
+		/* A restart can still have the previous file's TDC switches in memory. */
+		g_app_config.tdc_sensor_enable = 0;
+		g_app_config.tdc_lens_enable = 0;
 		if (app_config_save() != 0) {
 			return -1;
 		}
@@ -471,10 +476,7 @@ static int app_config_load_impl(void)
 		if (!strcmp(key, "tdc_reference_temperature_c")) {
 			store_ret = cfg_parse_tdc_reference_temperature(value, &shared_tdc_reference);
 		} else if (!strcmp(key, "tdc_correction")) {
-			long legacy_enable;
-			store_ret = cfg_parse_long(value, &legacy_enable);
-			if (store_ret == 0)
-				shared_tdc_enable = legacy_enable != 0;
+			store_ret = cfg_parse_tdc_enable(value, &shared_tdc_enable);
 		} else {
 			store_ret = cfg_store_pair(&loaded_config, key, value);
 			if (store_ret == 0) {

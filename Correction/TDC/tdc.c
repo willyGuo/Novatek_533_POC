@@ -63,8 +63,9 @@ typedef struct {
 	unsigned components;
 } TDC_SETTINGS;
 static TDC_SETTINGS g_tdc_requested_settings = {
-	TDC_DEFAULT_REFERENCE_TEMPERATURE_TENTHS, TDC_DEFAULT_REFERENCE_TEMPERATURE_TENTHS,
-	TDC_COMPONENT_SENSOR | TDC_COMPONENT_LENS
+	.sensor_tenths = TDC_DEFAULT_REFERENCE_TEMPERATURE_TENTHS,
+	.lens_tenths = TDC_DEFAULT_REFERENCE_TEMPERATURE_TENTHS,
+	.components = 0
 };
 static TDC_SETTINGS g_tdc_applied_settings;
 static struct {

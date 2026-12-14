@@ -24,7 +24,7 @@ static int host_mkdir(const char *path, int mode) { (void)mode; return _mkdir(pa
 #endif
 static int fail_rename;
 static int host_apply_calls;
-static unsigned host_fps;
+static unsigned host_fps=30;
 static int host_tdc_sensor_reference_temperature_tenths;
 static int host_tdc_lens_reference_temperature_tenths;
 static int host_tdc_sensor_enable, host_tdc_lens_enable;
@@ -57,6 +57,17 @@ int liveview_write_gsk(uint16_t value) {
     host_gsk=value;
     return 0;
 }
+int liveview_get_mirror(void) { return 1; }
+unsigned liveview_get_shutter_close_wait_ms(void) { return 200; }
+int pseudo_get_mode(void) { return 0; }
+int nuc_is_enabled(void) { return 1; }
+int bpr_is_enabled(void) { return 1; }
+unsigned bpr_get_threshold(void) { return 15; }
+int ffc_is_enabled(void) { return 1; }
+int ffc_is_startup_enabled(void) { return 1; }
+int ffc_is_shading_enabled(void) { return 0; }
+UINT32 ffc_get_shutter_interval_sec(void) { return 60; }
+UINT32 tdc_get_interval_sec(void) { return 60; }
 unsigned liveview_get_fps(void) { return host_fps; }
 int liveview_set_fps(unsigned fps) { ++host_apply_calls; host_fps=fps; return 0; }
 void liveview_set_mirror(int enabled) { (void)enabled; }
@@ -65,7 +76,8 @@ void liveview_set_shutter_close_wait_ms(unsigned wait) { (void)wait; }
 int pseudo_set_mode(int mode) { (void)mode; return 0; }
 void nuc_set_enabled(int enabled) { (void)enabled; }
 void bpr_set_threshold(unsigned threshold) { (void)threshold; }
-int bpr_set_enabled(int enabled) { (void)enabled; return 0; }
+/* CFG loading precedes VCAP initialization and must not touch SIE. */
+int bpr_set_enabled(int enabled) { (void)enabled; assert(0); return -1; }
 void ffc_set_shutter_interval_sec(UINT32 interval) { (void)interval; }
 void ffc_set_enabled(int enabled) { (void)enabled; }
 void tdc_set_interval_sec(UINT32 interval) { (void)interval; }
@@ -93,9 +105,19 @@ static void load_profile(const char *profile) {
 int main(void) {
     int value;
     cfg_initialize_from_runtime();
+    assert(!g_app_config.tdc_sensor_enable && !g_app_config.tdc_lens_enable);
     assert(app_config_load()==0);
+    assert(!host_tdc_sensor_enable && !host_tdc_lens_enable);
     assert(app_config_startup_gsk()==-1);
     assert(g_app_config.histogram_p1_p99.temporal_previous_percent==90);
+    load_profile("bpr_correction=0\n");
+    assert(!app_config_get_int("bpr_correction",&value) && value==0);
+    load_profile("bpr_correction=1\n");
+    assert(!app_config_get_int("bpr_correction",&value) && value==1);
+    load_profile("tdc_sensor_enable=1\ntdc_lens_enable=1\n");
+    assert(host_tdc_sensor_enable && host_tdc_lens_enable);
+    assert(remove(APP_CONFIG_PATH)==0);
+    assert(app_config_load()==0 && !host_tdc_sensor_enable && !host_tdc_lens_enable);
     assert(remove(APP_CONFIG_PATH)==0);
     const char legacy_profile[]="\xef\xbb\xbf" "fps=30\r\nsensor_fps=60\r\n";
     FILE *legacy=fopen(APP_CONFIG_LEGACY_PATH,"wb");assert(legacy);
@@ -133,7 +155,15 @@ int main(void) {
     assert(app_config_startup_gsk()==-1);
     load_profile("sensor_gsk=0x016D\n");
     assert(app_config_startup_gsk()==0x016D);
+    assert(!host_tdc_sensor_enable && !host_tdc_lens_enable);
+    load_profile("tdc_correction=1\n");
     assert(host_tdc_sensor_enable && host_tdc_lens_enable);
+    load_profile("tdc_correction=1\ntdc_lens_enable=0\n");
+    assert(host_tdc_sensor_enable && !host_tdc_lens_enable);
+    load_profile("tdc_lens_enable=1\n");
+    assert(!host_tdc_sensor_enable && host_tdc_lens_enable);
+    load_profile("tdc_sensor_enable=bad\ntdc_lens_enable=2\ntdc_correction=-1\n");
+    assert(!host_tdc_sensor_enable && !host_tdc_lens_enable);
     load_profile("fps=30\ntdc_correction=0\n");
     assert(app_config_startup_gsk()==-1);
     assert(!host_tdc_sensor_enable && !host_tdc_lens_enable);
@@ -384,9 +414,15 @@ int main(void) {
     new_size=fread(current_file,1,sizeof(current_file)-1,original);fclose(original);current_file[new_size]=0;
     assert(strstr(current_file,"fps=30") && !strstr(current_file,"output_mode="));
     assert(!strstr(current_file,"runtime_skip_frames="));
+    assert(app_config_set_remote("tdc_sensor_enable","1")==0);
+    assert(app_config_set_remote("tdc_lens_enable","1")==0);
     incoming=fopen(staged,"wb");assert(incoming);
     assert(fputs("# fps=45\nunknown=1\nruntime_skip_frames=5\n",incoming)!=EOF && !fclose(incoming));
-    assert(app_config_install_file(staged)==0 && app_config_load()==0 && host_fps==30);
+    assert(app_config_install_file(staged)==0);
+    assert(host_tdc_sensor_enable && host_tdc_lens_enable);
+    assert(app_config_load()==0 && host_fps==30);
+    assert(!host_tdc_sensor_enable && !host_tdc_lens_enable);
+    puts("PASS: restart defaults omitted TDC switches to off after whole-file upload");
     /* A cold start and a restart from 60 FPS must agree on a hand-edited invalid file. */
     memset(&g_app_config,0,sizeof(g_app_config));
     host_fps=0;
@@ -420,16 +456,6 @@ def main():
                                 '#define APP_CONFIG_LEGACY_PATH "' + (tmp / "legacy.cfg").as_posix() + '"')
         # Use the host filesystem without Linux-only directory/fsync operations.
         source = source.replace('#if defined(__LINUX)', '#if 0')
-        a = source.index('static void cfg_initialize_from_runtime(void)')
-        b = source.index('static APP_CONFIG_VALUES cfg_snapshot(', a)
-        source = source[:a] + '''static void cfg_initialize_from_runtime(void) {
-            if (g_app_config.initialized) return;
-            g_app_config.fps=30;
-            agc_weighted_get_params(&g_app_config.weighted);
-            agc_histogram_p1_p99_get_params(&g_app_config.histogram_p1_p99);
-            g_app_config.initialized=1;
-        }
-        ''' + source[b:]
         # Exercise the actual Liveview UART menu and input parser.
         a = source.index('static int app_config_show_file(')
         prompt = source.index('static int app_config_prompt_int(', a)

@@ -294,7 +294,8 @@ int main(void) {
     g_tdc.scratch.pa=(UINTPTR)scratch;
     assert(tdc_update_correction_table() == HD_OK && !tdc_is_active() && !sensor_reads && !lens_reads);
     g_tdc_sensor_table_loaded = g_tdc_lens_table_loaded = 1;
-    assert(!tdc_is_active());
+    assert(tdc_update_correction_table() == HD_OK && !tdc_is_active() && !sensor_reads && !lens_reads);
+    tdc_set_reference_temperatures_tenths(250, 250);
     read_fail=1;
     assert(tdc_update_correction_table()<0 && !tdc_is_active());
     read_fail=0;

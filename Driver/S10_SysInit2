@@ -1,0 +1,193 @@
+#!/bin/sh
+GROUP_KO=ON
+KERVER=`cat /proc/version | awk -F'version ' '{print $2}' | awk -F' ' '{print $1}'`
+# System Driver Init
+#modprobe ehci-hcd
+#modprobe xhci_plat_hcd
+#modprobe nvt_status
+#modprobe nvt_pstore
+#insmod /lib/modules/$KERVER/extra/crypto/cryptodev-linux/cryptodev.ko
+
+if [ -d /etc/app ]; then
+mount /etc/app /mnt/app
+fi
+
+insmod /lib/modules/$KERVER/vos/kwrap/kwrap.ko max_flag_count=300 max_sem_count=300 max_task_count=100
+insmod /lib/modules/$KERVER/hdal/kdrv_builtin/kdrv_builtin.ko
+
+if [ "$GROUP_KO" == "ON" ]; then
+insmod /lib/modules/$KERVER/hdal/comm/kdrv_comm.ko log_ksize=1 hdal_flow_msg_ksize=32
+echo 0 > /proc/videograph/mode
+echo /mnt/sd > /proc/videograph/dumplog
+insmod /lib/modules/$KERVER/hdal/kdrv_gfx2d/kdrv_gfx2d.ko graph_kdrv_handle_max=8 ise_kdrv_handle_max=8
+insmod /lib/modules/$KERVER/hdal/kdrv_videocapture/kdrv_videocapture.ko
+insmod /lib/modules/$KERVER/hdal/kdrv_videoprocess/kdrv_videoprocess.ko
+insmod /lib/modules/$KERVER/hdal/kdrv_videoprocess/kdrv_vpe/kdrv_vpe.ko vpe_kdrv_handle_max=8
+insmod /lib/modules/$KERVER/hdal/kflow_common/kflow_common.ko
+insmod /lib/modules/$KERVER/hdal/kflow_gfx/videosprite/nvt_videosprite.ko
+insmod /lib/modules/$KERVER/hdal/kflow_videocapture/kflow_videocapture.ko
+insmod /lib/modules/$KERVER/hdal/kflow_videoprocess/kflow_videoprocess.ko
+else
+# kdrv_comm
+insmod /lib/modules/$KERVER/hdal/comm/pwm/nvt_pwm.ko
+insmod /lib/modules/$KERVER/hdal/comm/drv_sys/nvt_drv_sys.ko
+insmod /lib/modules/$KERVER/hdal/comm/ddr_arb/ddr_arb.ko
+insmod /lib/modules/$KERVER/hdal/comm/kdrv_log/kdrv_log.ko
+insmod /lib/modules/$KERVER/hdal/comm/sif/nvt_sif.ko
+# kdrv_gfx2d
+insmod /lib/modules/$KERVER/hdal/kdrv_gfx2d/kdrv_grph/kdrv_grph.ko
+insmod /lib/modules/$KERVER/hdal/kdrv_gfx2d/kdrv_ise/kdrv_ise.ko
+# kdrv_videocapture
+insmod /lib/modules/$KERVER/hdal/kdrv_videocapture/ssenif/senphy/nvt_senphy.ko
+# kdrv_videocatpure for sensor interface selection
+insmod /lib/modules/$KERVER/hdal/kdrv_videocapture/ssenif/hal/nvt_ssenif.ko
+insmod /lib/modules/$KERVER/hdal/kdrv_videocapture/ssenif/csi/nvt_csi.ko
+insmod /lib/modules/$KERVER/hdal/kdrv_videocapture/ssenif/lvds/nvt_lvds.ko
+insmod /lib/modules/$KERVER/hdal/kdrv_videocapture/kdrv_sie/kdrv_sie.ko
+insmod /lib/modules/$KERVER/hdal/kdrv_videocapture/kdrv_tge/kdrv_tge.ko
+# kdrv_videoprocess
+insmod /lib/modules/$KERVER/hdal/kdrv_videoprocess/kdrv_dce/kdrv_dce.ko
+insmod /lib/modules/$KERVER/hdal/kdrv_videoprocess/kdrv_ife/kdrv_ife.ko
+insmod /lib/modules/$KERVER/hdal/kdrv_videoprocess/kdrv_ipe/kdrv_ipe.ko
+insmod /lib/modules/$KERVER/hdal/kdrv_videoprocess/kdrv_ime/kdrv_ime.ko
+# kflow_common
+insmod /lib/modules/$KERVER/hdal/kflow_common/nvtmpp/nvtmpp.ko
+insmod /lib/modules/$KERVER/hdal/kflow_common/isf_flow/kflow_isf.ko
+insmod /lib/modules/$KERVER/hdal/kflow_common/gximage/nvt_gximage.ko
+# kflow_videocapture
+insmod /lib/modules/$KERVER/hdal/kflow_videocapture/ctl_sen/ctl_sen.ko
+insmod /lib/modules/$KERVER/hdal/kflow_videocapture/ctl_sie/kflow_ctl_sie.ko
+insmod /lib/modules/$KERVER/hdal/kflow_videocapture/unit/kflow_videocap.ko
+#kflow_videoprocess
+insmod /lib/modules/$KERVER/hdal/kflow_videoprocess/ctl/kflow_ctl_ipp.ko
+insmod /lib/modules/$KERVER/hdal/kflow_videoprocess/unit/kflow_videoproc.ko
+fi
+
+# rpc
+#insmod /lib/modules/$KERVER/hdal/kdrv_rpc/kdrv_rpc.ko
+
+# kdrv_gfx2d
+insmod /lib/modules/$KERVER/hdal/kflow_gfx/nvt_gfx.ko
+
+# kdrv_vdoout
+insmod /lib/modules/$KERVER/hdal/kdrv_videoout/ide/nvt_ide.ko
+#insmod /lib/modules/$KERVER/hdal/kdrv_videoout/mi/nvt_mi.ko
+insmod /lib/modules/$KERVER/hdal/kdrv_videoout/dsiphy/nvt_dsiphy.ko
+insmod /lib/modules/$KERVER/hdal/kdrv_videoout/dsi/nvt_dsi.ko
+insmod /lib/modules/$KERVER/hdal/kdrv_videoout/display_obj/kdrv_videoout.ko
+
+# kflow_videoout
+insmod /lib/modules/$KERVER/hdal/kflow_videoout/unit/kflow_videoout.ko
+
+# panel device
+insmod /lib/modules/$KERVER/hdal/display_panel/nvt_dispdev_panel.ko
+#insmod /lib/modules/$KERVER/hdal/display_panel/disp_ifpa_lcd1_wm08001_sn75lvds83b/nvt_dispdev_panel_wm08001_sn75lvds83b.ko
+#insmod /lib/modules/$KERVER/hdal/display_panel/disp_if8b_lcd1_pw35p00_hx8238d/disp_if8b_lcd1_pw35p00.ko
+#insmod /lib/modules/$KERVER/hdal/display_panel/disp_if8b_lcd1_psd300_ili8961/disp_if8b_lcd1_psd300_ili8961.ko
+#insmod /lib/modules/$KERVER/hdal/display_panel/disp_if8b_lcd1_aucn01/disp_if8b_lcd1_aucn01.ko
+insmod /lib/modules/$KERVER/hdal/display_panel/disp_ifdsi_lcd1_nt35510/disp_ifdsi_lcd1_nt35510.ko
+
+# ipp test
+#insmod /lib/modules/$KERVER/hdal/kdrv_videoprocess/kdrv_ipp_sim/kdrv_ipp_sim.ko
+#insmod /lib/modules/$KERVER/hdal/kdrv_videoprocess/kdrv_vpe/kdrv_vpe.ko
+
+# nvt_h26x
+insmod /lib/modules/$KERVER/hdal/kdrv_videocodec/kdrv_h26x.ko
+insmod /lib/modules/$KERVER/hdal/nvt_vencrc/nvt_vencrc.ko
+
+# nvt_jpeg
+insmod /lib/modules/$KERVER/hdal/kdrv_videojpeg/kdrv_jpg.ko
+#insmod /lib/modules/$KERVER/hdal/kdrv_videojpeg/decoder_lib/kdrv_jpgdec.ko
+
+# nvt_h26x dec
+#insmod /lib/modules/$KERVER/hdal/kdrv_videodec/h26xdec.ko
+
+# isf vdoenc
+insmod /lib/modules/$KERVER/hdal/kflow_videoenc/unit/kflow_videoenc.ko
+
+# isf vdodec
+insmod /lib/modules/$KERVER/hdal/kflow_videodec/unit/kflow_videodec.ko
+
+# audio
+insmod /lib/modules/$KERVER/hdal/kdrv_audioio/audio_common/nvt_audio.ko
+insmod /lib/modules/$KERVER/hdal/kdrv_audioio/kdrv_audio/nvt_kdrv_audio.ko
+insmod /lib/modules/$KERVER/hdal/kflow_audiocapture/unit/kflow_audiocap.ko
+insmod /lib/modules/$KERVER/hdal/kflow_audioout/unit/kflow_audioout.ko
+
+# isf audenc
+insmod /lib/modules/$KERVER/hdal/kflow_audioenc/unit/kflow_audioenc.ko
+
+# isf auddec
+insmod /lib/modules/$KERVER/hdal/kflow_audiodec/unit/kflow_audiodec.ko
+
+# sde
+#insmod /lib/modules/$KERVER/hdal/kdrv_videoprocess/kdrv_sde/kdrv_sde.ko
+
+# iq, 3a
+echo "isp_id_list: 0x03, ae_id_list: 0x03, awb_id_list: 0x03, iq_id_list 0x03"
+insmod /lib/modules/$KERVER/hdal/isp/nvt_isp.ko isp_id_list=0x03
+insmod /lib/modules/$KERVER/hdal/ae/nvt_ae.ko ae_id_list=0x03
+insmod /lib/modules/$KERVER/hdal/awb/nvt_awb.ko awb_id_list=0x03
+insmod /lib/modules/$KERVER/hdal/iq/nvt_iq.ko iq_id_list=0x03 iq_dpc_en=1 iq_ecs_en=0
+#insmod /lib/modules/$KERVER/hdal/af/nvt_af.ko af_id_list=0x03
+insmod /lib/modules/$KERVER/hdal/vpe/nvt_vpe.ko vpe_id_list=0x1 vpe_idx_list=0x1 vpe_idx_num=0x1 vpe_2dlut_size=257
+
+#AD
+#insmod /lib/modules/$KERVER/hdal/sen_ad_tp2855/nvt_sen_ad_tp2855.ko
+# motor & sensor
+#modprobe nvt_sen_imx290 sen_cfg_path=/mnt/app/sensor/sen_imx290_533.cfg
+modprobe nvt_sen_os02k10 sen_cfg_path=/mnt/app/sensor/sen_os02k10_533.cfg
+#modprobe nvt_sen_os02h10 sen_cfg_path=/mnt/app/sensor/sen_os02h10_533.cfg
+#modprobe nvt_sen_os03b10 sen_cfg_path=/mnt/app/sensor/sen_os03b10_533.cfg
+modprobe nvt_sen_os04a10 sen_cfg_path=/mnt/app/sensor/sen_os04a10_533.cfg
+modprobe nvt_sen_os04c10 sen_cfg_path=/mnt/app/sensor/sen_os04c10_533.cfg
+#modprobe nvt_sen_os04d10 sen_cfg_path=/mnt/app/sensor/sen_os04d10_533.cfg
+modprobe nvt_sen_os04e10 sen_cfg_path=/mnt/app/sensor/sen_os04e10_533.cfg
+modprobe nvt_sen_sc450ai sen_cfg_path=/mnt/app/sensor/sen_sc450ai_533.cfg
+modprobe nvt_sen_sc485sl sen_cfg_path=/mnt/app/sensor/sen_sc485sl_533.cfg
+modprobe nvt_sen_sc835hai sen_cfg_path=/mnt/app/sensor/sen_sc835hai_533.cfg
+modprobe nvt_sen_sc850sl sen_cfg_path=/mnt/app/sensor/sen_sc850sl_533.cfg
+#modprobe nvt_sen_imx415 sen_cfg_path=/mnt/app/sensor/sen_imx415_533.cfg
+#modprobe nvt_sen_os12a10 sen_cfg_path=/mnt/app/sensor/sen_os12a10_533.cfg
+modprobe nvt_sen_ty640 sen_cfg_path=/mnt/app/sensor/sen_ty640_538.cfg
+modprobe nvt_sen_atto640 sen_cfg_path=/mnt/app/sensor/sen_atto640_533.cfg
+
+
+# dsp
+#insmod /lib/modules/$KERVER/hdal/kflow_rpc/nvt_ipc.ko
+#insmod /lib/modules/$KERVER/hdal/dsp/nvt_dsp.ko dsp1_bin_size=0xC00000
+
+#cv
+insmod /lib/modules/$KERVER/hdal/kdrv_ive/kdrv_ive.ko
+insmod /lib/modules/$KERVER/hdal/kdrv_md/kdrv_md.ko
+#insmod /lib/modules/$KERVER/hdal/kdrv_lme/kdrv_lme.ko
+
+#ai
+insmod /lib/modules/$KERVER/hdal/kdrv_ai/kdrv_ai.ko
+insmod /lib/modules/$KERVER/hdal/kflow_ai/kflow_ai.ko ai_net_supported_num=4
+
+#fb
+#insmod /lib/modules/$KERVER/kernel/drivers/video/fbdev/core/fb.ko
+#insmod /lib/modules/$KERVER/kernel/drivers/video/fbdev/core/cfbcopyarea.ko
+#insmod /lib/modules/$KERVER/kernel/drivers/video/fbdev/core/cfbfillrect.ko
+#insmod /lib/modules/$KERVER/kernel/drivers/video/fbdev/core/cfbimgblt.ko
+#insmod /lib/modules/$KERVER/hdal/comm/tse/nvt_tse.ko
+#insmod /lib/modules/$KERVER/hdal/kdrv_videoout/gpenc/nvt_gpenc.ko
+insmod /lib/modules/$KERVER/hdal/kdrv_videoout/fbdev/nvt_fb.ko
+
+#csi-tx
+#insmod /lib/modules/$KERVER/hdal/kdrv_videoout/csi_tx/kdrv_csi_tx.ko
+#insmod /lib/modules/$KERVER/hdal/kflow_csitx/nvt_kflow_csitx.ko
+
+# eis
+#modprobe nvt_gyro_spi.ko
+#insmod /lib/modules/$KERVER/hdal/gyro_icm42607/nvt_gyro_icm42607.ko
+#insmod /lib/modules/$KERVER/hdal/eis/nvt_eis.ko
+
+# openssl
+#echo "Insert cryptodev.ko"
+#insmod /lib/modules/$KERVER/extra/crypto/cryptodev-linux/cryptodev.ko
+
+# USB
+insmod /lib/modules/$KERVER/hdal/comm/usb2dev/nvt_usb2dev.ko
+insmod /lib/modules/$KERVER/hdal/comm/uvcp/nvt_uvcp.ko

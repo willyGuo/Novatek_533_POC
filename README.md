@@ -271,8 +271,8 @@ ffc_correction=1
 ffc_startup_enable=1
 shutter_interval_sec=60
 shutter_close_wait_ms=200
-tdc_sensor_enable=1
-tdc_lens_enable=1
+tdc_sensor_enable=0
+tdc_lens_enable=0
 tdc_interval_sec=60
 tdc_sensor_reference_temperature_c=25.0
 tdc_lens_reference_temperature_c=25.0
@@ -292,8 +292,8 @@ agc_histogram_p1_p99_enable=0
 | `ffc_startup_enable` | 啟動略幀結束後是否先校正一次，預設為 `1`。修改後於下次 Liveview Start／Restart 生效 |
 | `shutter_interval_sec` | 週期性 FFC 間隔，單位為秒，預設 `60`。設為 `0` 可關閉週期性 FFC |
 | `shutter_close_wait_ms` | 快門關閉後開始 FFC 前的等待時間，預設 `200` ms |
-| `tdc_sensor_enable` | Sensor 補償開關，預設 `1`，存檔後於背景更新 |
-| `tdc_lens_enable` | Lens 補償開關，預設 `1`，存檔後於背景更新 |
+| `tdc_sensor_enable` | Sensor 補償開關，預設 `0`，存檔後於背景更新 |
+| `tdc_lens_enable` | Lens 補償開關，預設 `0`，存檔後於背景更新 |
 | `tdc_interval_sec` | TDC 更新間隔 |
 | `tdc_sensor_reference_temperature_c` | Sensor 參考溫度，預設 25.0°C，範圍 −40.0 至 125.0°C，步進 0.1°C，存檔後在背景更新補償表 |
 | `tdc_lens_reference_temperature_c` | Lens 參考溫度，預設 25.0°C，範圍 −40.0 至 125.0°C，步進 0.1°C，存檔後在背景更新補償表 |
@@ -311,6 +311,10 @@ BPR 使用 Novatek DPC library 找出 bright/dark bad pixels，產生 ISP runtim
 ISP cfg : /mnt/userdata/isp_atto640_0.cfg
 DPC bin : /mnt/userdata/thermal_op/dpc_table.bin
 ```
+
+每次啟動或 Restart Liveview 時，等 VideoCapture 和 VideoProc 都啟動後，才載入 DPC 表並套用 `bpr_correction`，接著才執行啟動 FFC 和正常取像。即使 BPR 關閉也會載入表格，方便稍後開啟。若檔案不存在或格式錯誤，會保留 ISP 原表並套用 CFG 開關。
+
+UART 顯示 `DPC read-back verified` 時，表示 ISP API 讀回的整張表和開關符合寫入值。若寫入或讀回失敗，程式會嘗試還原原表和開關，記錄錯誤並繼續預覽。實際補點效果需以一般 Snapshot 的 Input RAW 檢查，BPR 校正擷取會暫時停用 DPC。
 
 BPR 選單：
 
@@ -387,7 +391,9 @@ Liveview 啟動時先準備第一張補償表。之後每隔 `tdc_interval_sec`�
 
 在 Toolkit 的 **Serial Terminal → Device Settings → TDC** 或 UART 的 **TDC setting** 分別調整 Sensor 和 Lens 的參考溫度。當 TDC 啟用時，存檔會立即排程背景重算。影像沿用上一張有效表直到新表完成。`GET tdc status` 顯示補償表的參考溫度及是否等待更新。SoC 各自用實測溫度減去該元件的參考溫度，再和現有係數表計算補償。載入舊 CFG 時，缺少的欄位會先沿用舊共用值，沒有共用值時則使用 25.0°C。
 
-同一選單可切換 **Sensor TDC** 和 **Lens TDC**。新的開關狀態於背景更新後在影格間套用，TDC 更新只讀取已啟用元件的溫度。設定變更遇到讀溫或 cache 同步失敗時，先沿用上一張有效表，並在背景重試，兩次排程至少間隔 1 秒。舊 CFG 內的 `tdc_correction` 會成為缺少個別開關的元件預設值。兩路 TDC 都關閉且設定已套用後，RAW worker 跳過 TDC 排程的時鐘讀取與取鎖。
+Sensor 與 Lens 的 TDC 預設皆關閉。上傳 Application CFG 後重啟 Liveview 時，SoC 分別讀取 `tdc_sensor_enable` 和 `tdc_lens_enable`。各路以有效的個別設定為優先，缺少有效設定時沿用舊版 `tdc_correction`，若也未提供有效的舊版設定則關閉。開關值只接受 `0` 或 `1`。
+
+同一選單可切換 **Sensor TDC** 和 **Lens TDC**。新的開關狀態於背景更新後在影格間套用，TDC 更新只讀取已啟用元件的溫度。設定變更遇到讀溫或 cache 同步失敗時，先沿用上一張有效表，並在背景重試，兩次排程至少間隔 1 秒。兩路 TDC 都關閉且設定已套用後，RAW worker 跳過 TDC 排程的時鐘讀取與取鎖。
 
 UART 的 TDC 選單提供 **Calibrate TDC (Toolkit)** 操作指引、**Reload TDC tables** 與個別溫度讀取。
 Liveview 啟動後，UART 選 `5. Run TDC GFX Diagnostic`，或由 Virtual COM 執行 `GET tdc diagnostic`。
