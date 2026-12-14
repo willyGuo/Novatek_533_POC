@@ -117,7 +117,7 @@ START／CANCEL 不帶參數；CAPTURE／FINISH 只接受 LOW 或 HIGH，不帶�
 
 韌體在 `HELLO` 回傳 `bpr_capture:true` 和 DPC 上傳路徑時，Toolkit 在 **Calibration** 提供 **Calibrate BPR**。可在子視窗調整 **BPR Parameters**。開啟 Liveview 和快門，再按 **Start Calibration** 保存並套用參數，依序對準充滿畫面的穩定黑體並按 **Capture Low**（25 °C）及 **Capture High**（50 °C）。兩組各用 `EXEC raw RECORD original 12 BPR` 擷取 12 張 PC 已確認保存的 RAW。
 
-BPR 擷取開始前會暫停 ISP DPC，並丟棄管線內尚未更新的影像。擷取期間會暫緩 FFC，避免在 DPC 停用時更新補償表。每組擷取完成、停止或失敗時，恢復先前 ISP DPC 狀態。若快門關閉或 ISP DPC 無法停用，裝置分別回覆 `BPR_SHUTTER_CLOSED` 或 `BPR_DPC_BYPASS_FAILED`。
+BPR 取樣直接使用未補點的 VCAP RAW。擷取期間暫緩 FFC，完成、取消或失敗後自動結束旁路，保留原本的 `bpr_correction` 設定。快門關閉時回覆 `BPR_SHUTTER_CLOSED`。
 
 Toolkit 取 Low 第一張作為 Temperature A、High 第一張作為 Temperature B、Low 全部 12 張供 NETD，執行現有 Bad pixel calibration。成功輸出的 `dpc_table.bin` 會由既有 File Transfer 上傳。存檔後會重新載入 DPC 並保留 BPR 開關狀態。
 
@@ -151,7 +151,7 @@ Toolkit 等原本的 COM 消失且偵測到單一 USB DFU 裝置（`VID:PID 07b4
 | `tdc_lens` | `/mnt/userdata/thermal_op/LC_value.bin` |
 | `ffc_shading` | `/mnt/userdata/thermal_op/ffc_shading.bin` |
 
-CFG 最多 2 MiB。DPC 必須是 16,384 bytes 的 Novatek SIE 表，韌體會檢查列標記、座標順序與結尾。兩種檔案都會驗證長度與 CRC32，再以同目錄暫存檔原樣替換，原檔保留為 `.bak`。PC 收到完成回覆後顯示 **Saved**。
+CFG 最多 2 MiB。DPC 必須是 16,384 bytes 的 Novatek SIE 表，韌體會檢查列標記、640×480 座標範圍、順序與結尾。兩種檔案都會驗證長度與 CRC32，再以同目錄暫存檔原樣替換，原檔保留為 `.bak`。PC 收到完成回覆後顯示 **Saved**。
 
 上傳 `app_cfg` 時可省略 `fps`。若有指定，每一筆都必須為 30 或 60。只要有一筆無效，`FILE END` 就回覆 `CFG_INVALID_FPS`，裝置保留原設定檔。舊欄位 `runtime_skip_frames` 會被忽略。
 
@@ -210,7 +210,7 @@ RAW_BEGIN metadata：
 
 `session_id` 識別一次 Snapshot、Recording 或單張 NUC 擷取，`link_session` 識別本次 HELLO 協商。一般擷取以兩者和 kind 歸組，`timestamp_us` 來自 SDK frame timestamp。Recording 的 `frame_index` 從 0 起算。NUC 單張擷取的 `frame_index` 和 `timestamp_us` 為 0。`sensor_bits=12` 表示感測器名義範圍，傳輸保留完整 UINT16。
 
-韌體在 HELLO 回傳 `ffc_raw_capture:true` 時，Toolkit 的 Calibration 提供 **Run FFC + Save RAW**。533 將此次取樣保留在 RAM，重新打開快門後使用同一個 snapshot session 傳回四組 `ffc_original` 和 `ffc_input`。每組兩檔共用 `frame_index`（1～4）和擷取的 `timestamp_us`。Original 是 VCAP RAW，FFC 輸入則是經當下啟用的 TDC／NUC 後實際用來平均的 RAW。完成事件記錄 `saved`、`target` 和 `ffc_calibration_ok`。若四組取樣完整且快門重新打開，即使後段校正驗證失敗仍可取回 RAW。
+韌體在 HELLO 回傳 `ffc_raw_capture:true` 時，Toolkit 的 Calibration 提供 **Run FFC + Save RAW**。533 將此次取樣保留在 RAM，重新打開快門後使用同一個 snapshot session 傳回四組 `ffc_original` 和 `ffc_input`。每組兩檔共用 `frame_index`（1～4）和擷取的 `timestamp_us`。Original 是依 BPR 開關補點後的 VCAP RAW，FFC 輸入則是經當下啟用的 TDC／NUC 後實際用來平均的 RAW。完成事件記錄 `saved`、`target` 和 `ffc_calibration_ok`。若四組取樣完整且快門重新打開，即使後段校正驗證失敗仍可取回 RAW。
 
 RAW_DATA 每包最多 16384 bytes。640×480 RAW 共 614400 bytes，38 包 DATA。533 可將 RAW_DATA 表頭與 payload 合成一次 CDC 寫入，合併長度需在 USB 封包邊界前結束。RAW_END payload 如下。
 

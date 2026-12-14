@@ -3,7 +3,7 @@
 `Tiffany_thermal` 是 Novatek NS02302 Linux 平台上的 thermal sensor 整合程式，包含：
 
 - Thermal liveview
-- BPR／ISP DPC 壞點校正
+- BPR／CPU 壞點校正
 - NUC 兩點式非均勻性校正
 - FFC shutter offset 校正
 - 設定檔保存與開機載入
@@ -26,7 +26,8 @@ Tiffany_thermal/
 ├─ Config/
 │  └─ app_config.c               tiffany_thermal.cfg 讀寫
 ├─ Correction/
-│  ├─ BPR/bpr.c                  DPC table 產生、載入與 runtime enable
+│  ├─ BPR/bpr.c                  DPC 表校正與硬體 DPC 停用
+│  ├─ BPR/bpr_cpu.c              壞點表載入與 CPU 補點
 │  ├─ NUC/nuc.c                  NUC K/B table 校正、載入與套用
 │  └─ FFC/ffc.c                  shutter offset table 產生與套用
 ├─ Enhancement/
@@ -192,7 +193,7 @@ Liveview 先等待感測器穩定 2 秒，再確認 JPEG 緩衝區可用。取�
 
 有效影像區為 `640x480`，little-endian UINT16，每檔 `614400 bytes`，保留 16-bit container，沒有額外 shift 或壓成 8-bit：
 
-- Original：`snapshot_NNNN_input_raw16_640x480.raw`，校正前的 VCAP RAW。
+- Original：`snapshot_NNNN_input_raw16_640x480.raw`，依 BPR 開關補點後、TDC 前的 VCAP RAW。
 - Corrected：`snapshot_NNNN_corrected_raw16_640x480.raw`，經過已啟用的 TDC／NUC／FFC，保留 AGC 前的 UINT16 數值。三項皆關閉時等於 Original。
 - AGC：`snapshot_NNNN_agc_output_raw16_640x480.raw`，需要 Histogram 或 Weighted Mapping，由 CPU 產生 RAW12。
 
@@ -203,7 +204,7 @@ RAW worker 只在釋放來源 frame 前複製到固定 RAM buffer；USB 傳輸�
 即時 RAW pipeline：
 
 ```text
-VCAP RAW (Original)
+VCAP RAW -> optional CPU BPR (Original)
   -> optional TDC -> optional NUC -> optional FFC
   -> Corrected RAW
   -> AGC Off (GFX x16) / CPU LUT / ISP Tone Curve
@@ -286,7 +287,7 @@ agc_histogram_p1_p99_enable=0
 | `fps` | ATTO640 及 UVC 幀率，可設 `30` 或 `60`，預設 `30`，開機或重啟 Liveview 時生效。若裝置上的 CFG 寫入無效幀率，會提示並採用 30 FPS |
 | `startup_skip_frames` | 每次 Liveview Start／Restart 後先跳過的 frame 數，預設 `30` |
 | `nuc_correction` | NUC runtime on/off |
-| `bpr_correction` | ISP DPC/BPR runtime on/off |
+| `bpr_correction` | CPU BPR 即時開關 |
 | `bpr_threshold` | BPR calibration threshold，單位為 RAW8 DN，預設 `15` |
 | `ffc_correction` | 是否套用 FFC 補償，預設為 `1` |
 | `ffc_startup_enable` | 啟動略幀結束後是否先校正一次，預設為 `1`。修改後於下次 Liveview Start／Restart 生效 |
@@ -303,7 +304,7 @@ agc_histogram_p1_p99_enable=0
 
 ## BPR／DPC
 
-BPR 使用 Novatek DPC library 找出 bright/dark bad pixels，產生 ISP runtime 使用的 DPC table。
+UART 校正與 Toolkit 均沿用 Novatek 格式的 16,384 byte 壞點表。Liveview 使用 CPU 補點。
 
 固定路徑：
 
@@ -312,9 +313,11 @@ ISP cfg : /mnt/userdata/isp_atto640_0.cfg
 DPC bin : /mnt/userdata/thermal_op/dpc_table.bin
 ```
 
-啟動或重新啟動 Liveview 時，SoC 先重載 ISP CFG，接著載入 DPC 表並恢復載表前的 BPR 開關，再套用 Application CFG 的 `bpr_correction`，最後啟動 VideoCapture 和 VideoProc。若 DPC 檔案不存在或格式錯誤，啟動時會保留 ISP 原表並繼續套用 CFG。
+啟動 Liveview 時，APP 重載 ISP CFG 後關閉硬體 DPC，並於 VideoCapture 和 VideoProc 啟動後再次檢查 IQ 開關。停用失敗時停止啟動，以免重複補點。建議 ISP CFG 的 `[DPC]` 使用 `enable=0`，由 Application CFG 的 `bpr_correction` 控制 CPU 補點。
 
-要使用硬體補點，請在 `S10_SysInit2` 載入 `nvt_iq.ko` 時設定 `iq_dpc_en=1`。若 ISP 未回傳完整表格，NUC 仍可能完成。請用一般 Snapshot 的 Input RAW 確認實際補點效果，BPR 校正擷取會暫時停用 DPC。
+載表時先排除所有列在表內的壞點。每個壞點優先選左右兩個有效像素，其次選上下或對角。邊界與密集壞點找不到對稱像素時，依曼哈頓距離選最近兩個有效像素。每幀只更新表內座標，取兩個值的平均並四捨五入。缺表、啟動載表失敗、空表或開關關閉時略過補點。
+
+CPU 在取得 VCAP 影格後、TDC 前，以非快取映射直接修補 RAW16，不另複製整幀。一般 Original RAW、NUC 校正與 FFC 取樣使用補點後的輸入。BPR 校正擷取保留未補點影像。可用一般 Snapshot 的 Original RAW 比較開關前後的壞點數值。
 
 BPR 選單：
 
@@ -329,14 +332,14 @@ BPR menu
 功能說明：
 
 - `Bright/Dark BPR calibration`：依序取得 bright 與 dark calibration RAW，產生並保存 `dpc_table.bin`。
-- `Reload BPR table` 從 `/mnt/userdata/thermal_op/dpc_table.bin` 載入 DPC 表。韌體檢查檔案大小與格式，暫停補點寫入表格，再恢復並確認原開關。若 ISP 讀回的表格內容不同，UART 會提示無法確認硬體補點，校正可繼續。寫入、讀取失敗或最終開關不符時，韌體會嘗試回復原表及開關並回報錯誤。
+- `Reload BPR table` 重新讀取壞點表，檢查檔案長度、座標範圍、排序和結尾。驗證成功後替換 CPU 補點座標，失敗則保留目前的表。
 - `BPR debug on/off`：控制 DPC library log 與 `/mnt/userdata/` RAW dump。
 
 BPR 開關與 Bright/Dark 校正門檻位於 `CFG Setting -> BPR setting`。
 
 手動 `Bright/Dark BPR calibration` 會先等正在執行的 FFC 完成，再暫停週期性 FFC。校正結束後會按 `shutter_interval_sec` 重新計時。
 
-BPR calibration 產生 table；runtime 是否補點則由 `bpr_correction` 控制。TY640 RAW14 以 LSB 對齊方式存放在 RAW16 container，每個 pixel 佔 2 bytes；DPC table 產生流程會取有效資料的 bit 13..6 轉成 RAW8，供 calibration library 使用，但 liveview runtime RAW pipeline 仍維持 RAW16，並不因此改成 RAW8。
+ATTO640 使用 RAW16 容器存放 12 位元資料。UART 校正會取 bit 11..4 轉成 RAW8 供校正函式庫使用，Liveview 補點保留 RAW16 格式。
 
 ## NUC
 
@@ -480,7 +483,7 @@ PC 沒有開啟 UVC 預覽時，顯示執行緒仍會核對 VideoProc 完成訊�
 
 開啟預覽時，每個影格在鏡像處理前記下目前的 UVC session。JPEG 完成時核對 timestamp，複製和交付 USB 時核對 session。關閉再重開預覽會丟棄尚未交付的舊影格。每次最多一張 YUV 送入 JPEG，等待上限為 500 ms。逾時會停止管線並保留 YUV／VPE output，直到編碼器成功停止。實際 USB 重連、JPEG timestamp 和 FPS 仍需上板驗證。
 
-共用記憶體池配置 19 個 RAW block 與 8 個 YUV block。RAW 配置包含 14 個熱影像處理緩衝區、2 個 RAWALL 輸入位置，並依 SDK 平行擷取範例為 VCAP 預留 `2 + VCAP_OUTPUT_DEPTH` 個 block。輸出佇列深度維持 1，因此 VCAP 預留 3 個 block。YUV 配置包含 2 個鏡像輸出位置，避免初始化早於讀取 CFG 時配置不足。
+共用記憶體池配置 21 個 RAW block 與 8 個 YUV block。RAW 配置包含 14 個熱影像處理緩衝區、2 個 RAWALL 輸入位置，並依 SDK 平行擷取範例為 VCAP 預留 `2 + VCAP_OUTPUT_DEPTH` 個 block。輸出佇列深度為 3，因此 VCAP 預留 5 個 block。YUV 配置包含 2 個鏡像輸出位置，避免初始化早於讀取 CFG 時配置不足。
 
 停止時依序釋放資源。若模組、ISP、記憶體池或 HDAL common 釋放失敗，UART 會提示重試 Stop，並保留尚未完成的步驟。後續重試會略過已釋放的資源。
 
@@ -632,7 +635,7 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 |---|---|---|
 | `/mnt/userdata/tiffany_thermal.cfg` | 使用者設定 | 設定時立即保存；Liveview Start／Restart 或開機時載入 |
 | `/mnt/userdata/isp_atto640_0.cfg` | ISP cfg，包含 Gamma 完整參數與預設 enable | Liveview 啟動時載入；Gamma menu 只暫時修改目前 runtime enable |
-| `/mnt/userdata/thermal_op/dpc_table.bin` | BPR/DPC table | Toolkit 上傳完成後載入 ISP。Liveview 啟動、NUC 校正開始或手動 Reload BPR table 時也會載入 |
+| `/mnt/userdata/thermal_op/dpc_table.bin` | BPR/DPC table | Toolkit 上傳完成後更新 CPU 補點座標。Liveview 啟動、NUC 校正開始或手動 Reload BPR table 時也會載入 |
 | `/mnt/userdata/thermal_op/K.bin` | 固定 NUC gain table（Q7） | 兩點校正或 Toolkit 上傳後成對載入。Liveview 啟動或手動 reload 時也會載入 |
 | `/mnt/userdata/thermal_op/B.bin` | 固定 NUC additive offset table | 與 K.bin 成對載入 |
 | `/mnt/userdata/thermal_op/ffc_shading.bin` | FFC Shading 表 | 校正或 Toolkit 上傳後載入。可用 Toolkit 下載備份 |
@@ -652,7 +655,7 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 
 - `Pipeline/liveview.c` 才是目前整合版 liveview owner；不要誤改根目錄舊版 sample。
 - NUC 與 FFC 的校正順序維持不變，符合條件時共用一次 GFX 減法。用 `combined_reused` 確認本次量測實際節省的次數。
-- BPR 的 `dpc_table.bin` 屬於 ISP DPC；NUC/FFC table 屬於 thermal RAW 校正，三者用途不同。
+- BPR 的 `dpc_table.bin` 提供 CPU 補點座標；NUC/FFC table 屬於 thermal RAW 校正，三者用途不同。
 - FFC 使用 GFX 的 `MINUS_SHF`、`PLUS_SHF`，需在實機確認 signed offset 與飽和值。
 - 命令列 `?` help 的參數順序目前和 source 實際解析順序不一致。
 - `hd_gfx_init()`／`hd_gfx_uninit()` 已納入 liveview start/stop；shutter GPIO fd 目前仍沒有公開的 deinit/close 流程。

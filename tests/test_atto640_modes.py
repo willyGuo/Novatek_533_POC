@@ -93,9 +93,12 @@ static void check_mode(CTL_SEN_MODE mode, UINT32 rate, UINT32 mclk, UINT32 pclk)
     assert(para.mode == mode && thermal.mode == mode && thermal.two_byte_r_shift == 1);
     assert(thermal.rx_mode == CTL_SEN_THERMAL_RX_DECODE_MODE_DVP_14BIT);
     memset(regs, 0, sizeof(regs));
+    regs[0x56] = regs[0x62] = 0xff;
     reads = writes = delay_us = 0;
     assert(sen_chg_mode_atto640(0, change) == E_OK);
     assert(writes == 21 && reads == 1 && delay_us == 2042000);
+    assert(regs[0x56] == 0x00);
+    assert(regs[0x62] == 0x00);
     assert(regs[0x40] == 0x57 && regs[0x4c] == 1 && regs[0x4d] == 0x67);
     sen_get_fps_atto640(0, &fps);
     assert(fps.cur_fps == rate && fps.chg_fps == rate);
@@ -132,7 +135,7 @@ int main(void)
     sen_get_speed_atto640(0, &power);
     assert(power.mode == CTL_SEN_MODE_1 && power.mclk == 38383838);
     check_mode(CTL_SEN_MODE_1, 3000, 38383838, 9595960);
-    puts("PASS: ATTO640 30/60/30 mode, clocks, Gain/GSK and failed I2C transition");
+    puts("PASS: ATTO640 30/60/30 mode, interframe, interline, clocks, Gain/GSK and failed I2C transition");
 }
 """
 

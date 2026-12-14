@@ -69,7 +69,7 @@ def main():
         a = source.index('/* Call under g_manual_calibration_lock')
         b = source.index('static void raw_cpu_output_frame', a)
         copy_start = source.index('static const uint16_t *raw_active_row(')
-        copy_end = source.index('static int snapshot_get_next_id(', copy_start)
+        copy_end = source.index('static HD_RESULT liveview_apply_bpr(', copy_start)
         (tmp / "worker.inc").write_text(source[copy_start:copy_end] + source[a:b], encoding="utf-8")
         controller = []
         for start, end in [

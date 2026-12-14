@@ -25,7 +25,6 @@ enum {
 	LIVEVIEW_RAW_START_BUSY = -3,
 	LIVEVIEW_RAW_START_AGC_DISABLED = -4,
 	LIVEVIEW_RAW_START_SHUTTER_CLOSED = -6,
-	LIVEVIEW_RAW_START_DPC_BYPASS_FAILED = -7,
 };
 int liveview_remote_snapshot(int stage,uint32_t request_id);
 int liveview_remote_record_start(int stage,unsigned count,uint32_t request_id);

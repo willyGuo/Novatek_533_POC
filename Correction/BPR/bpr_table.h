@@ -18,12 +18,12 @@ static inline int bpr_dpc_table_valid(const unsigned char *table, size_t size)
                 table[i + 2] == 0 && table[i + 3] == 0;
         if (word & 0x8000) {
             int next_y = word & 0x7fff;
-            if (next_y <= y || (y >= 0 && last_x < 0))
+            if (next_y >= (int)BPR_RAW_HEIGHT || next_y <= y || (y >= 0 && last_x < 0))
                 return 0;
             y = next_y;
             last_x = -1;
         } else {
-            if (y < 0 || word <= last_x || ++points > BPR_DPC_MAX_POINTS)
+            if (y < 0 || word >= (int)BPR_RAW_WIDTH || word <= last_x || ++points > BPR_DPC_MAX_POINTS)
                 return 0;
             last_x = word;
         }

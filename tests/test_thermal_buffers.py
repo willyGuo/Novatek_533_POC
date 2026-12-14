@@ -48,7 +48,7 @@ static unsigned next, fail_block, fail_stage, unmap_error, release_error, syncs,
 static int worker, g_liveview_mirror, mem_error;
 static int fails(unsigned stage) { return fail_stage == stage && next == fail_block; }
 static int hd_common_mem_init(const HD_COMMON_MEM_INIT_CONFIG *cfg) {
-    assert(VCAP_OUTPUT_DEPTH == 1 && COUNT == 16);
+    assert(VCAP_OUTPUT_DEPTH == 3 && COUNT == 16);
     assert(cfg->pool_info[0].blk_cnt == COUNT + 2U + VCAP_OUTPUT_DEPTH);
     assert(cfg->pool_info[1].blk_cnt == 8);
     assert(cfg->pool_info[2].blk_cnt == 5);
@@ -133,7 +133,7 @@ int main(void) {
         mem_error = 0;
         assert(mem_init() == HD_OK && mem_exit() == HD_OK);
     }
-    puts("PASS: RAW/YUV pools reserve 19/8 blocks at VCAP depth 1 across mirror changes and preserve SDK errors");
+    puts("PASS: RAW/YUV pools reserve 21/8 blocks at VCAP depth 3 across mirror changes and preserve SDK errors");
     for (fail_stage = GET_NULL; fail_stage <= CACHE; ++fail_stage) {
         for (fail_block = 1; fail_block <= COUNT; ++fail_block) {
             next = 0;

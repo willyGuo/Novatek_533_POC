@@ -143,6 +143,16 @@ static int raw_cpu_read_close(VIDEO_LIVEVIEW *stream, const RAW_CPU_READ *read)
     mapped=0;
     return HD_OK;
 }
+static int bpr_active, bpr_calls;
+static int bpr_cpu_active(void) { return bpr_active; }
+static int liveview_apply_bpr(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *frame)
+{
+    (void)stream;
+    assert(held && !mapped);
+    ++bpr_calls;
+    ((UINT16 *)frame->phy_addr[0])[0]=1400;
+    return HD_OK;
+}
 static int liveview_run_ffc_gfx_test(VIDEO_LIVEVIEW *s, UINT32 stride)
 { (void)s; (void)stride; return 0; }
 static int liveview_cap_pull(VIDEO_LIVEVIEW *s, HD_VIDEO_FRAME *f, int timeout)
@@ -476,6 +486,14 @@ int main(void)
     free(diagnostic.frames);
     vary_raw=0;
     puts("PASS: exact four original and pre-FFC samples, matching timestamps, reopen and average");
+    padded_rows=0; nuc_enabled=1;
+    reset_capture(&stream);
+    bpr_active=1;
+    assert(liveview_capture_ffc_average(&stream,0,scratch,NULL)==0);
+    assert(bpr_calls==32 && pulled==released && scratch[0]==1420);
+    bpr_active=0;
+    puts("PASS: CPU BPR before NUC for every FFC shading sample");
+    padded_rows=1;
     reset_capture(&stream); raw_constant=65535; nuc_enabled=0;
     memset(scratch,0x5a,BYTES);
     assert(liveview_capture_ffc_average(&stream,0,NULL,NULL)==0);

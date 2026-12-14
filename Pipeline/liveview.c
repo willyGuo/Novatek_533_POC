@@ -91,7 +91,7 @@
 #define SNAPSHOT_FRAME_BYTES          \
 	((size_t)RAW_ACTIVE_W * RAW_ACTIVE_H * sizeof(UINT16))
 
-#define VCAP_OUTPUT_DEPTH 1U
+#define VCAP_OUTPUT_DEPTH 3U
 #define RAW_INPUT_SLOT_COUNT 2U
 #define THERMAL_BUFFER_COUNT 14U
 #define FFC_AVERAGE_FRAME_COUNT LIVEVIEW_FFC_RAW_COUNT
@@ -638,9 +638,7 @@ static struct {
     uint32_t request_id, capture_id, link_session;
     UINT64 timestamp_us;
     int event_pending;
-    int bpr_capture, bpr_restore;
-    UINT64 bpr_ready_ms;
-    unsigned bpr_discard_frames;
+    int bpr_capture;
 	const char *reason;
 } g_raw_recording;
 
@@ -1029,8 +1027,8 @@ static HD_RESULT raw_cpu_read_fixed(const HD_VIDEO_FRAME *frame, RAW_CPU_READ *r
 		HD_COMMON_MEM_DMA_FROM_DEVICE) : HD_OK;
 }
 
-static HD_RESULT raw_cpu_read_open(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *frame,
-	RAW_CPU_READ *read)
+static HD_RESULT raw_cpu_open(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *frame,
+	RAW_CPU_READ *read, int patch_vcap)
 {
 	const UINT32 row_bytes = RAW_SIZE_W * sizeof(uint16_t);
 	if (!stream || !frame || !frame->phy_addr[0] ||
@@ -1047,7 +1045,7 @@ static HD_RESULT raw_cpu_read_open(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME 
 	/* Read only the address pair for the matching buffer. AGC output
 	 * is still owned by the CPU; correction output was written by DMA. */
 	const HD_COMMON_MEM_VB_BLK block = frame->blk;
-	if (block) {
+	if (!patch_vcap && block) {
 		if (block == stream->thermal_agc_histogram_p1_p99_out_blk)
 			return raw_cpu_read_fixed(frame, read, stream->thermal_agc_histogram_p1_p99_out_pa,
 				stream->thermal_agc_histogram_p1_p99_out_va, plane_height, 0);
@@ -1066,14 +1064,16 @@ static HD_RESULT raw_cpu_read_open(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME 
 	if (frame->phy_addr[0] < map_pa) return HD_ERR_NG;
 	UINTPTR offset = frame->phy_addr[0] - map_pa;
 	UINT64 plane_size = (UINT64)stride * plane_height;
-	if ((offset & 1U) || offset > UINT_MAX || plane_size > UINT_MAX - offset)
+	if ((frame->phy_addr[0] & 1U) || (offset & 1U) || offset > UINT_MAX || plane_size > UINT_MAX - offset)
 		return HD_ERR_NG;
 	UINT32 map_size = (UINT32)(plane_size + offset);
-	UINTPTR va = (UINTPTR)hd_common_mem_mmap(HD_COMMON_MEM_MEM_TYPE_CACHE, map_pa, map_size);
+	/* Sparse VCAP writes use a noncached map only for this lease. */
+	UINTPTR va = (UINTPTR)hd_common_mem_mmap(patch_vcap ?
+		HD_COMMON_MEM_MEM_TYPE_NONCACHE : HD_COMMON_MEM_MEM_TYPE_CACHE, map_pa, map_size);
 	if (!va || va == (UINTPTR)-1) return HD_ERR_NG;
 	stream->raw_read_map_va = va;
 	stream->raw_read_map_size = map_size;
-	ret = hd_common_mem_cache_sync((void *)va, map_size, HD_COMMON_MEM_DMA_FROM_DEVICE);
+	ret = patch_vcap ? HD_OK : hd_common_mem_cache_sync((void *)va, map_size, HD_COMMON_MEM_DMA_FROM_DEVICE);
 	if (ret != HD_OK) {
 		raw_cpu_unmap(stream);
 		return ret;
@@ -1081,6 +1081,12 @@ static HD_RESULT raw_cpu_read_open(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME 
 	read->temporary = 1;
 	read->data = (const uint16_t *)(va + offset);
 	return HD_OK;
+}
+
+static HD_RESULT raw_cpu_read_open(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *frame,
+	RAW_CPU_READ *read)
+{
+	return raw_cpu_open(stream, frame, read, 0);
 }
 
 static HD_RESULT raw_cpu_read_close(VIDEO_LIVEVIEW *stream, const RAW_CPU_READ *read)
@@ -1113,6 +1119,20 @@ static int copy_active_raw_frame(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *f
 		return -1;
 	copy_active_rows(&read, dst);
 	return raw_cpu_read_close(stream, &read) == HD_OK ? 0 : -1;
+}
+
+/* VCAP is unbound. Only the RAW worker owns the frame until release.
+ * Finish the CPU stores before any GFX read or cached snapshot mapping. */
+static HD_RESULT liveview_apply_bpr(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *frame)
+{
+	_Static_assert(RAW_SIZE_W == BPR_RAW_WIDTH && RAW_SIZE_H == BPR_RAW_HEIGHT,
+		"CPU BPR coordinates must match VCAP");
+	RAW_CPU_READ map;
+	if (raw_cpu_open(stream, frame, &map, 1) != HD_OK)
+		return HD_ERR_NG;
+	bpr_apply((volatile uint16_t *)map.data, map.stride / sizeof(uint16_t));
+	__sync_synchronize();
+	return raw_cpu_read_close(stream, &map);
 }
 
 static int snapshot_get_next_id(UINT32 *id)
@@ -1172,13 +1192,10 @@ static void raw_recording_stop_locked(const char *reason)
 }
 
 /* Finish before reporting completion so a new capture or file upload can start. */
-static void raw_recording_restore_bpr_locked(void)
+static void raw_recording_finish_bpr_locked(void)
 {
 	if (!g_raw_recording.bpr_capture || g_raw_recording.active)
 		return;
-	if (g_raw_recording.bpr_restore && bpr_set_isp_enabled(1, NULL) != 0)
-		g_raw_recording.reason = "Could not restore ISP DPC after BPR capture";
-	g_raw_recording.bpr_restore = 0;
 	__atomic_store_n(&g_raw_recording.bpr_capture, 0, __ATOMIC_RELEASE);
 }
 
@@ -1193,23 +1210,16 @@ static int raw_recording_transfer_pending(void)
 
 /* Reserve before producing an optional RAW12 image. Busy is also the
  * start gate for new snapshots/recordings while this frame is prepared. */
-static unsigned raw_recording_reserve(void)
+static unsigned raw_recording_reserve(int bpr_bypassed)
 {
 	if (!__atomic_load_n(&g_raw_recording.active, __ATOMIC_ACQUIRE)) return 0;
 	unsigned stage_mask = 0;
 	pthread_mutex_lock(&g_snapshot_writer.lock);
-	if (!g_raw_recording.active) goto done;
-	if (g_raw_recording.bpr_capture) {
-		if (gpio_shutter_get_state() != GPIO_SHUTTER_OPEN) {
-			raw_recording_stop_locked("Shutter closed during BPR capture");
-			goto done;
-		}
-		if (g_raw_recording.bpr_discard_frames) {
-			g_raw_recording.bpr_discard_frames--;
-			goto done;
-		}
-		if (liveview_get_time_ms() < g_raw_recording.bpr_ready_ms)
-			goto done;
+	/* A new recording may have arrived after this frame was processed. */
+	if (!g_raw_recording.active || g_raw_recording.bpr_capture != bpr_bypassed) goto done;
+	if (bpr_bypassed && gpio_shutter_get_state() != GPIO_SHUTTER_OPEN) {
+		raw_recording_stop_locked("Shutter closed during BPR capture");
+		goto done;
 	}
 	if (g_snapshot_writer.busy) {
 		g_raw_recording.skipped++;
@@ -1316,7 +1326,7 @@ static void *snapshot_writer_thread(void *arg)
             pthread_cond_wait(&g_snapshot_writer.cond,&g_snapshot_writer.lock);
         if (!g_snapshot_writer.pending) {
             if (g_raw_recording.event_pending) {
-                raw_recording_restore_bpr_locked();
+                raw_recording_finish_bpr_locked();
                 record_event_json(event,sizeof(event)); request_id=g_raw_recording.request_id;
                 g_raw_recording.event_pending=0;
                 pthread_mutex_unlock(&g_snapshot_writer.lock);
@@ -1342,7 +1352,7 @@ static void *snapshot_writer_thread(void *arg)
                 /* The in-flight frame can fail after a Stop request. */
                 g_raw_recording.reason = reason;
             }
-            raw_recording_restore_bpr_locked();
+            raw_recording_finish_bpr_locked();
             record_event_json(event,sizeof(event)); g_raw_recording.event_pending=0;
         } else snprintf(event,sizeof(event),"{\"event\":\"snapshot_complete\",\"ok\":%s,\"session_id\":%u,\"link_session\":%u}",
             ret?"false":"true",g_snapshot_writer.capture_id,g_snapshot_writer.link_session);
@@ -1904,7 +1914,8 @@ static int liveview_capture_ffc_average(VIDEO_LIVEVIEW *stream,
             printf("FFC calibration capture failed: frame=%u error=%d\n", frame + 1U, status);
             goto done;
         }
-        if (tdc_is_active()) {
+        if (bpr_cpu_active()) status = liveview_apply_bpr(stream, &captured);
+        if (status == HD_OK && tdc_is_active()) {
             status = tdc_apply(current, &tdc_frame, stream->thermal_tdc_out.pa,
                 stream->thermal_tdc_out.blk, RAW_SIZE_W, RAW_SIZE_H);
             if (status == HD_OK && tdc_frame.phy_addr[0] != current->phy_addr[0])
@@ -2437,8 +2448,6 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 	 * The selected slot therefore can't belong to the preceding submission. */
 	raw_slot = &p_stream0->raw_input_slots[p_stream0->raw_input_next_slot];
 
-	liveview_service_raw_copy(p_stream0, &vcap_video_frame);
-
 	/*
 	 * A calibration callback first waits for any in-flight correction here,
 	 * then marks manual calibration active. While active, keep pulling VCAP
@@ -2449,11 +2458,20 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 	correction_lock_held = 1;
 	correction_epoch = __atomic_load_n(&g_correction_calibration_generation, __ATOMIC_RELAXED);
 
+	const int bpr_bypassed = liveview_bpr_capture_active();
+	const int bpr_active = !bpr_bypassed && bpr_cpu_active();
+	if (bpr_active && liveview_apply_bpr(p_stream0, &vcap_video_frame) != HD_OK) {
+		printf("CPU BPR could not map or release the VCAP frame\n");
+		liveview_request_fault_stop(p_stream0, 0);
+		goto release_vcap_frame;
+	}
+	/* NUC and normal Original RAW consume the same patched input. */
+	liveview_service_raw_copy(p_stream0, &vcap_video_frame);
 	const int manual_calibration = g_manual_calibration_active;
 	const int tdc_active = tdc_is_active();
 	const int nuc_enabled = nuc_is_enabled();
 	const int ffc_enabled = ffc_is_enabled();
-	/* Corrections: VCAP -> optional TDC -> optional NUC -> optional FFC. */
+	/* Corrections: VCAP -> optional CPU BPR -> optional TDC -> optional NUC -> optional FFC. */
 	if (!manual_calibration && tdc_active) {
 		ret = tdc_apply(current_frame,
 				&tdc_video_frame,
@@ -2536,7 +2554,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
         unsigned tag = (unsigned)tdc_active |
             ((unsigned)nuc_enabled << 1) |
             ((unsigned)(ffc_enabled && ffc_state.table_ready) << 2) |
-            ((unsigned)bpr_is_enabled() << 3) |
+            ((unsigned)bpr_active << 3) |
             ((unsigned)manual_calibration << 4);
         if (generation != p_stream0->raw_history_generation ||
             tag != p_stream0->raw_correction_tag ||
@@ -2561,7 +2579,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 	int use_isp_tone = 0;
 	/* A separate correction buffer can outlive the VCAP lease. Keep the
 	 * original only for pending RAW snapshots or recordings. */
-	if (record_frame) record_stages = raw_recording_reserve();
+	if (record_frame) record_stages = raw_recording_reserve(bpr_bypassed);
 	const unsigned capture_stages = record_stages |
 		__atomic_load_n(&p_stream0->cap_snap, __ATOMIC_ACQUIRE);
 	if (!capture_stages && current_frame != &vcap_video_frame) {
@@ -2625,9 +2643,9 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 	current_frame = &mul16_video_frame;
 
 	/* A request arriving after the source return or before AGC output is
-	 * available waits for the next eligible frame. */
+	 * available waits for the next eligible frame. Never snapshot a BPR bypass frame. */
 	const int raw_capture_ready = p_stream0->cap_lease.held;
-	const unsigned snapshot_stages = raw_capture_ready ?
+	const unsigned snapshot_stages = raw_capture_ready && !bpr_bypassed ?
 		__atomic_load_n(&p_stream0->cap_snap, __ATOMIC_ACQUIRE) : 0;
 	if (snapshot_stages && (!(snapshot_stages & 4U) || !agc_enabled || snapshot_agc_output_frame) &&
 	    __atomic_exchange_n(&p_stream0->cap_snap, 0U, __ATOMIC_ACQ_REL) &&
@@ -2983,11 +3001,13 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 		isp_cfg_loaded = 1;
 	}
 
-	ret = bpr_load_table();
-	if (ret != 0) {
-		printf("load BPR table from SD failed=%d; keep ISP cfg table\n", ret);
-		ret = HD_OK;
+	if (bpr_disable_isp() != 0) {
+		printf("Cannot disable ISP DPC for CPU BPR\n");
+		ret = HD_ERR_NG;
+		goto exit;
 	}
+	if (bpr_load_table() != 0)
+		printf("CPU BPR bypassed: missing or invalid %s\n", BPR_DPC_PATH);
 
 	if (isp_cfg_loaded) {
 		ret = gamma_init_from_isp();
@@ -3134,6 +3154,13 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 	}
 	ctx->proc_started = 1;
 
+	/* Sensor mode startup may have reloaded IQ settings. */
+	if (bpr_disable_isp() != 0) {
+		printf("ISP DPC still enabled after VCAP start\n");
+		ret = HD_ERR_NG;
+		goto exit;
+	}
+
 	// wait thermal stable
 	sleep(2);
 	ret = uvc_output_start(&stream[0].uvc_output);
@@ -3243,6 +3270,7 @@ static HD_RESULT liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)
 	nuc_bind_capture_callback(NULL);
 	nuc_bind_calibration_state_callback(NULL);
 	bpr_bind_calibration_state_callback(NULL);
+	bpr_clear_table();
 	nuc_bind_runtime(0, 0, 0, 0, NULL);
 	ffc_bind_runtime(0, 0, 0);
 	pthread_mutex_lock(&g_raw_copy_lock);
@@ -3868,18 +3896,10 @@ static int liveview_record_start(int stage,unsigned frames,uint32_t request_id,i
     if (ret == LIVEVIEW_RAW_START_OK && g_raw_recording.event_pending)
         ret = LIVEVIEW_RAW_START_BUSY;
     if (ret == LIVEVIEW_RAW_START_OK && bpr_capture) {
-        int was_enabled = 0;
         if (gpio_shutter_get_state() != GPIO_SHUTTER_OPEN)
             ret = LIVEVIEW_RAW_START_SHUTTER_CLOSED;
-        else if (bpr_set_isp_enabled(0, &was_enabled) != 0)
-            ret = LIVEVIEW_RAW_START_DPC_BYPASS_FAILED;
-        else {
-            g_raw_recording.bpr_restore = was_enabled;
-            /* Allow the IQ change to reach VCAP and drain queued frames. */
-            g_raw_recording.bpr_ready_ms = liveview_get_time_ms() + (was_enabled ? 100 : 0);
-            g_raw_recording.bpr_discard_frames = was_enabled ? VCAP_OUTPUT_DEPTH + 1U : 0;
+        else
             __atomic_store_n(&g_raw_recording.bpr_capture, 1, __ATOMIC_RELEASE);
-        }
     }
     if (ret == LIVEVIEW_RAW_START_OK) {
         g_raw_recording.type = stage;

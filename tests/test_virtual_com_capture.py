@@ -25,7 +25,6 @@ typedef uint64_t UINT64;
 typedef int HD_RESULT;
 #define HD_OK 0
 #define HD_ERR_NG (-1)
-#define VCAP_OUTPUT_DEPTH 1U
 #define RAW_ACTIVE_W 2U
 #define RAW_ACTIVE_H 2U
 #define RAW_SIZE_W RAW_ACTIVE_W
@@ -44,14 +43,7 @@ static void usleep(unsigned delay);
 static UINT64 liveview_get_time_ms(void) { return clock_ms; }
 static pthread_mutex_t g_shutter_calibration_lock=PTHREAD_MUTEX_INITIALIZER;
 static GPIO_SHUTTER_STATE shutter_state=GPIO_SHUTTER_OPEN;
-static int dpc_enabled=1, dpc_error=0;
 GPIO_SHUTTER_STATE gpio_shutter_get_state(void) { return shutter_state; }
-static int bpr_set_isp_enabled(int enable,int *previous) {
-    if (dpc_error) return -1;
-    if (previous) *previous=dpc_enabled;
-    dpc_enabled=enable;
-    return 0;
-}
 static int copy_active_raw_frame(VIDEO_LIVEVIEW *stream,const HD_VIDEO_FRAME *f,unsigned char *out,size_t n) { (void)stream; assert(f && n==8);memcpy(out,f->data,n);return 0; }
 static int snapshot_get_next_id(UINT32 *out) { *out=1;return 0; }
 static pthread_mutex_t pc_lock=PTHREAD_MUTEX_INITIALIZER;
@@ -199,7 +191,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *s,int record_frame)
 MAIN = r'''
 static void submit_recording(HD_VIDEO_FRAME *input, HD_VIDEO_FRAME *corrected, HD_VIDEO_FRAME *agc)
 {
-    if (raw_recording_reserve())
+    if (raw_recording_reserve(g_raw_recording.bpr_capture))
         raw_recording_queue(&g_liveview.stream[0], input, corrected, agc);
 }
 static void wait_pc(void)
@@ -276,43 +268,33 @@ static void test_bpr_recording(HD_VIDEO_FRAME *input)
     g_liveview.running=1;
     shutter_state=GPIO_SHUTTER_CLOSED;
     assert(liveview_remote_bpr_record_start(1,2)==LIVEVIEW_RAW_START_SHUTTER_CLOSED);
-    assert(dpc_enabled);
+    assert(!g_raw_recording.bpr_capture);
     shutter_state=GPIO_SHUTTER_OPEN;
-    dpc_error=1;
-    assert(liveview_remote_bpr_record_start(1,2)==LIVEVIEW_RAW_START_DPC_BYPASS_FAILED);
-    assert(dpc_enabled);
-    dpc_error=0;
-
     wait_event(20);
     assert(liveview_remote_bpr_record_start(1,2)==LIVEVIEW_RAW_START_OK);
-    assert(!dpc_enabled);
+    assert(g_raw_recording.bpr_capture);
     assert(liveview_remote_record_start(0,1,3)==LIVEVIEW_RAW_START_BUSY);
-    submit_recording(input,NULL,NULL);
-    submit_recording(input,NULL,NULL);
-    submit_recording(input,NULL,NULL);
-    assert(!raw_recording_transfer_pending()); /* VCAP drain and ISP settling. */
-    clock_ms+=100;
+    assert(!raw_recording_reserve(0)); /* An already patched frame is ineligible. */
+    assert(!raw_recording_transfer_pending());
     reset_pc();
     submit_recording(input,NULL,NULL);wait_pc();
-    assert(!dpc_enabled);
+    assert(g_raw_recording.bpr_capture);
     release_pc(0);wait_idle();
-    assert(dpc_enabled && g_raw_recording.saved==1);
+    assert(!g_raw_recording.bpr_capture && g_raw_recording.saved==1);
     wait_event(2);
 
     assert(liveview_remote_bpr_record_start(1,3)==LIVEVIEW_RAW_START_OK);
-    liveview_remote_bpr_cancel(); /* Disconnect before the first frame. */
+    liveview_remote_bpr_cancel();
     wait_event(3);
-    assert(dpc_enabled);
+    assert(!g_raw_recording.bpr_capture);
 
-    dpc_enabled=0;
     assert(liveview_remote_bpr_record_start(1,4)==LIVEVIEW_RAW_START_OK);
     reset_pc();submit_recording(input,NULL,NULL);wait_pc();
     release_pc(1);wait_idle();
-    assert(!dpc_enabled && !g_raw_recording.saved); /* Preserve the original DPC-off state. */
+    assert(!g_raw_recording.bpr_capture && !g_raw_recording.saved);
     wait_event(4);
     assert(events==7);
-    clock_ms=123;
-    puts("PASS: BPR captures Original RAW after bypass and restores the previous ISP DPC state");
+    puts("PASS: BPR recording accepts only unpatched frames and ends bypass after success, cancel or failure");
 }
 static void test_recording_retry(HD_VIDEO_FRAME *input)
 {
@@ -384,7 +366,7 @@ static void test_raw_capture_without_agc_output(HD_VIDEO_FRAME *input, HD_VIDEO_
         before=sends;
         assert(liveview_remote_record_start(stage,1,303)==LIVEVIEW_RAW_START_OK);
         assert(!stream->cap_snap);
-        assert(raw_recording_reserve()==expected_mask);
+        assert(raw_recording_reserve(0)==expected_mask);
         raw_recording_cancel_reservation();
         service_preview_capture(stream,*input,corrected,NULL,1,1);
         wait_pc();release_pc(0);wait_idle();
@@ -405,7 +387,7 @@ static void test_raw_capture_without_agc_output(HD_VIDEO_FRAME *input, HD_VIDEO_
     /* STOP while the worker is producing a reserved image cannot let a
        new session take the buffer, or send a stale recording job. */
     assert(liveview_remote_record_start(2,1,307)==LIVEVIEW_RAW_START_OK);
-    assert(raw_recording_reserve()==4U);
+    assert(raw_recording_reserve(0)==4U);
     pthread_mutex_lock(&g_snapshot_writer.lock);
     raw_recording_stop_locked("user requested stop");
     pthread_mutex_unlock(&g_snapshot_writer.lock);
@@ -547,7 +529,8 @@ def main():
         "static void service_preview_capture(VIDEO_LIVEVIEW *p_stream0, HD_VIDEO_FRAME vcap_video_frame,\n"
         "    HD_VIDEO_FRAME *snapshot_final_frame, HD_VIDEO_FRAME *snapshot_agc_output_frame,\n"
         "    int agc_enabled, int record_frame)\n{\n"
-        "    unsigned record_stages = record_frame ? raw_recording_reserve() : 0;\n"
+        "    const int bpr_bypassed = g_raw_recording.bpr_capture;\n"
+        "    unsigned record_stages = record_frame ? raw_recording_reserve(bpr_bypassed) : 0;\n"
         + capture_gate + "\n}\n"
     )
     start_checks = section(source, "static int raw_capture_start_check_locked(", "static int liveview_request_snapshot(")

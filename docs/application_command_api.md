@@ -140,7 +140,7 @@ SET 接受 `0x0000` 到 `0x03FF`，寫入後回讀驗證，並將 `sensor_gsk` �
 |---|---|
 | `EXEC raw SNAPSHOT [stage]` | 省略 stage 時採 all |
 | `EXEC raw RECORD <stage> <count>` | 一般錄影，count 為 1～1,000,000 |
-| `EXEC raw RECORD original <count> BPR` | BPR 取樣，期間暫停 ISP DPC |
+| `EXEC raw RECORD original <count> BPR` | BPR 取樣，期間略過 CPU 補點 |
 | `EXEC raw STOP` | 停止錄影／BPR 取樣，完成目前傳送的一張 |
 | `EXEC nuc START` | 開始 NUC 校正 |
 | `EXEC nuc CAPTURE LOW` | 取得一張低溫 RAW |

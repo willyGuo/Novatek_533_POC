@@ -268,7 +268,7 @@ int main(void) {
         g_raw_recording.skipped=0;
         memset(mapped, 0x55, sizeof(mapped));
         for (int burst=0; burst<10; ++burst) {
-            unsigned mask=raw_recording_reserve();
+            unsigned mask=raw_recording_reserve(0);
             assert(!mask && g_raw_recording.skipped==(unsigned)burst+1);
             assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,
                 (mask & 4U)!=0, &weighted_params,NULL,&lut, &use_isp_tone)==0);
@@ -280,7 +280,7 @@ int main(void) {
                 }
         }
         g_snapshot_writer.busy=0;
-        assert(raw_recording_reserve()==4U);
+        assert(raw_recording_reserve(0)==4U);
         assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,1,
             &weighted_params,NULL,&lut, &use_isp_tone)==0);
         assert(mapped[0][0]==lut->points[corrected[0][0]]);
@@ -376,17 +376,17 @@ int main(void) {
     for (int type=0; type<3; ++type) {
         g_raw_recording.active=1; g_raw_recording.type=type;
         g_snapshot_writer.pending=0; g_snapshot_writer.busy=0;
-        assert(raw_recording_reserve() == (1U << type));
+        assert(raw_recording_reserve(0) == (1U << type));
         raw_recording_queue(&stream, &src, &corr, &agc);
         assert(g_snapshot_writer.pending && g_snapshot_writer.busy);
         assert(!memcmp(a, expected[type], sizeof(a)));
         assert(strstr(g_raw_recording.path, record_tags[type]));
     }
     g_snapshot_writer.busy=0; g_snapshot_writer.pending=0;
-    assert(raw_recording_reserve()==4U);
+    assert(raw_recording_reserve(0)==4U);
     raw_recording_cancel_reservation();
     assert(g_raw_recording.active && !g_snapshot_writer.busy);
-    assert(raw_recording_reserve()==4U);
+    assert(raw_recording_reserve(0)==4U);
     raw_recording_queue(&stream, &src, &corr, NULL);
     assert(!g_raw_recording.active && !g_snapshot_writer.busy);
     /* Exercise loan rotation with a real worker and all three correction sources.
@@ -457,7 +457,7 @@ GPIO_SHUTTER_STATE gpio_shutter_get_state(void) { return GPIO_SHUTTER_OPEN; }
 static void raw_recording_stop_locked(const char *reason) { (void)reason; g_raw_recording.active=0; }
 '''
     selected = (
-        section(source, "typedef struct {\n\tconst uint16_t *data;", "static int snapshot_get_next_id("),
+        section(source, "typedef struct {\n\tconst uint16_t *data;", "static HD_RESULT liveview_apply_bpr("),
         section(source, "static void raw_cpu_output_frame(", "/* Protected by g_raw_input_lock"),
         section(source, "static const char *raw_stage_name(", "static void raw_recording_stop_locked"),
         section(source, "static int queue_pipeline_snapshot(", "static int liveview_run_ffc_gfx_test"),

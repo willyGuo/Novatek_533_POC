@@ -94,6 +94,7 @@ static HD_RESULT close_module(VIDEO_LIVEVIEW *s) {
 }
 static void nuc_bind_capture_callback(void *p) { (void)p; }
 static void nuc_bind_calibration_state_callback(void *p) { (void)p; }
+static void bpr_clear_table(void) {}
 static void bpr_bind_calibration_state_callback(void *p) { (void)p; }
 static void nuc_bind_runtime(uintptr_t k,uintptr_t plus,uintptr_t minus,unsigned size,void *layout) {
     (void)k; (void)plus; (void)minus; (void)size; (void)layout;

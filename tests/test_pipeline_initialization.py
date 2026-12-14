@@ -90,7 +90,6 @@ enum {
 #define HD_VIDEOPROC_0_OUT_0 402
 #define HD_VIDEO_FRC_RATIO(a, b) (((a) << 16) | (b))
 #define CAP_OUT_FMT 17
-#define VCAP_OUTPUT_DEPTH 1
 #define VIDEOCAP_ALG_FUNC 0
 #define RAW_ACTIVE_W 640
 #define RAW_ACTIVE_H 480
@@ -409,7 +408,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pipeline_init_") as name:
         tmp = Path(name)
         unit = tmp / "initialization.c"
-        unit.write_text(PREFIX + selected + MAIN, encoding="utf-8")
+        depth = re.search(r"^#define VCAP_OUTPUT_DEPTH .+$", source, re.M)[0]
+        unit.write_text(depth + "\n" + PREFIX + selected + MAIN, encoding="utf-8")
         exe = tmp / "initialization.exe"
         subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-I", str(ROOT), str(unit), "-o", str(exe)], env=env, check=True)

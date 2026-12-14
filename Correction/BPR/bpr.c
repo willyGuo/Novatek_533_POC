@@ -26,9 +26,6 @@
 #define VENDOR_DPC_BIN_PATH BPR_DPC_PATH
 #define VENDOR_DPC_BIN_TEMP_PATH VENDOR_DPC_BIN_PATH ".new"
 
-#define BPR_RAW_WIDTH 640U
-#define BPR_RAW_HEIGHT 480U
-
 unsigned int dpc_get_sensor_info(int sensor_id, ISPT_SENSOR_MODE_INFO *p_sensor_mode_info);
 void convert_16bit_to_8bit(const UINT16 *src_addr, UINT8 *dest_addr, unsigned int width, unsigned int height);
 unsigned int dpc_get_raw(int sensor_id, ISPT_RAW_INFO *final_raw_info, UINT32 *raw_buf);
@@ -114,7 +111,6 @@ _Static_assert(sizeof(((IQT_DPC_PARAM *)0)->dpc.table) == BPR_DPC_TABLE_BYTES,
     "DPC file size must match the ISP SDK");
 static IQT_SHADING_PARAM shading_par;
 static unsigned int g_bpr_threshold = 15;
-static int g_bpr_enabled = 1;
 static BPR_CALIBRATION_STATE_CB g_bpr_calibration_state;
 
 void bpr_bind_calibration_state_callback(
@@ -134,140 +130,23 @@ unsigned int bpr_get_threshold(void)
 	return g_bpr_threshold;
 }
 
-int bpr_set_isp_enabled(int enable, int *previous)
+/* The ISP CFG may request hardware correction. Keep raw capture unpatched
+ * even when the CPU switch is off or calibration needs original samples. */
+int bpr_disable_isp(void)
 {
-	int ret;
-	IQT_DPC_PARAM switch_param = {0};
-
-	switch_param.id = g_thermal_pipeline_id;
-	ret = vendor_isp_get_iq(IQT_ITEM_DPC_PARAM, &switch_param);
-	if (ret < 0) {
-		printf("GET IQT_ITEM_DPC_PARAM fail!\n");
-		return ret;
-	}
-
-	if (previous != NULL)
-		*previous = !!switch_param.dpc.enable;
-	if (previous != NULL && !!switch_param.dpc.enable == !!enable)
-		return 0;
-	switch_param.dpc.enable = enable ? 1 : 0;
-	ret = vendor_isp_set_iq(IQT_ITEM_DPC_PARAM, &switch_param);
-	if (ret < 0) {
-		printf("SET IQT_ITEM_DPC_PARAM fail!\n");
-		return ret;
-	}
-
-	return 0;
-}
-
-int bpr_set_enabled(int enable)
-{
-	int ret = bpr_set_isp_enabled(enable, NULL);
-	if (ret != 0)
-		return ret;
-	__atomic_store_n(&g_bpr_enabled, !!enable, __ATOMIC_RELAXED);
-	printf("BPR %s\n", enable ? "on" : "off");
-	return 0;
-}
-
-int bpr_is_enabled(void)
-{
-	return __atomic_load_n(&g_bpr_enabled, __ATOMIC_RELAXED);
-}
-
-static int dpc_write_and_read(IQT_DPC_PARAM *target, IQT_DPC_PARAM *readback)
-{
-	int ret = vendor_isp_set_iq(IQT_ITEM_DPC_PARAM, target);
-	if (ret < 0)
-		return ret;
-	usleep(100000);
-	memset(readback, 0, sizeof(*readback));
-	readback->id = target->id;
-	return vendor_isp_get_iq(IQT_ITEM_DPC_PARAM, readback);
-}
-
-static int dpc_restore_state(IQT_DPC_PARAM *target, IQT_DPC_PARAM *readback)
-{
-	int ret = dpc_write_and_read(target, readback);
-	if (ret < 0)
-		return ret;
-	if (!!readback->dpc.enable != !!target->dpc.enable) {
-		printf("DPC enable state mismatch\n");
-		return -1;
-	}
-	/* Some IQ configurations do not expose the table through GET. */
-	if (memcmp(readback->dpc.table, target->dpc.table, sizeof(target->dpc.table)))
-		printf("DPC table read-back differs, hardware correction unconfirmed\n");
-	return 0;
-}
-
-int bpr_load_table(void)
-{
-	/* Keep the original snapshot immutable until every hardware step succeeds.
-	 * Reuse the file buffer for read-back once the new table has been copied. */
-	IQT_DPC_PARAM scratch;
-	const size_t table_size = sizeof(scratch.dpc.table);
-	int ret = -1;
-	FILE *fp = fopen(VENDOR_DPC_BIN_PATH, "rb");
-	if (!fp) {
-		printf("open DPC table fail: %s\n", VENDOR_DPC_BIN_PATH);
-		return -1;
-	}
-	size_t bytes = fread(scratch.dpc.table, 1, table_size, fp);
-	int complete = bytes == table_size && fgetc(fp) == EOF && !ferror(fp);
-	if (fclose(fp) != 0 || !complete ||
-	    !bpr_dpc_table_valid((const unsigned char *)scratch.dpc.table, table_size)) {
-		printf("invalid DPC table: %s\n", VENDOR_DPC_BIN_PATH);
-		return -1;
-	}
-
-	IQT_DPC_PARAM *original = calloc(2, sizeof(*original));
-	if (!original) {
-		printf("allocate DPC reload buffers failed\n");
-		return -1;
-	}
-	IQT_DPC_PARAM *target = original + 1;
-	original->id = g_thermal_pipeline_id;
-	ret = vendor_isp_get_iq(IQT_ITEM_DPC_PARAM, original);
-	if (ret < 0) {
-		printf("GET IQT_ITEM_DPC_PARAM failed=%d\n", ret);
-		goto done;
-	}
-	*target = *original;
-	if (original->dpc.enable) {
-		target->dpc.enable = 0;
-		ret = vendor_isp_set_iq(IQT_ITEM_DPC_PARAM, target);
-		if (ret < 0) {
-			printf("temporarily disable BPR before DPC reload failed=%d\n", ret);
-			goto rollback;
-		}
-		usleep(100000);
-	}
-
-	memcpy(target->dpc.table, scratch.dpc.table, table_size);
-	ret = dpc_write_and_read(target, &scratch);
-	if (ret < 0)
-		goto rollback;
-	/* Reapply the table with the original switch, even when it was off. */
-	target->dpc.enable = original->dpc.enable;
-	ret = dpc_restore_state(target, &scratch);
-	if (ret < 0)
-		goto rollback;
-	printf("DPC table loaded: %s, size=%u, BPR=%s\n",
-	       VENDOR_DPC_BIN_PATH, (unsigned int)table_size,
-	       original->dpc.enable ? "on" : "off");
-	goto done;
-
-rollback:
-	printf("DPC reload failed=%d, restoring previous table and BPR state\n", ret);
-	int rollback_ret = dpc_restore_state(original, &scratch);
-	if (rollback_ret < 0) {
-		printf("DPC rollback failed=%d, ISP state unconfirmed\n", rollback_ret);
-		ret = rollback_ret;
-	}
-done:
-	free(original);
-	return ret;
+    IQT_DPC_PARAM param = {0};
+    param.id = g_thermal_pipeline_id;
+    if (vendor_isp_get_iq(IQT_ITEM_DPC_PARAM, &param) < 0)
+        return -1;
+    if (!param.dpc.enable)
+        return 0;
+    param.dpc.enable = 0;
+    if (vendor_isp_set_iq(IQT_ITEM_DPC_PARAM, &param) < 0)
+        return -1;
+    param.dpc.enable = 1;
+    if (vendor_isp_get_iq(IQT_ITEM_DPC_PARAM, &param) < 0 || param.dpc.enable)
+        return -1;
+    return 0;
 }
 
 static int dpc_make_output_dir(void)
@@ -299,9 +178,13 @@ static int dpc_save_bin(UINT32 *dp_buf)
 {
 	FILE *fp = NULL;
 	size_t write_size;
-	const size_t expected_size = 4096U * sizeof(UINT32);
+	const size_t expected_size = BPR_DPC_TABLE_BYTES;
 	int saved_errno;
 
+	if (!dp_buf || !bpr_dpc_table_valid((const unsigned char *)dp_buf, expected_size)) {
+		printf("Invalid BPR calibration table, keeping previous file\n");
+		return -1;
+	}
 	if (dpc_make_output_dir() != 0) {
 		return -1;
 	}
@@ -1029,7 +912,7 @@ cleanup:
  *      最後把兩種壞點合併到同一份 DPC table。
  *
  *   2. load DPC table
- *      從 SD 卡讀取 DPC table，直接套用到 ISP。
+ *      從 SD 卡讀取 DPC table，更新 CPU 補點座標。
  *
  *   3. Dbg mode on/off
  *      開關 DPC library debug log，並可把 RAW dump 到 /mnt/userdata/。
@@ -1082,7 +965,7 @@ int bpr_menu_run(void)
 
 
 		case 2:
-			// 從 SD 卡重新讀取 DPC table，直接套用到 ISP。
+			// 從 SD 卡重新讀取 DPC table，更新 CPU 補點座標。
 			if (g_bpr_calibration_state && g_bpr_calibration_state("BPR table reload", 1) != 0)
 				break;
 			ret = bpr_load_table();

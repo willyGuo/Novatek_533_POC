@@ -61,6 +61,7 @@ SRC += \
 	Pipeline/command/dfu_update.c \
 	Driver/CDC/cdc.c \
 	Correction/BPR/bpr.c \
+	Correction/BPR/bpr_cpu.c \
 	Correction/NUC/nuc.c \
 	Correction/FFC/ffc.c \
 	Correction/TDC/tdc.c \

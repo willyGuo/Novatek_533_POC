@@ -1,136 +1,124 @@
-"""Exercise the firmware DPC reload transaction with a simulated ISP."""
+"""Run the CPU repair plan and VCAP mapping with simulated ISP and DMA."""
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
+from test_raw_capture_pipeline import PREFIX, ROOT, section
 
-STUBS = r'''
-#include <assert.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <stdint.h>
-#include <string.h>
-#include "Correction/BPR/bpr_table.h"
-#define VENDOR_DPC_BIN_PATH "table.bin"
+ISP = r"""
+#include "Correction/BPR/bpr.h"
 #define IQT_ITEM_DPC_PARAM 37
 typedef struct {
     unsigned id;
-    struct { int enable, def_same_ch_only_en; uint32_t table[4096]; } dpc;
+    struct { int enable; unsigned table[4096]; } dpc;
 } IQT_DPC_PARAM;
 static const unsigned g_thermal_pipeline_id = 2;
-static IQT_DPC_PARAM hardware, previous, writes[5];
-static int no_dpc_storage;
-static unsigned get_count, set_count, waits, fail_get, fail_set, mismatch, bad_field, rollback_fail;
-static void usleep(unsigned us) { assert(us == 100000); ++waits; }
+static int isp, writes, fail_get, fail_set, ignore_set;
 static int vendor_isp_get_iq(int item, IQT_DPC_PARAM *p)
 {
-    assert(item == IQT_ITEM_DPC_PARAM && p->id == g_thermal_pipeline_id);
-    if (++get_count == fail_get) return -11;
-    if (no_dpc_storage) return 0;
-    *p = hardware;
-    if (get_count == mismatch) {
-        if (bad_field == 0) p->dpc.table[1] ^= 1U;
-        else if (bad_field == 1) p->dpc.enable ^= 1;
-        else p->dpc.def_same_ch_only_en ^= 1;
-    }
-    return 0;
+    assert(item == IQT_ITEM_DPC_PARAM && p->id == 2);
+    p->dpc.enable = isp;
+    return fail_get ? -1 : 0;
 }
 static int vendor_isp_set_iq(int item, IQT_DPC_PARAM *p)
 {
-    assert(item == IQT_ITEM_DPC_PARAM && p->id == g_thermal_pipeline_id && set_count < 5);
-    writes[set_count++] = *p;
-    if (no_dpc_storage) return 0;
-    assert(p->dpc.def_same_ch_only_en == 1);
-    if (set_count == rollback_fail) return -44;
-    /* Model a backend reporting failure after changing state. */
-    hardware = *p;
-    return set_count == fail_set ? -22 : 0;
+    assert(item == IQT_ITEM_DPC_PARAM && p->id == 2 && !p->dpc.enable);
+    ++writes;
+    if (!ignore_set) isp = 0;
+    return fail_set ? -1 : 0;
 }
-static int same(const IQT_DPC_PARAM *a, const IQT_DPC_PARAM *b)
-{
-    return a->id == b->id && a->dpc.enable == b->dpc.enable &&
-        a->dpc.def_same_ch_only_en == b->dpc.def_same_ch_only_en &&
-        !memcmp(a->dpc.table, b->dpc.table, sizeof(a->dpc.table));
-}
-static void reset(int enabled)
-{
-    get_count = set_count = waits = fail_get = fail_set = mismatch = rollback_fail = 0;
-    previous = (IQT_DPC_PARAM){.id=g_thermal_pipeline_id,
-        .dpc={.enable=enabled, .def_same_ch_only_en=1, .table={0x00038002,0xffff}}};
-    previous.dpc.table[4095] = 0xaabbccdd;
-    hardware = previous;
-}
+"""
+
+MAIN = r"""
 static void save(const void *table, size_t size)
 {
-    FILE *fp = fopen(VENDOR_DPC_BIN_PATH, "wb");
+    FILE *fp = fopen(BPR_DPC_PATH, "wb");
     assert(fp && fwrite(table,1,size,fp)==size && !fclose(fp));
 }
-'''
 
-MAIN = r'''
+static uint16_t table[BPR_DPC_TABLE_BYTES/2+1] = {
+    0x8000,0,1, 0x8001,0,1, 0x8005,5,6, 0x8073,180, 0x81df,639, 0xffff
+};
+static uint16_t image[480][644];
+static uint16_t packed[480][640];
+
 int main(void)
 {
-    unsigned char candidate[BPR_DPC_TABLE_BYTES+1] = {2,0x80,7,0,0xff,0xff};
-    reset(1);
-    assert(bpr_load_table()<0 && !get_count && !set_count);
-    save(candidate,sizeof(candidate));
-    assert(bpr_load_table()<0 && !get_count && !set_count);
-    save(candidate,BPR_DPC_TABLE_BYTES-1);
-    assert(bpr_load_table()<0 && !get_count && !set_count);
-    save(candidate+1,BPR_DPC_TABLE_BYTES);
-    assert(bpr_load_table()<0 && !get_count && !set_count);
-    save(candidate,BPR_DPC_TABLE_BYTES);
-    /* IQ module accepts requests but returns no DPC data. */
-    reset(0);
-    no_dpc_storage=1;
-    assert(!bpr_load_table() && same(&hardware,&previous));
-    assert(!memcmp(writes[1].dpc.table,candidate,BPR_DPC_TABLE_BYTES));
-    no_dpc_storage=0;
-    for (int on=0; on<=1; ++on) {
-        reset(on);
-        IQT_DPC_PARAM expected=previous;
-        memcpy(expected.dpc.table,candidate,BPR_DPC_TABLE_BYTES);
-        assert(!bpr_load_table() && same(&hardware,&expected));
-        unsigned good_sets = on ? 3 : 2, good_gets = 3;
-        assert(set_count==good_sets && get_count==good_gets && waits==good_sets);
-        assert(!writes[good_sets-2].dpc.enable && same(&writes[good_sets-1],&expected));
-        if (on) {
-            assert(!writes[0].dpc.enable && !writes[1].dpc.enable);
-            assert(!memcmp(writes[0].dpc.table,previous.dpc.table,BPR_DPC_TABLE_BYTES));
-            assert(!memcmp(writes[1].dpc.table,candidate,BPR_DPC_TABLE_BYTES));
-        }
-        for (unsigned step=1; step<=good_sets; ++step) {
-            reset(on); fail_set=step;
-            assert(bpr_load_table()==-22 && same(&hardware,&previous));
-            assert(set_count==step+1 && same(&writes[set_count-1],&previous));
-            if (on && step==1)
-                assert(!memcmp(writes[0].dpc.table,previous.dpc.table,BPR_DPC_TABLE_BYTES));
-        }
-        for (unsigned step=1; step<=good_gets; ++step) {
-            reset(on); fail_get=step;
-            assert(bpr_load_table()==-11 && same(&hardware,&previous));
-            if (step==1) assert(!set_count && !waits);
-            else {
-                assert(same(&writes[set_count-1],&previous));
-                for (bad_field=0; bad_field<3; ++bad_field) {
-                    reset(on); mismatch=step;
-                    if (step==good_gets && bad_field==1)
-                        assert(bpr_load_table()<0 && same(&hardware,&previous));
-                    else
-                        assert(!bpr_load_table() && same(&hardware,&expected));
-                }
-            }
+    assert(!bpr_disable_isp() && !writes);
+    isp=1; fail_get=1; assert(bpr_disable_isp()<0 && !writes);
+    fail_get=0; ignore_set=1; assert(bpr_disable_isp()<0);
+    ignore_set=0; fail_set=1; assert(bpr_disable_isp()<0);
+    fail_set=0; isp=1; assert(!bpr_disable_isp() && !isp);
+    int initial_writes=writes;
+    assert(bpr_load_table()<0 && !bpr_cpu_active());
+    save(table,sizeof(table)); assert(bpr_load_table()<0);
+    save(table,12); assert(bpr_load_table()<0);
+    save(table,BPR_DPC_TABLE_BYTES);
+    assert(!bpr_load_table() && bpr_cpu_active());
+    assert(!bpr_set_enabled(0) && !bpr_cpu_active());
+    assert(!bpr_set_enabled(1) && bpr_cpu_active());
+    for (unsigned i=0;i<3;i++) {
+        uint16_t invalid[BPR_DPC_TABLE_BYTES/2] = {0x8000,1,1,0xffff};
+        if (i==1) { invalid[0]=0x81e0; invalid[2]=0xffff; }
+        if (i==2) { invalid[1]=640; invalid[2]=0xffff; }
+        save(invalid,sizeof(invalid));
+        assert(bpr_load_table()<0 && bpr_cpu_active()); /* old plan still valid */
+    }
+    for (unsigned y=0;y<480;y++)
+        for (unsigned x=0;x<644;x++) image[y][x]=x<640?1200:0xaaaa;
+    image[115][179]=1000; image[115][181]=1003;
+    image[115][180]=image[479][639]=4095;
+    image[0][0]=image[0][1]=image[1][0]=image[1][1]=4095;
+    image[5][5]=image[5][6]=4095;
+    image[4][5]=1100;
+    VIDEO_LIVEVIEW stream={0};
+    HD_VIDEO_FRAME frame={0};
+    frame.dim.w=640; frame.dim.h=480; frame.loff[0]=sizeof(image[0]);
+    frame.phy_addr[0]=(UINTPTR)image; frame.blk=frame.phy_addr[0];
+    fail_map=1;
+    assert(liveview_apply_bpr(&stream,&frame)!=HD_OK && image[115][180]==4095);
+    fail_map=0;
+    assert(liveview_apply_bpr(&stream,&frame)==HD_OK);
+    assert(!stream.raw_read_map_va && unmaps==1 && !from_device && !to_device);
+    assert(image[115][180]==1002 && image[479][639]==1200);
+    assert(image[0][0]==1200 && image[0][1]==1200 && image[1][0]==1200 && image[1][1]==1200);
+    assert(image[5][5]==1150 && image[5][6]==1200);
+    for (unsigned y=0;y<480;y++)
+        for (unsigned x=640;x<644;x++) assert(image[y][x]==0xaaaa);
+    assert(!copy_active_raw_frame(&stream,&frame,(unsigned char*)packed,sizeof(packed)));
+    assert(packed[115][180]==1002 && from_device==1);
+    frame.loff[0]=100;
+    assert(liveview_apply_bpr(&stream,&frame)!=HD_OK);
+    frame.loff[0]=644;
+    fail_unmap=1;
+    assert(liveview_apply_bpr(&stream,&frame)!=HD_OK && stream.raw_read_map_va);
+    fail_unmap=0;
+    assert(!raw_cpu_unmap(&stream));
+    /* Maximum supported cluster. All sources must be outside the mask. */
+    unsigned n=0;
+    for (unsigned y=0;y<7;y++) {
+        table[n++]=0x8000|y;
+        for (unsigned x=0;x<585;x++) {
+            table[n++]=x;
+            image[y][x]=4095;
         }
     }
-    reset(1); fail_get=2; rollback_fail=3;
-    assert(bpr_load_table()==-44 && same(&writes[2],&previous));
-    puts("PASS: DPC reload without table read-back, restored switch, API failures and rollback");
+    table[n++]=0xffff; table[n]=0;
+    save(table,BPR_DPC_TABLE_BYTES);
+    assert(!bpr_load_table() && !liveview_apply_bpr(&stream,&frame));
+    for (unsigned y=0;y<7;y++)
+        for (unsigned x=0;x<585;x++) assert(image[y][x]==1200);
+    table[0]=0xffff; table[1]=0;
+    save(table,BPR_DPC_TABLE_BYTES);
+    assert(!bpr_load_table() && !bpr_cpu_active());
+    bpr_clear_table();
+    assert(!isp && writes==initial_writes);
+    puts("PASS: CPU DPC, ISP bypass, bounds, reload, padded RAW, isolated and clustered points");
     return 0;
 }
-'''
+"""
 
 
 def main():
@@ -139,24 +127,35 @@ def main():
     env = dict(os.environ)
     env["PATH"] = str(Path(cc).parent) + os.pathsep + env.get("PATH", "")
     source = (ROOT / "Correction/BPR/bpr.c").read_text(encoding="utf-8")
-    liveview = (ROOT / "Pipeline/liveview.c").read_text(encoding="utf-8")
-    start = liveview.index("static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)\n{")
-    startup = liveview[start:liveview.index("static HD_RESULT liveview_stop_pipeline(", start)]
-    assert startup.count("bpr_load_table(") == 1
-    assert (startup.index("IQT_ITEM_RLD_CONFIG") < startup.index("bpr_load_table(")
-            < startup.index("app_config_load(")
+    live = (ROOT / "Pipeline/liveview.c").read_text(encoding="utf-8")
+    startup = section(live, "static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)\n{",
+                      "static HD_RESULT liveview_stop_pipeline(")
+    assert (startup.index("IQT_ITEM_RLD_CONFIG") < startup.index("bpr_disable_isp()")
+            < startup.index("bpr_load_table()") < startup.index("app_config_load(")
             < startup.index("hd_videocap_start(") < startup.index("hd_videoproc_start(")
-            < startup.index("pthread_create(&stream[0].cap_thread_id"))
-    start = source.index("static int dpc_write_and_read(")
-    end = source.index("static int dpc_make_output_dir(", start)
+            < startup.rindex("bpr_disable_isp()") < startup.index("uvc_output_start("))
+    preview = live[live.index("/* Returns whether this frame was submitted"):]
+    assert (preview.index("liveview_apply_bpr(") < preview.index("liveview_service_raw_copy(")
+            < preview.index("tdc_apply(") < preview.index("nuc_apply("))
+    ffc = live[live.index("/* Caller holds correction lock so both sets"):]
+    assert ffc.index("liveview_apply_bpr(") < ffc.index("tdc_apply(") < ffc.index("nuc_apply(")
+    prefix = PREFIX[:PREFIX.index("static int to_device, fault_stops;")]
+    prefix += "static int to_device; static void *to_device_buffer;\n"
+    prefix += section(PREFIX,"static UINTPTR hd_common_mem_blk2pa(", "static void liveview_request_fault_stop(")
+    prefix += section(PREFIX,"static int hd_common_mem_munmap(", "static UINT64 liveview_get_time_ms(")
+    prefix = prefix.replace("RAW_SIZE_W 7U", "RAW_SIZE_W 640U").replace("RAW_SIZE_H 5U", "RAW_SIZE_H 480U")
+    prefix = prefix.replace("(void)type;", "assert(type==(maps==2 ? HD_COMMON_MEM_MEM_TYPE_CACHE : HD_COMMON_MEM_MEM_TYPE_NONCACHE));")
+    driver = section(source, "int bpr_disable_isp(", "static int dpc_make_output_dir(")
+    mapping = section(live, "typedef struct {\n\tconst uint16_t *data;", "static int snapshot_get_next_id(")
     with tempfile.TemporaryDirectory(prefix="bpr_reload_") as directory:
         tmp = Path(directory)
         unit = tmp / "reload.c"
-        unit.write_text(STUBS + source[start:end] + MAIN, encoding="utf-8")
+        unit.write_text(prefix + ISP + driver + mapping + MAIN, encoding="utf-8")
         exe = tmp / ("reload.exe" if os.name == "nt" else "reload")
-        subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                        "-I", str(ROOT), str(unit), "-o", str(exe)], env=env, check=True)
-        subprocess.run([str(exe)], cwd=tmp, env=env, check=True)
+        subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                        '-DBPR_DPC_PATH="table.bin"', "-I", str(ROOT), str(unit), str(ROOT/"Correction/BPR/bpr_cpu.c"),
+                        "-o", str(exe)], env=env, check=True)
+        subprocess.run([str(exe)], cwd=tmp, env=env, check=True, timeout=10)
 
 
 if __name__ == "__main__":
