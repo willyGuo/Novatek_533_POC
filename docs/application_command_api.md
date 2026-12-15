@@ -13,7 +13,7 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 
 ## 設定參數
 
-下表 34 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 34 項及 Gamma、快門兩項 runtime-only 設定，共 36 項。
+下表 30 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 30 項及 Gamma、快門兩項 runtime-only 設定，共 32 項。
 
 | Module | Parameter | CFG key | apply |
 |---|---|---|---|
@@ -29,15 +29,11 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 | `weighted_mapping` | `adaptive_gain_enable` | `agc_weighted_adaptive_gain_enable` | `frame` |
 | `weighted_mapping` | `adaptive_gain_min` | `agc_weighted_adaptive_gain_min` | `frame` |
 | `weighted_mapping` | `adaptive_gain_max` | `agc_weighted_adaptive_gain_max` | `frame` |
-| `weighted_mapping` | `lut_redistribution_enable` | `agc_weighted_lut_redistribution_enable` | `frame` |
-| `weighted_mapping` | `cdf_mode` (0 Weighted, 1 HE) | `agc_weighted_cdf_mode` | `frame` |
-| `weighted_mapping` | `lut_apply_mode` (0 CPU LUT, 1 ISP Tone Curve) | `agc_weighted_lut_apply_mode` | `frame` |
 | `percentile_linear` | `enable` | `agc_histogram_p1_p99_enable` | `frame` |
 | `percentile_linear` | `percentile_low` | `agc_histogram_p1_p99_percentile_low` | `frame` |
 | `percentile_linear` | `percentile_high` | `agc_histogram_p1_p99_percentile_high` | `frame` |
 | `percentile_linear` | `temporal_previous_percent` | `agc_histogram_p1_p99_temporal_previous_percent` | `frame` |
 | `percentile_linear` | `minimum_span_dn` | `agc_histogram_p1_p99_minimum_span_dn` | `frame` |
-| `percentile_linear` | `lut_apply_mode` (0 CPU LUT, 1 ISP Tone Curve) | `agc_histogram_p1_p99_lut_apply_mode` | `frame` |
 | `bpr` | `enable` | `bpr_correction` | `immediate` |
 | `bpr` | `threshold` | `bpr_threshold` | `restart` |
 | `nuc` | `enable` | `nuc_correction` | `immediate` |
@@ -59,7 +55,6 @@ GET weighted_mapping clip_limit
 SET weighted_mapping clip_limit 2.3
 SET percentile_linear percentile_low 1
 SET percentile_linear percentile_high 99
-SET percentile_linear lut_apply_mode 1
 ```
 
 設定回覆保留 `key` 與字串 `value`，並提供 `module`、`parameter`、`apply`、`persistent`。Schema 另提供 `group`、`min`、`max`、`step`。目前生效方式包含 `frame`、`immediate`、`next_start` 和 `restart`。
@@ -216,7 +211,7 @@ FILE 指令仍需一般的非零 request ID。type 為 app_cfg／isp_cfg／dpc�
 
 Application 指令只有 GET／SET／EXEC／LIST 格式。舊版 GET key／SET key value、單獨的 LIST／HELP／STATUS，以及 GAMMA／SHUTTER／NUC／FFC／SNAPSHOT／RECORD／LIVEVIEW／FIRMWARE 入口均已移除，會回覆 `ok:false`。HELLO、FILE 及 ACK 為上節列出的特殊協定。
 
-- `Pipeline/command/application_command.c/.h` 提供 34 項設定對照、模組與 EXEC 註冊表，以及 Action／Module 解析。
+- `Pipeline/command/application_command.c/.h` 提供 30 項設定對照、模組與 EXEC 註冊表，以及 Action／Module 解析。
 - `Pipeline/command/virtual_com.c` 依解析結果直接呼叫 CFG、runtime、狀態、溫度、RAW、校正與 DFU 功能，不重建或重新解析舊指令字串。
 - PC 使用 API 2 指令，並讀取 HELLO 回覆的裝置能力。Framing v1 定義封包格式。
 

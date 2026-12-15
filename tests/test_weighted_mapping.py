@@ -15,13 +15,13 @@ MAX = 4095
 
 class Params(ct.Structure):
     _fields_ = [(name, ct.c_uint32) for name in
-                ("clip", "high", "low", "span", "lut_apply_mode", "cdf_mode",
-                 "adaptive", "minimum", "maximum", "redistribute")]
+                ("clip", "high", "low", "span",
+                 "adaptive", "minimum", "maximum")]
 
-    def __init__(self, clip, high, low, span, lut_apply_mode=1, cdf_mode=0,
-                 adaptive=0, minimum=14, maximum=50, redistribute=1):
-        super().__init__(clip, high, low, span, lut_apply_mode, cdf_mode,
-                         adaptive, minimum, maximum, redistribute)
+    def __init__(self, clip, high, low, span,
+                 adaptive=0, minimum=14, maximum=50):
+        super().__init__(clip, high, low, span,
+                         adaptive, minimum, maximum)
 
 
 class WeightedTone(ct.Structure):
@@ -32,15 +32,15 @@ class WeightedTone(ct.Structure):
 class HistogramParams(ct.Structure):
     _fields_ = [(name, ct.c_uint32) for name in
                 ("temporal_previous_percent", "percentile_low", "percentile_high",
-                 "minimum_span_dn", "lut_apply_mode")]
+                 "minimum_span_dn")]
 
 
 class WeightedLut(ct.Structure):
-    _fields_ = [("points", ct.c_uint16 * 4096), ("rawall_points", ct.c_uint16 * 4096),
+    _fields_ = [("points", ct.c_uint16 * 4096),
                 ("tone", WeightedTone), ("revision", ct.c_uint64)]
 
 
-def lut_reference(image, clip, cdf_mode=0):
+def lut_reference(image, clip):
     """Independent reference for the entire native RAW12 LUT, including empty DNs."""
     native = np.bincount(image.ravel(), minlength=4096)
     occupied = np.flatnonzero(native)
@@ -64,7 +64,7 @@ def lut_reference(image, clip, cdf_mode=0):
     lut = np.zeros(MAX + 1, dtype=np.uint16)
     if first != last:
         cdf = np.cumsum(counts)
-        values = cdf - cdf[first] if cdf_mode else 2 * cdf - counts - counts[first]
+        values = 2 * cdf - counts - counts[first]
         lut[first:last] = np.rint(values[first:last] * MAX / values[last]).astype(np.uint16)
         lut[last:] = MAX
     return lut
@@ -170,9 +170,6 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
         lib.agc_weighted_apply_lut_u12.argtypes = [
             ptr, ct.c_size_t, ptr, ct.c_size_t, ct.c_uint32, ct.c_uint32, ptr
         ]
-        lib.agc_weighted_apply_lut_capture_u12.argtypes = [
-            ptr, ct.c_size_t, ptr, ct.c_size_t, ptr, ct.c_size_t, ct.c_uint32, ct.c_uint32, ptr
-        ]
         lib.agc_weighted_build_lut_u12.argtypes = [ptr, ct.c_size_t, ct.c_uint32, ct.c_uint32,
                                                  ct.c_void_p, ct.POINTER(Params)]
         lib.agc_weighted_worker_start.argtypes = [ct.c_uint32, ct.c_uint32]
@@ -260,18 +257,6 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
             return out.copy()
 
         try:
-            scene = np.repeat(np.array([1000, 1005, 1010, 1015], dtype=np.uint16),
-                              [10, 60, 15, 15]).reshape(10, 10)
-            weighted = Params(12, 0, 0, 0)
-            he = Params(12, 0, 0, 0, cdf_mode=1)
-            expected_he = apply(scene, he)
-            expected_weighted = apply(scene, weighted)
-            assert not np.array_equal(expected_he, expected_weighted)
-            np.testing.assert_array_equal(apply(scene, he, reset=False), expected_he)
-            np.testing.assert_array_equal(apply(scene, weighted, reset=False), expected_weighted)
-            assert not apply(np.full_like(scene, 1000), he).any()
-            assert lib.agc_weighted_validate_params(ct.byref(Params(12, 0, 0, 0, cdf_mode=2))) < 0
-            print("PASS: switching HE and Weighted resets LUT history in both directions")
             rng = np.random.default_rng(533)
             padded = np.full((4, 9), 65535, dtype=np.uint16)
             padded[:, :5] = [[4096, 4095, 1, 2, 3], [0, 65535, 2, 3, 4],
@@ -292,24 +277,57 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                                  [10, 60, 15, 15]).reshape(10, 10)
             sparse = np.array([[0, 1, 1, 1, 1, 8, 4094, 4095, 4095]], dtype=np.uint16)
             flat = np.full((16, 17), 2000, dtype=np.uint16)
-            for mode, expected in enumerate(([0, 1321, 2774, 4095], [0, 1536, 2815, 4095])):
-                apply(adjacent, Params(12, 0, 0, 0, cdf_mode=mode))
-                lut = np.ctypeslib.as_array(lib.wm_lut(ws), shape=(4096,))
-                np.testing.assert_array_equal(lut[1000:1004], expected)
-                for image in (ramp, skew, adjacent, adjacent + 3092, sparse, flat):
-                    for clip in (0, 5, 12, 20, 1000):
-                        result = apply(image, Params(clip, 0, 0, 0, cdf_mode=mode))
-                        reference = lut_reference(image, clip, mode)
-                        np.testing.assert_array_equal(lut, reference)
-                        np.testing.assert_array_equal(result, reference[image])
-                        native = np.ctypeslib.as_array(lib.wm_histogram(ws), shape=(4096,))
-                        np.testing.assert_array_equal(native, np.bincount(image.ravel(), minlength=4096))
-                for span in (1, 16, 63, 64):
-                    image = np.tile(np.arange(2000, 2000 + span + 1, dtype=np.uint16), (64, 1))
-                    result = apply(image, Params(0, 0, 0, 0, cdf_mode=mode))
-                    np.testing.assert_array_equal(result, lut_reference(image, 0, mode)[image])
-                    assert result.min() == 0 and result.max() == MAX
+            apply(adjacent, Params(12, 0, 0, 0))
+            lut = np.ctypeslib.as_array(lib.wm_lut(ws), shape=(4096,))
+            np.testing.assert_array_equal(lut[1000:1004], [0, 1321, 2774, 4095])
+            for image in (ramp, skew, adjacent, adjacent + 3092, sparse, flat):
+                for clip in (0, 5, 12, 20, 1000):
+                    result = apply(image, Params(clip, 0, 0, 0))
+                    reference = lut_reference(image, clip)
+                    np.testing.assert_array_equal(lut, reference)
+                    np.testing.assert_array_equal(result, reference[image])
+                    native = np.ctypeslib.as_array(lib.wm_histogram(ws), shape=(4096,))
+                    np.testing.assert_array_equal(native, np.bincount(image.ravel(), minlength=4096))
+            for span in (1, 16, 63, 64):
+                image = np.tile(np.arange(2000, 2000 + span + 1, dtype=np.uint16), (64, 1))
+                result = apply(image, Params(0, 0, 0, 0))
+                np.testing.assert_array_equal(result, lut_reference(image, 0)[image])
+                assert result.min() == 0 and result.max() == MAX
             print("PASS: exact native 4096-bin LUT, adjacent DNs, sparse gaps, endpoints and flat scenes")
+            # Compare the actual pre-limit Q8 history after changing one parameter.
+            # Disjoint frames make a reset distinguishable from 90% smoothing.
+            left = np.arange(1024, dtype=np.uint16).reshape(32, 32)
+            right = left + 2048
+            history = np.ctypeslib.as_array(lib.wm_history(ws), (4096,))
+            for adaptive, high, span, changed, reset_expected in (
+                (1, 14, 100, dict(high=20, low=8, span=0), False),
+                (1, 14, 100, dict(minimum=15), True),
+                (1, 14, 100, dict(maximum=60), True),
+                (1, 14, 100, dict(adaptive=0), True),
+                (1, 14, 100, dict(clip=12), True),
+                (0, 14, 0, dict(low=8, minimum=15, maximum=60), False),
+                (0, 14, 0, dict(high=15), True),
+                (0, 14, 0, dict(span=100), True),
+                (0, 14, 100, dict(minimum=15, maximum=60), False),
+                (0, 14, 100, dict(low=8), True),
+                (0, 14, 100, dict(span=0), True),
+                (0, 0, 100, dict(low=8, span=0), False),
+                (0, 0, 100, dict(high=14), True),
+            ):
+                params = Params(20, high, 5, span, adaptive=adaptive)
+                apply(left, params)
+                before = history.astype(np.int64)
+                for key, value in changed.items():
+                    setattr(params, key, value)
+                apply(right, params, reset=False)
+                actual = history.copy()
+                apply(right, params)
+                fresh = history.astype(np.int64)
+                assert not np.array_equal(before, fresh)
+                expected = fresh if reset_expected else (90*before + 10*fresh + 50) // 100
+                np.testing.assert_array_equal(actual, expected, err_msg=str(changed))
+            print("PASS: only active Weighted parameters reset Q8 history")
+
             narrow = rng.integers(1000, 1400, (65, 53), dtype=np.uint16)
             for params in (Params(20, 20, 5, 800), Params(20, 20, 0, 0),
                            Params(20, 100, 50, 800), Params(20, 3000, 10, 800),
@@ -367,12 +385,11 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
             split_ws = lib.wm_new()
             try:
                 lib.agc_weighted_state_reset(ws)
-                for ceiling, apply_mode in ((4096, 1), (8192, 0), (4096, 1)):
+                for ceiling in (4096, 8192, 4096):
                     frame = rng.integers(0, ceiling, (480, 648), dtype=np.uint16)[:, :640]
                     expected = apply(np.minimum(frame, MAX), base, reset=False)
-                    comparison = Params(20, 20, 0, 0, lut_apply_mode=apply_mode)
                     assert lib.agc_weighted_build_lut_u12(frame.ctypes.data_as(ptr), frame.strides[0],
-                        640, 480, split_ws, ct.byref(comparison)) == 0
+                        640, 480, split_ws, ct.byref(base)) == 0
                     actual = np.empty_like(expected)
                     assert lib.agc_weighted_apply_lut_u12(frame.ctypes.data_as(ptr), frame.strides[0],
                         actual.ctypes.data_as(ptr), actual.strides[0], 640, 480, lib.wm_lut(split_ws)) == 0
@@ -381,7 +398,7 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                     640, 480, split_ws, ct.byref(bad)) == -1
             finally:
                 lib.wm_drop(split_ws)
-            print("PASS: clipping and LUT apply mode switches preserve the same RAW12 LUT history")
+            print("PASS: clipping preserves the same RAW12 LUT history")
 
             from adaptive_gain_checks import check_adaptive
             check_adaptive(lib, ws, apply, Params, WeightedTone, lut_reference, tone_apply)
@@ -497,27 +514,26 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
             def current_lut():
                 return np.ctypeslib.as_array(lib.wm_lut(ws), shape=(4096,)).astype(np.int64)
 
-            for mode in (0, 1):
-                curves = []
-                for frame_case in (ordinary, hot_tail):
-                    raw = apply(frame_case, Params(20, 0, 0, 0, cdf_mode=mode))
-                    expected = lut_reference(frame_case, 20, mode)
-                    np.testing.assert_array_equal(raw, expected[frame_case])
-                    curves.append(current_lut() * 256)
-                for gain in (0, 10, 30, 50):
-                    params = Params(20, gain, 0, 0, cdf_mode=mode)
-                    limit = round(gain * MAX * 256 / 2550) if gain else MAX * 256
-                    history = None
-                    for index in (0, 1, 1, 0):
-                        frame_case = (ordinary, hot_tail)[index]
-                        apply(frame_case, params, reset=history is None)
-                        fresh = curves[index]
-                        history = fresh if history is None else (90*history + 10*fresh + 50) // 100
-                        steps = np.diff(history, prepend=0)
-                        expected = (np.cumsum(np.minimum(steps, limit)) + 128) >> 8
-                        np.testing.assert_array_equal(current_lut(), expected)
-                    assert apply(hot_tail, params).min() == 0
-            print("PASS: Weighted and HE use only smoothed CDF and capped slopes on ordinary and hot scenes")
+            curves = []
+            for frame_case in (ordinary, hot_tail):
+                raw = apply(frame_case, Params(20, 0, 0, 0))
+                expected = lut_reference(frame_case, 20)
+                np.testing.assert_array_equal(raw, expected[frame_case])
+                curves.append(current_lut() * 256)
+            for gain in (0, 10, 30, 50):
+                params = Params(20, gain, 0, 0)
+                limit = round(gain * MAX * 256 / 2550) if gain else MAX * 256
+                history = None
+                for index in (0, 1, 1, 0):
+                    frame_case = (ordinary, hot_tail)[index]
+                    apply(frame_case, params, reset=history is None)
+                    fresh = curves[index]
+                    history = fresh if history is None else (90*history + 10*fresh + 50) // 100
+                    steps = np.diff(history, prepend=0)
+                    expected = (np.cumsum(np.minimum(steps, limit)) + 128) >> 8
+                    np.testing.assert_array_equal(current_lut(), expected)
+                assert apply(hot_tail, params).min() == 0
+            print("PASS: Weighted uses only smoothed CDF and capped slopes on ordinary and hot scenes")
 
             # With clipping/gain limiting off, the old fit compressed this scene's
             # P1/P99 output span to about 60 gray levels despite a full-range LUT.
@@ -583,43 +599,14 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                 lut = update(base).contents
                 assert lut.revision == 1
                 assert np.array_equal(np.asarray(lut.points), expected)
-                assert np.array_equal(np.asarray(lut.rawall_points), expected << 4)
 
-                # Compare a packed preview against RAW12 capture followed by the old x16 step.
+                # Full RAW12 capture must still clamp every UINT16 input.
                 native = np.arange(65536, dtype=np.uint16).reshape(256, 256)
-                raw12 = np.empty_like(native)
-                packed = np.full((256, 260), 0xffff, dtype=np.uint16)
-                for out, table in ((raw12, lut.points), (packed, lut.rawall_points)):
-                    assert lib.agc_weighted_apply_lut_u12(native.ctypes.data_as(ptr), native.strides[0],
-                        out.ctypes.data_as(ptr), out.strides[0], native.shape[1], native.shape[0], table) == 0
-                assert np.array_equal(packed[:, :256], raw12 << 4)
-                assert np.all(packed[:, 256:] == 0xffff)
-                print("PASS: packed CPU LUT equals RAW12 capture times 16 for every UINT16 input")
-
-                # One capture pass must equal both separate passes, keep padding and allow in-place.
-                fused_raw12 = np.full((256, 258), 0xeeee, dtype=np.uint16)
-                fused_packed = np.full((256, 260), 0xffff, dtype=np.uint16)
-                def capture_pass(source, capture, rawall):
-                    return lib.agc_weighted_apply_lut_capture_u12(source.ctypes.data_as(ptr), source.strides[0],
-                        capture.ctypes.data_as(ptr), capture.strides[0], rawall.ctypes.data_as(ptr),
-                        rawall.strides[0], 256, 256, lut.points)
-                assert capture_pass(native, fused_raw12, fused_packed) == 0
-                assert np.array_equal(fused_raw12[:, :256], raw12) and np.all(fused_raw12[:, 256:] == 0xeeee)
-                assert np.array_equal(fused_packed, packed)
-                in_place = native.copy()
-                fused_packed[:] = 0
-                assert capture_pass(in_place, in_place, fused_packed) == 0
-                assert np.array_equal(in_place, raw12) and np.array_equal(fused_packed[:, :256], raw12 << 4)
-                in_place = native.copy()
-                assert capture_pass(in_place, in_place, in_place) == -1
-                assert capture_pass(native, fused_packed, fused_packed) == -1
-                untouched = fused_raw12.copy()
-                assert lib.agc_weighted_apply_lut_capture_u12(fused_packed.ctypes.data_as(ptr),
-                    fused_packed.strides[0], fused_packed.ctypes.data_as(ptr), 512,
-                    fused_raw12.ctypes.data_as(ptr), fused_raw12.strides[0], 256, 256, lut.points) == -1
-                assert np.array_equal(in_place, native) and np.array_equal(fused_raw12, untouched)
-                print("PASS: one CPU LUT capture pass equals separate RAW12 and x16 passes")
-
+                raw12 = np.full((256, 260), 0xffff, dtype=np.uint16)
+                assert lib.agc_weighted_apply_lut_u12(native.ctypes.data_as(ptr), native.strides[0],
+                    raw12.ctypes.data_as(ptr), raw12.strides[0], 256, 256, lut.points) == 0
+                np.testing.assert_array_equal(raw12[:, :256], expected[np.minimum(native, MAX)])
+                assert np.all(raw12[:, 256:] == 0xffff)
                 # Reset while a completed job is pending. The old job must never be published.
                 wait_for_job()
                 lib.agc_weighted_worker_reset(worker)
@@ -631,7 +618,6 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                 lut = update(base).contents
                 assert lut.revision == 2
                 assert np.array_equal(np.asarray(lut.points), expected)
-                assert np.array_equal(np.asarray(lut.rawall_points), expected << 4)
 
                 # The next idle frame submits immediately and keeps the temporal LUT history.
                 apply(frame, base, reset=False)  # The second flat job was submitted while publishing revision 2.
@@ -644,7 +630,6 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                 lut = update(base).contents
                 assert lut.revision == 4
                 assert np.array_equal(np.asarray(lut.points), expected)
-                assert np.array_equal(np.asarray(lut.rawall_points), expected << 4)
                 wait_for_job()
                 lib.agc_weighted_worker_reset(worker)
                 frame[:] = np.arange(frame.shape[1], dtype=np.uint16) + 2387
@@ -664,21 +649,20 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                 np.testing.assert_array_equal(normalized, tone_input(submitted, paired.tone).astype(np.uint16) << 4)
 
                 # Switch the same worker through adaptive mapping into Linear.
-                for redistribute in (0, 1):
-                    wait_for_job()
-                    frame[:] = submitted
-                    frame[:, frame.shape[1] // 2:] += 75
-                    params = Params(12, 14, 0, 0, adaptive=1, redistribute=redistribute)
-                    update(params)
-                    wait_for_job()
-                    paired = update(params).contents
-                    apply(frame, params)
-                    lib.wm_tone(ws, frame.size, ct.byref(tone))
-                    np.testing.assert_array_equal(np.asarray(paired.points), current_lut())
-                    assert bytes(paired.tone) == bytes(tone)
+                wait_for_job()
+                frame[:] = submitted
+                frame[:, frame.shape[1] // 2:] += 75
+                params = Params(12, 14, 0, 0, adaptive=1)
+                update(params)
+                wait_for_job()
+                paired = update(params).contents
+                apply(frame, params)
+                lib.wm_tone(ws, frame.size, ct.byref(tone))
+                np.testing.assert_array_equal(np.asarray(paired.points), current_lut())
+                assert bytes(paired.tone) == bytes(tone)
                 # Exercise the real shared Histogram worker too, including
                 # narrow input, full-range input and a flat-range result.
-                h = HistogramParams(90, 1, 99, 0, 1)
+                h = HistogramParams(90, 1, 99, 0)
                 for histogram_frame in (submitted, ramp, np.full_like(submitted, 2000)):
                     wait_for_job()
                     frame[:] = histogram_frame
@@ -696,7 +680,6 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                     codes = np.arange(MAX + 1)
                     expected = codes if hi == lo else np.clip((codes - lo) * MAX // (hi - lo), 0, MAX)
                     np.testing.assert_array_equal(np.asarray(h_lut.contents.points), expected)
-                    np.testing.assert_array_equal(np.asarray(h_lut.contents.rawall_points), expected << 4)
                     h_tone = h_lut.contents.tone
                     if np.ptp(histogram_frame) == 0:
                         assert h_tone.input_offset_dn == 0 and h_tone.input_gain_shift == 0

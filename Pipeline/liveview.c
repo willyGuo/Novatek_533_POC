@@ -580,7 +580,6 @@ typedef struct _VIDEO_LIVEVIEW {
     UINT32 raw_read_map_size;
     unsigned raw_history_generation, raw_correction_tag, raw_ffc_generation, raw_nuc_generation, raw_tdc_generation;
 	AGC_WEIGHTED_WORKER *agc_weighted_worker;
-	int weighted_tone_needs_bypass;
 	UINT64 weighted_tone_revision;
 	AGC_WEIGHTED_TONE weighted_tone;
 
@@ -1684,7 +1683,6 @@ static HD_RESULT init_thermal_frame(VIDEO_LIVEVIEW *p_stream)
 		printf("start RAW AGC LUT worker failed\n");
 		return HD_ERR_NG;
 	}
-	p_stream->weighted_tone_needs_bypass = 0;
 	p_stream->weighted_tone_revision = 0;
 	return HD_OK;
 }
@@ -2155,7 +2153,7 @@ static int liveview_prepare_agc_lut(
 	VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *input, HD_VIDEO_FRAME *output,
 	const RAW_INPUT_SLOT *slot, HD_VIDEO_FRAME *scaled_input, int capture_raw,
 	const AGC_WEIGHTED_PARAMS *params, const AGC_HISTOGRAM_P1_P99_PARAMS *histogram_params,
-	const AGC_WEIGHTED_LUT **lut, int *use_isp_tone)
+	const AGC_WEIGHTED_LUT **lut)
 {
 	const UINT32 output_stride = RAW_SIZE_W * sizeof(uint16_t);
 	RAW_CPU_READ read;
@@ -2179,36 +2177,23 @@ static int liveview_prepare_agc_lut(
 		stream->thermal_lut_source = *read.correction;
 		*read.correction = previous;
 	}
-	*use_isp_tone = (params ? params->lut_apply_mode : histogram_params->lut_apply_mode)
-		== AGC_WEIGHTED_APPLY_ISP_TONE;
 	if (status == 0 && !*lut)
 		status = 1; /* The initial LUT is still being built. */
-	uint16_t *capture = NULL;
 	if (status == 0 && capture_raw) {
-		capture = (uint16_t *)stream->thermal_agc_histogram_p1_p99_out_va;
+		uint16_t *capture = (uint16_t *)stream->thermal_agc_histogram_p1_p99_out_va;
 		if (!capture || !stream->thermal_agc_histogram_p1_p99_out_pa ||
 		    !stream->thermal_agc_histogram_p1_p99_out_blk) {
 			status = AGC_HISTOGRAM_P1_P99_STATUS_INVALID_ARGUMENT;
-		} else if (*use_isp_tone) {
+		} else {
 			status = agc_weighted_apply_lut_u12(read.data, read.stride, capture, output_stride,
 				RAW_SIZE_W, RAW_SIZE_H, (*lut)->points);
 		}
 	}
 	if (status == 0) {
 		uint16_t *pixels = preview.pixels;
-		if (*use_isp_tone) {
-			if (!preview.ready)
-				status = agc_weighted_prepare_tone_u12(read.data, read.stride, pixels,
-					RAW_SIZE_W, RAW_SIZE_H, &(*lut)->tone);
-		} else if (capture) {
-			/* One input pass writes the RAW12 capture and the x16 RAWALL input. */
-			status = agc_weighted_apply_lut_capture_u12(read.data, read.stride,
-				capture, output_stride, pixels, output_stride,
-				RAW_SIZE_W, RAW_SIZE_H, (*lut)->points);
-		} else if (!preview.ready) {
-			status = agc_weighted_apply_lut_u12(read.data, read.stride, pixels, output_stride,
-				RAW_SIZE_W, RAW_SIZE_H, (*lut)->rawall_points);
-		}
+		if (!preview.ready)
+			status = agc_weighted_prepare_tone_u12(read.data, read.stride, pixels,
+				RAW_SIZE_W, RAW_SIZE_H, &(*lut)->tone);
 		if (status == 0) {
 			status = hd_common_mem_cache_sync(pixels, output_stride * RAW_SIZE_H,
 				HD_COMMON_MEM_DMA_TO_DEVICE);
@@ -2317,9 +2302,11 @@ static HD_RESULT raw_input_drain(VIDEO_LIVEVIEW *stream)
 /* The RAW worker holds g_manual_calibration_lock through programming and submission. */
 static HD_RESULT liveview_program_weighted_tone(VIDEO_LIVEVIEW *stream, const AGC_WEIGHTED_LUT *lut)
 {
-    if (lut ? stream->weighted_tone_revision == lut->revision : !stream->weighted_tone_needs_bypass)
+    if (!lut || !lut->revision)
+        return HD_ERR_NG;
+    if (stream->weighted_tone_revision == lut->revision)
         return HD_OK;
-    if (lut && stream->weighted_tone_revision &&
+    if (stream->weighted_tone_revision &&
         memcmp(stream->weighted_tone.nodes, lut->tone.nodes, sizeof(stream->weighted_tone.nodes)) == 0) {
         stream->weighted_tone = lut->tone;
         stream->weighted_tone_revision = lut->revision;
@@ -2331,16 +2318,13 @@ static HD_RESULT liveview_program_weighted_tone(VIDEO_LIVEVIEW *stream, const AG
     _Static_assert(IQ_TONE_LEFT_NUM == AGC_WEIGHTED_TONE_LEFT_NUM &&
         IQ_TONE_RIGHT_NUM == AGC_WEIGHTED_TONE_RIGHT_NUM, "Unsupported ISP tone grid");
     IQT_TONE_PARAM target = g_agc_baseline_tone;
-    target.tone.enable = lut != NULL;
-    if (lut) {
-        target.tone.mode = IQ_OP_TYPE_MANUAL;
-        memcpy(target.tone.manual_lut_left, lut->tone.nodes, sizeof(target.tone.manual_lut_left));
-        memcpy(target.tone.manual_lut_right, lut->tone.nodes + IQ_TONE_LEFT_NUM - 1U,
-            sizeof(target.tone.manual_lut_right));
-    }
+    target.tone.enable = 1;
+    target.tone.mode = IQ_OP_TYPE_MANUAL;
+    memcpy(target.tone.manual_lut_left, lut->tone.nodes, sizeof(target.tone.manual_lut_left));
+    memcpy(target.tone.manual_lut_right, lut->tone.nodes + IQ_TONE_LEFT_NUM - 1U,
+        sizeof(target.tone.manual_lut_right));
     HD_RESULT ret = vendor_isp_set_iq(IQT_ITEM_TONE_PARAM, &target);
-    stream->weighted_tone_needs_bypass = lut != NULL || ret != HD_OK;
-    stream->weighted_tone_revision = ret == HD_OK && lut ? lut->revision : 0;
+    stream->weighted_tone_revision = ret == HD_OK ? lut->revision : 0;
     if (stream->weighted_tone_revision)
         stream->weighted_tone = lut->tone;
     return ret;
@@ -2356,7 +2340,6 @@ static HD_RESULT liveview_commit_agc_mode(VIDEO_LIVEVIEW *stream, AGC_MODE mode)
     HD_RESULT ret = g_agc_baseline_valid ?
         vendor_isp_set_iq(IQT_ITEM_TONE_PARAM, &target) : HD_ERR_NG;
     stream->weighted_tone_revision = 0;
-    stream->weighted_tone_needs_bypass = ret != HD_OK && agc_mode_get() != AGC_MODE_OFF;
     if (ret == HD_OK) {
         agc_lut_worker_clear(stream->agc_weighted_worker);
         agc_mode_set(mode);
@@ -2577,7 +2560,6 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 	AGC_WEIGHTED_PARAMS weighted_params;
 	AGC_HISTOGRAM_P1_P99_PARAMS histogram_params;
 	const AGC_WEIGHTED_LUT *agc_lut = NULL;
-	int use_isp_tone = 0;
 	/* A separate correction buffer can outlive the VCAP lease. Keep the
 	 * original only for pending RAW snapshots or recordings. */
 	if (record_frame) record_stages = raw_recording_reserve(bpr_bypassed);
@@ -2599,7 +2581,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 		agc_status = liveview_prepare_agc_lut(p_stream0, current_frame,
 			&agc_histogram_p1_p99_video_frame, raw_slot, &mul16_video_frame,
 			capture_agc, weighted_enabled ? &weighted_params : NULL,
-			weighted_enabled ? NULL : &histogram_params, &agc_lut, &use_isp_tone);
+			weighted_enabled ? NULL : &histogram_params, &agc_lut);
 		if (agc_status > 0) {
 			goto release_vcap_frame;
 		}
@@ -2671,7 +2653,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 		return 0;
 	}
 	if (agc_enabled) {
-		ret = liveview_program_weighted_tone(p_stream0, use_isp_tone ? agc_lut : NULL);
+		ret = liveview_program_weighted_tone(p_stream0, agc_lut);
 		if (ret != HD_OK) {
 			pthread_mutex_unlock(&g_manual_calibration_lock);
 			printf("AGC ISP tone update failed=%d; dropping frame\n", ret);
@@ -3090,8 +3072,8 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 	}
 
 	/*
-	 * Start with tone bypassed for CPU output. The RAW worker programs
-	 * Weighted preview curves at the submission boundary. Runtime Off
+	 * Start with tone bypassed until the RAW worker submits the first
+	 * fitted AGC curve at the frame boundary. Runtime Off
 	 * restores the original ISP settings without restarting Liveview.
 	 */
 	memset(&g_agc_baseline_tone, 0, sizeof(g_agc_baseline_tone));
@@ -3469,7 +3451,7 @@ const char *liveview_read_tone_curve(LIVEVIEW_TONE_CURVE *out)
             out->normalization_gain = out->revision ?
                 1U << g_liveview.stream[0].weighted_tone.input_gain_shift : 1U;
             out->agc = mode == AGC_MODE_WEIGHTED ? "weighted_mapping" :
-                mode == AGC_MODE_HISTOGRAM_P1_P99_CPU ? "percentile_linear" : "off";
+                mode == AGC_MODE_HISTOGRAM_P1_P99 ? "percentile_linear" : "off";
             out->enabled = !!current.tone.enable;
             out->mode = current.tone.mode;
             out->manual = current.tone.mode == IQ_OP_TYPE_MANUAL;

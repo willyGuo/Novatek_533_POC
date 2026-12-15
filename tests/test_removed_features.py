@@ -112,19 +112,19 @@ int main(void) {
 #include "Enhancement/AGC/agc_mode.h"
 int main(void) {
     assert(agc_mode_set((AGC_MODE)3) == -1);
-    assert(agc_mode_set(AGC_MODE_HISTOGRAM_P1_P99_CPU) == 0);
+    assert(agc_mode_set(AGC_MODE_HISTOGRAM_P1_P99) == 0);
     agc_mode_begin_session();
     assert(agc_mode_request(AGC_MODE_OFF) == 0);
     assert(agc_mode_take_request() == AGC_MODE_OFF);
     assert(agc_mode_take_request() == -1);
     assert(agc_mode_set(AGC_MODE_OFF) == 0);
-    assert(agc_mode_request(AGC_MODE_HISTOGRAM_P1_P99_CPU) == 0);
-    assert(agc_mode_take_request() == AGC_MODE_HISTOGRAM_P1_P99_CPU);
+    assert(agc_mode_request(AGC_MODE_HISTOGRAM_P1_P99) == 0);
+    assert(agc_mode_take_request() == AGC_MODE_HISTOGRAM_P1_P99);
     assert(agc_mode_request(AGC_MODE_WEIGHTED)==0);
     assert(agc_mode_take_request()==AGC_MODE_WEIGHTED);
     assert(agc_mode_request(AGC_MODE_OFF)==0);
-    assert(agc_mode_request(AGC_MODE_HISTOGRAM_P1_P99_CPU)==0);
-    assert(agc_mode_take_request()==AGC_MODE_HISTOGRAM_P1_P99_CPU);
+    assert(agc_mode_request(AGC_MODE_HISTOGRAM_P1_P99)==0);
+    assert(agc_mode_take_request()==AGC_MODE_HISTOGRAM_P1_P99);
     assert(agc_mode_request((AGC_MODE)3)<0);
     puts("PASS: Histogram/Weighted/off live requests and removed AGC mode rejection");
     return 0;

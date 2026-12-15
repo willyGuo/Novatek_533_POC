@@ -17,7 +17,7 @@ void agc_mode_begin_session(void)
 /* The RAW worker applies the latest selection at a completed frame boundary. */
 int agc_mode_request(AGC_MODE mode)
 {
-    if (mode != AGC_MODE_OFF && mode != AGC_MODE_HISTOGRAM_P1_P99_CPU &&
+    if (mode != AGC_MODE_OFF && mode != AGC_MODE_HISTOGRAM_P1_P99 &&
         mode != AGC_MODE_WEIGHTED) return -1;
     __atomic_store_n(&g_requested_mode, (int)mode, __ATOMIC_RELEASE);
     return 0;
@@ -33,7 +33,7 @@ int agc_mode_take_request(void)
 int agc_mode_set(AGC_MODE mode)
 {
 	if (mode != AGC_MODE_OFF &&
-	    mode != AGC_MODE_HISTOGRAM_P1_P99_CPU && mode != AGC_MODE_WEIGHTED) {
+	    mode != AGC_MODE_HISTOGRAM_P1_P99 && mode != AGC_MODE_WEIGHTED) {
 		return -1;
 	}
 
@@ -49,7 +49,7 @@ AGC_MODE agc_mode_get(void)
 const char *agc_mode_name(AGC_MODE mode)
 {
 	switch (mode) {
-	case AGC_MODE_HISTOGRAM_P1_P99_CPU:
+	case AGC_MODE_HISTOGRAM_P1_P99:
 		return "Histogram P1/P99 AGC";
 	case AGC_MODE_WEIGHTED:
 		return "Weighted Mapping AGC";
@@ -86,14 +86,14 @@ int agc_menu_run(void)
 		case 2: {
 			AGC_WEIGHTED_PARAMS params;
 			agc_weighted_get_params(&params);
-			printf("Weighted Mapping: %s, bins=4096, histogram redistribution=on, RAW12, CDF=%s\n",
-				agc_weighted_is_enabled() ? "on" : "off", params.cdf_mode == AGC_WEIGHTED_CDF_HE ? "HE" : "Weighted");
+			printf("Weighted Mapping: %s, bins=4096, histogram redistribution=on, RAW12\n",
+				agc_weighted_is_enabled() ? "on" : "off");
 			printf("Clip=%.1f, Gain High=%.1f, Low=%.1f, High Span=%u DN\n",
 				params.clip_tenths / 10.0, params.gain_limit_tenths / 10.0,
 				params.gain_limit_low_tenths / 10.0, params.gain_limit_high_span_dn);
-			printf("Adaptive Gain=%u, Min=%.1f, Max=%.1f, LUT Redistribution=%u (Adaptive only)\n",
+			printf("Adaptive Gain=%u, Min=%.1f, Max=%.1f, LUT Redistribution=on when Adaptive\n",
 				params.adaptive_gain_enable, params.adaptive_min_tenths / 10.0,
-				params.adaptive_max_tenths / 10.0, params.lut_redistribution_enable);
+				params.adaptive_max_tenths / 10.0);
 			printf("Settings: CFG Setting -> AGC setting -> Weighted Mapping\n");
 			break;
 		}

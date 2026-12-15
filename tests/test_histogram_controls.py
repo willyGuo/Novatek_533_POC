@@ -13,7 +13,7 @@ HARNESS = r'''
 #include "Enhancement/AGC/agc_histogram_p1_p99.h"
 #include "Enhancement/AGC/agc_mode.h"
 #include "Enhancement/AGC/agc_weighted.c"
-AGC_MODE agc_mode_get(void) { return AGC_MODE_HISTOGRAM_P1_P99_CPU; }
+AGC_MODE agc_mode_get(void) { return AGC_MODE_HISTOGRAM_P1_P99; }
 const char *agc_mode_name(AGC_MODE mode) { (void)mode; return "Histogram"; }
 int agc_mode_set(AGC_MODE mode) { (void)mode; return 0; }
 static int apply_histogram(const uint16_t *input, size_t input_stride,

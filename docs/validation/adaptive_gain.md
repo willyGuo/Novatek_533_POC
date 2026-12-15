@@ -1,4 +1,6 @@
-# NT533 Adaptive Gain 主機驗證
+# NT533 Adaptive Gain 主機驗證（歷史比較）
+
+以下表格與 CSV 保留原始 P99 上界的比較資料。現行 Adaptive Gain 與 LUT Redistribution 使用 P99.9 上界，報表仍以 P1～P99 量測灰階跨度。目前韌體固定採用 Weighted，Adaptive Gain 一律執行 LUT Redistribution。現行測試僅重跑 Weighted 的 A 與 C，包含 14 組、168 幀。
 
 **結論**　模式 C 對分離的溫度群改善最大。Weighted 雙峰的 ISP P1～P99 跨度由 27.13 提升至 201.64 Gray，同一背景的時間雜訊由 1.683 增至 1.696 Gray。低溫差的兩個群若重疊，重新分配沒有剩餘容量，B 和 C 的結果相同。實際感測器畫質、曝光變化和板端時序仍需另行驗證。
 
@@ -72,16 +74,16 @@
 ## ISP 誤差及使用限制
 
 - 每一組都檢查 80 個節點區間的積分上限，並在 4096 個輸入 DN 比對線性內插斜率與 Q8 限制。Adaptive 的最大正超限為 0 Gray/DN，密度達 1 的背景也為 0。為保護單一段內的高密度區，該段使用所涵蓋的最小允許斜率作附加上限。取整與段內共享斜率可能壓低局部對比。
-- 高溫極值 C 的 ISP 加權平均 RMSE 約 0.518 Gray。展開倍率較高的 P1～P99 候選保留了主場景對比，但 0.25% 像素落在展開範圍外，Weighted 最大像素誤差 7.018 Gray，HE 為 7.080 Gray。這些極值會共享曲線端點。若需要逐 DN 保留極值，請使用 CPU LUT。
+- 高溫極值 C 的 ISP 加權平均 RMSE 約 0.518 Gray。展開倍率較高的 P1～P99 候選保留了主場景對比，但 0.25% 像素落在展開範圍外，Weighted 最大像素誤差 7.018 Gray，HE 為 7.080 Gray。這些極值會共享曲線端點。如需比對逐 DN 映射結果，可擷取使用完整 LUT 的 AGC Output RAW。
 - 場景切換 C 的模擬 ISP 背景均值在 7.19～9.12 Gray 之間。密度、P1/P99 和剩餘容量都由當次直方圖決定，未另加時間濾波。跨度可隨物體溫差快速變動，90% 的曲線歷史不保證整個輸出以同一速率改變。
 - CSV 的 `outside_grid_pct` 表示超出 ISP 展開範圍的像素百分比，`max_q8_step` 和 `max_lut_step` 分別是取整前後最大斜率，`isp_max_over` 和 `dense_max_over` 分別是全部與密度達 1 的 DN 最大正超限。逐幀 CSV 另列背景均值。未測量板端 FPS、硬體內插取整或真實黑體噪聲。
 
-## 重現方式
+## 現行測試方式
 
 在 SoC 專案根目錄執行下列 PowerShell 指令。未指定 AGC_REPORT_DIR 時只做驗證。
 
 ```powershell
-$env:AGC_REPORT_DIR = "docs/validation"
+$env:AGC_REPORT_DIR = "$env:TEMP/NT533_weighted"
 python tests/test_weighted_mapping.py
 Remove-Item Env:AGC_REPORT_DIR
 ```

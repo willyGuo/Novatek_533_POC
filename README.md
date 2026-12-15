@@ -207,7 +207,7 @@ RAW worker 只在釋放來源 frame 前複製到固定 RAM buffer；USB 傳輸�
 VCAP RAW -> optional CPU BPR (Original)
   -> optional TDC -> optional NUC -> optional FFC
   -> Corrected RAW
-  -> AGC Off (GFX x16) / CPU LUT / ISP Tone Curve
+  -> AGC Off (GFX x16) / AGC On (ISP Tone Curve)
   -> VideoProc RAWCAP
      -> UVC inactive: release YUV
      -> UVC active: optional VPE Mirror -> optional Pseudo Color -> JPEG -> UVC
@@ -299,7 +299,6 @@ agc_histogram_p1_p99_enable=0
 | `tdc_sensor_reference_temperature_c` | Sensor 參考溫度，預設 25.0°C，範圍 −40.0 至 125.0°C，步進 0.1°C，存檔後在背景更新補償表 |
 | `tdc_lens_reference_temperature_c` | Lens 參考溫度，預設 25.0°C，範圍 −40.0 至 125.0°C，步進 0.1°C，存檔後在背景更新補償表 |
 | `agc_histogram_p1_p99_enable` | Histogram P1/P99 on/off |
-| `agc_histogram_p1_p99_lut_apply_mode` | 0 CPU LUT／1 ISP Tone Curve |
 如果檔案不存在，程式會建立預設 CFG。各項設定依選單或 Device Settings 顯示的時機套用。
 
 ## BPR／DPC
@@ -404,7 +403,7 @@ Liveview 啟動後，UART 選 `5. Run TDC GFX Diagnostic`，或由 Virtual COM �
 表格並列推算值 `Pred RAW` 和從輸出緩衝區實際讀回的 `GFX RAW`，兩者相等且 CPU 檢查一致時顯示 `PASS`。
 Toolkit 的 **Serial Terminal → Sensor & Lens** 也可透過 `GET sensor temperature` 和 `GET lens temperature` 個別讀取溫度。
 
-Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 34 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
+Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 30 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
 
 ## FFC 與黑體／快門 Correction
 
@@ -469,7 +468,7 @@ VideoProc / ISP setting
 
 ## 管線同步與 FFC／AGC 管理（NT533）
 
-CPU LUT 模式只建立完整 LUT，不再計算用不到的 ISP Tone Curve。切回 ISP 模式時保留 LUT 時間歷史，但需等到含有匹配曲線的新結果才送出新影格，避免使用 CPU 結果附帶的舊曲線。
+Weighted Mapping與 Histogram P1/P99 Linear 預覽固定使用 ISP Tone Curve。背景執行緒同步發布 4096 點 LUT、RAW 展開參數與 81 點曲線。首次結果完成前等待，後續沿用最新完成的結果。舊 CFG 的兩個 LUT 套用模式欄位會在載入時忽略，重新保存時移除。
 
 ISP 曲線擬合每輪先算好節點上下限，並略過可移動方向無法降低誤差的區段。搜尋從停止門檻起算，並以「梯度平方 ÷ 兩倍曲率」作為區段增益上限，只有可能勝出的區段才做除法；640×480 測試場景每條曲線的雙精度除法減少 72%～99%。節點內插使用固定的二進位倍率，取樣曲線的誤差為零時直接採用該曲線。`python -B tests/test_tone_fit_equivalence.py --benchmark` 以凍結的原始搜尋迴圈比對 527 組完整曲線（含 640×480 場景），並輸出主機耗時。板端 FPS 另以實機量測。
 
@@ -512,15 +511,12 @@ Histogram 設定入口為 `2. CFG Setting -> 6. AGC setting -> 1. Histogram`：
 3. Low percentile
 4. High percentile
 5. Minimum span (RAW12 DN; 0 off)
-6. LUT Apply Mode
 0. Back
 ```
 
 `agc_histogram_p1_p99_percentile_low` 預設為 `1`，`agc_histogram_p1_p99_percentile_high` 預設為 `99`，兩者需符合 `0 <= low < high <= 100`。`agc_histogram_p1_p99_minimum_span_dn` 的範圍為 0～4095 RAW12 DN，預設 `0` 使用線性拉伸。有設定 Minimum Span 時，低對比場景會限制拉伸倍率，並使用平滑亮度參考。曲線參數保存後於下一版 LUT 完成時套用，整份 CFG 載入時會一起驗證高低百分位。
 
-Histogram 的映射範圍為 RAW12。校正後 UINT16 輸入大於 4095 時，先飽和至 4095 再統計及映射。背景執行緒生成 4096 項 LUT，影像流程持續套用最近完成的 LUT。CPU LUT 沿用整數截斷，ISP Tone Curve 以硬體節點近似同一條曲線。AGC output RAW 使用完整的 RAW12 LUT，Corrected RAW 保留 AGC 前的 UINT16 值。
-
-`agc_histogram_p1_p99_lut_apply_mode` 預設 `0`（CPU LUT），`1` 為 ISP Tone Curve。可由 UART 選單、CFG 或 Toolkit 的 Device Settings → Percentile Linear 設定，線上變更時延續當前的直方圖歷史。P1/P99 時間平滑按 LUT 更新計算。
+Histogram 的映射範圍為 RAW12。校正後 UINT16 輸入大於 4095 時，先飽和至 4095 再統計及映射。P1/P99 時間平滑按 LUT 更新計算。預覽以 ISP 節點近似完整曲線，AGC Output RAW 使用完整 4096 點 LUT，Corrected RAW 保留 AGC 前的 UINT16 值。
 
 新增主機回歸：
 
@@ -570,12 +566,9 @@ SoC 初始化同時在 VideoProc 的 ctrl_max.func 與 CTRL.func 設定 HD_VIDEO
 3. Gain Limit High
 4. Gain Limit Low
 5. Gain Limit High Span
-6. LUT Apply Mode
-7. Gray Distribution (0=Weighted, 1=HE)
-8. Adaptive Gain
-9. Adaptive Gain Min
-10. Adaptive Gain Max
-11. LUT Redistribution
+6. Adaptive Gain
+7. Adaptive Gain Min
+8. Adaptive Gain Max
 0. Back
 ```
 
@@ -589,66 +582,60 @@ SoC 初始化同時在 VideoProc 的 ctrl_max.func 與 CTRL.func 設定 HD_VIDEO
 | `agc_weighted_adaptive_gain_enable` | 1 | 0 使用原 High／Low／Span，1 依直方圖密度調整 |
 | `agc_weighted_adaptive_gain_min` | 1.4 | 0～255 Gray/DN，步進 0.1，Min ≤ Max |
 | `agc_weighted_adaptive_gain_max` | 5.0 | 0～255 Gray/DN，步進 0.1 |
-| `agc_weighted_lut_redistribution_enable` | 1 | 0 關、1 開，只在 Adaptive 生效 |
-| `agc_weighted_cdf_mode` | 0 | 灰階分配，0 為 Weighted，1 為 HE |
-| `agc_weighted_lut_apply_mode` | 1 | 0 為 CPU LUT，1 為 ISP Tone Curve |
 
-在 Toolkit 的 Device Settings → Weighted Mapping → Gray Distribution 或 UART 的 CFG Setting → AGC setting → Weighted Mapping → 7 切換。Serial Terminal 可送出 `SET weighted_mapping cdf_mode 1`，改回 Weighted 用 `SET weighted_mapping cdf_mode 0`。需啟用 Weighted Mapping 才會套用。
+灰階分配固定採用 Weighted。Adaptive Gain 開啟時一律進行 LUT Redistribution。舊 CFG 的灰階分配及 LUT Redistribution 開關會在載入時忽略，重新保存時移除。
 
 **RAW12 全域映射採用 4096 個 bin，每個 DN 對應一個 bin。** 每列的偶數與奇數欄分別累計到兩份直方圖，再逐 DN 相加。合併後的原始計數保留給百分位、動態 Gain Limit 與 ISP 擬合使用。裁切和重新分配使用另一份暫存空間。
 
 Clip Limit 設為 0 時直接使用原始計數。啟用時，令 N 為總像素數、U 為裁切前 4096 個 bin 中的非空數量。上限為 `min(N, max(1, round(N × Clip Limit / U)))`，恰好一半時取最近偶數。超額計數只分配給原本非空且未達上限的 bin，容量不足時捨棄剩餘計數。
 
-令 H 為處理後的直方圖。Weighted 逐 DN 累加相鄰權重 `H[i]+H[i+1]`，HE 使用 `(CDF[i]-CDF_min)/(總數-CDF_min)`。兩者直接建立 4096 點 RAW12 LUT，保留相鄰 DN 的個別分布。若只有一個非空 bin，初始 LUT 全為 0。其餘場景的最低與最高非空 DN 分別映射至 0 和 4095，範圍外沿用端點值。
+令 H 為處理後的直方圖。Weighted 逐 DN 累加相鄰權重 `H[i]+H[i+1]`，直接建立 4096 點 RAW12 LUT，保留相鄰 DN 的個別分布。若只有一個非空 bin，初始 LUT 全為 0。其餘場景的最低與最高非空 DN 分別映射至 0 和 4095，範圍外沿用端點值。
 
-首筆直接使用本次曲線，後續每次更新取前次平滑曲線的 90% 和新曲線的 10%，再套用 Gain Limit。切換灰階分配方式時會重設平滑歷史，等新 LUT 完成後套用。
+首筆直接使用本次曲線，後續每次更新取前次平滑曲線的 90% 和新曲線的 10%，再套用 Gain Limit。
 
 ### Adaptive Gain Limit 與 LUT 灰階差重新分配
 
-Weighted Mapping 啟用時，內建參數預設採用 Adaptive 和 LUT Redistribution，Weighted Mapping 的總開關仍預設關閉。舊 CFG 若沒有新鍵，冷啟動會採用新預設值。若要保留原本的 High／Low／High Span 行為，請明確設定 `agc_weighted_adaptive_gain_enable=0`。獨立的 Histogram P1/P99 Linear 沿用原算法。
+Weighted Mapping 啟用時，預設採用 Adaptive Gain，Weighted Mapping 的總開關仍預設關閉。舊 CFG 若沒有新鍵，冷啟動會採用新預設值。若要保留原本的 High／Low／High Span 行為，請明確設定 `agc_weighted_adaptive_gain_enable=0`。獨立的 Histogram P1/P99 Linear 沿用原算法。
 
 1. 以裁切前的原始直方圖 H 計算 `Havg=N/U`。Hs 是 i 前後各 2 個 bin 的平均值，陣列邊界只計有效的 3 或 4 個 bin。空 bin 在視窗內也算一個樣本。兩份直方圖逐 DN 合併後，原始 H 維持不變，另一份空間依序用於裁切計數及每個 DN 的增益上限。每幀只統計一次影像。
-2. 沿用目前由兩端各累計 `max(1, floor(N/100))` 個像素得到的 P1、P99。第 i 個灰階差涵蓋 i−1 到 i，僅在 `P1 < i ≤ P99` 使用 `D=clamp(Hs/Havg,0,1)` 與 `G=Min+(Max−Min)×(1−D)`。其餘使用 Min。兩個百分位相同時，沒有可分配的區間。
+2. 從原始直方圖低端累計 `max(1, floor(N/100))` 個像素取得 P1，從高端累計 `max(1, floor(N/1000))` 個像素取得 P99.9。640×480 時取第 307 高的像素值。第 i 個灰階差涵蓋 i−1 到 i，僅在 `P1 < i ≤ P99.9` 使用 `D=clamp(Hs/Havg,0,1)` 與 `G=Min+(Max−Min)×(1−D)`。其餘使用 Min。兩個百分位相同時，沒有可分配的區間。
 3. 先做 LUT 時間平滑，保存限制前的 Q8 曲線。將 G 乘上 `4095×256/255`，取最近偶數捨入至 RAW12 Q8。對每個差值取 `L=min(OriginalStep,G)`，全曲線被限制的總量為 `E=Σ(OriginalStep−L)`。Adaptive 不疊加 High、Low 或 High Span。
-4. 選擇 LUT Redistribution 時，計算有效區間內的 `C=G−L`，包含空 bin。令 `R=min(E,ΣC)`。若 R 大於零，逐 DN 分配 `R×C/ΣC`，以 64 位整數保留除法餘數至下一步。分配總量恰為 R，Q8 差值不超過 G。從黑點累加後才取整至 RAW12，沒有末端 MinMax 拉伸。這個選項不控制 Histogram 裁切後的計數重新分配。
+4. Adaptive Gain 固定執行 LUT Redistribution。只在 `P1 < i ≤ P99.9` 分配額外灰階，原本的 Histogram Clipping 與計數重新分配保持獨立。從黑點累加後才取整至 RAW12，不做末端 MinMax 拉伸。
+   - 各步階依剩餘容量 `C=G−L` 的比例分配，空 bin 也參與。分配總量為 `R=min(E,ΣC)`，以 64 位整數傳遞除法餘數。沒有剩餘容量時略過。
 5. Adaptive 的 81 點 ISP 曲線依 `x=offset+X/(1<<shift)` 將節點還原至 RAW DN。每段按重疊長度積分各 DN 的 Q8 上限。由於段內只有一個斜率，再以段內最小斜率乘區間寬度限制灰階差，取較小者並向下取整。兩種取樣倍率、擬合過程及最後取整的節點都遵守此限制。對含離群值的場景，若 P1～P99 能用更高展開倍率，另試這組候選。以全直方圖及 P1/P99 權重比較，只有成本較低時才採用。超出候選範圍的極端值可能落在同一端點，失去尾端細節。
 
-在 Toolkit 的 **Device Settings → Weighted Mapping** 設定，或在 Serial Terminal 逐行輸入以下指令。使用新版設定清單時需同步更新 Toolkit。變更演算法參數會重設 LUT 平滑歷史，僅切換 CPU／ISP 套用路徑則保留歷史。
+在 Toolkit 的 **Device Settings → Weighted Mapping** 設定，或在 Serial Terminal 逐行輸入以下指令。使用新版設定清單時需同步更新 Toolkit。變更 Clip Limit、切換 Adaptive Gain 或調整目前模式使用的增益參數會重設 LUT 平滑歷史。Adaptive 只比對 Min／Max。關閉 Adaptive 時，High 為 0 會忽略 Low 和 High Span，High Span 為 0 則忽略 Low。
 
 ```text
 SET weighted_mapping adaptive_gain_min 1.4
 SET weighted_mapping adaptive_gain_max 5.0
 SET weighted_mapping adaptive_gain_enable 1
-SET weighted_mapping lut_redistribution_enable 1
 GET weighted_mapping adaptive_gain_enable
 GET weighted_mapping adaptive_gain_min
 GET weighted_mapping adaptive_gain_max
-GET weighted_mapping lut_redistribution_enable
 ```
 
-單獨測試 Adaptive 可將 `lut_redistribution_enable` 設為 0。回到固定 1.4 時，將 `gain_limit_high_span_dn` 設為 0、`gain_limit` 設為 1.4，再關閉 `adaptive_gain_enable`。若停用 Adaptive 且 High Span 非零，則依原始 P99−P1 跨度從 Low 線性插值至 High。Gamma 走獨立 ISP 路徑。
+回到固定 1.4 時，將 `gain_limit_high_span_dn` 設為 0、`gain_limit` 設為 1.4，再關閉 `adaptive_gain_enable`。若停用 Adaptive 且 High Span 非零，則依原始 P99−P1 跨度從 Low 線性插值至 High。Gamma 走獨立 ISP 路徑。
 
-[主機比較與限制](docs/validation/adaptive_gain.md) 包含 Weighted 和 HE 的七種合成場景及逐幀數據。
+[主機比較與限制](docs/validation/adaptive_gain.md) 保留歷史比較資料。目前測試涵蓋七種場景的 Weighted 固定增益與自適應增益（原表 A、C）。
 
 Weighted Mapping 與 Percentile Linear 每張處理影格都會嘗試提交 RAW12 LUT 計算。背景空閒時提交當前影格，忙碌時沿用最近完成的 LUT。ISP 模式在影格邊界成對切換 Tone Curve 和對應的 RAW 展開範圍。首次啟用時等到第一份可用結果才輸出 AGC 影格。校正或 LUT 演算法參數變更時，沿用目前的 LUT 到新結果可用。載入舊 CFG 時會略過已移除的兩個更新間隔欄位。
 
-選擇 CPU LUT 時，背景執行緒將 4096 個 LUT 值預先乘以 16。每幀查表後直接寫入 RAWALL buffer；需要截圖或錄影時，同一次讀取輸入即寫出 RAW12 AGC output 與 ×16 RAWALL 輸入，不再重複整張查表。一般預覽時，LUT 背景執行緒直接讀取已完成的 TDC、NUC 或 FFC 固定緩衝區。RAW worker 同步交換這個緩衝區和上一個已讀完的工作緩衝區，避免每次提交時複製 614400 bytes。首次等待 LUT、切換模式或重設歷史都會保留正在讀取的影格。使用暫時映射的 VCAP 或預留 RAW 匯出時，仍複製一份供背景使用。
+一般預覽時，LUT 背景執行緒直接讀取已完成的 TDC、NUC 或 FFC 固定緩衝區。RAW worker 同步交換這個緩衝區和上一個已讀完的工作緩衝區，避免每次提交時複製 614400 bytes。首次等待 LUT、切換模式或重設歷史都會保留正在讀取的影格。使用暫時映射的 VCAP 或預留 RAW 匯出時，仍複製一份供背景使用。
 
-選擇 ISP Tone Curve 時，Histogram P1/P99 與 Weighted Mapping 共用動態 RAW 輸入展開。背景執行緒依當次直方圖完整範圍選擇偏移與 2 的次方倍率，預留範圍變動空間，並比較該倍率及其一半倍率的擬合誤差。令 `u=clamp((RAW12-offset)*gain,0,4095)`，硬體節點 X 的目標值來自 `CPU_LUT(offset+X/gain)`，小數位置使用線性插值。每幀以 `u*16` 寫入 RAWALL，×16 為固定格式倍率。全範圍或常數輸入可維持 offset=0、gain=1。
+Histogram P1/P99 與 Weighted Mapping 共用動態 RAW 輸入展開。背景執行緒依當次直方圖完整範圍選擇偏移與 2 的次方倍率，預留範圍變動空間，並比較該倍率及其一半倍率的擬合誤差。令 `u=clamp((RAW12-offset)*gain,0,4095)`，硬體節點 X 的目標值來自 `CPU_LUT(offset+X/gain)`，小數位置使用線性插值。每幀以 `u*16` 寫入 RAWALL，×16 為固定格式倍率。全範圍或常數輸入可維持 offset=0、gain=1。
 
 背景執行緒在展開座標上以直方圖加權擬合左側 65 點及右側 17 點，並為 P1／P99 黑白端各增加相當於 25% 圖素數的擬合權重。節點以受約束區塊最佳化維持單調性、0～4095 輸出範圍及原始 RAW DN 定義的 Gain Limit。偏移、倍率與曲線作為同一份 LUT 結果發布，RAW worker 等上一張完成後才寫曲線與提交下一張。ARM NEON 可用時一次處理 8 個像素，不增加整張影像搬移或逐像素 CPU LUT 查表。Gamma 控制流程維持原樣。背景結果沿用期間，超出展開範圍的像素會飽和至曲線端點。
 
-VideoProc 改用 `HD_VIDEOPROC_PIPE_RAWCAP`，啟動時印出 `VideoProc pipe: RAWCAP (per-frame synchronous IQ)`。對應 SDK 的 RAWALL 在 `ISP_EVENT_IPP_CFGEND` 排程 `ISP_TRIG_IQ_IPP` 背景工作，API 設定成功不代表下一張已使用新曲線；RAWCAP 的 capture flow 在 `ISP_EVENT_IPP_CFGSTART_IMM` 直接執行 `ISP_TRIG_IQ_IPP_IMM`。此變更用來避免新 RAW 展開配上舊曲線，適用整個 VideoProc session，包含 CPU LUT 與 AGC Off，不在線上切換 pipe。若 RAWCAP 設定失敗，初始化直接回報錯誤，不退回非同步 RAWALL。SDK 事件分支與同步呼叫已有來源及主機測試驗證，板端閃動、對比、實際 FPS 與 capture quality 對其他 ISP 階段的影響仍需更新韌體後確認。
+VideoProc 改用 `HD_VIDEOPROC_PIPE_RAWCAP`，啟動時印出 `VideoProc pipe: RAWCAP (per-frame synchronous IQ)`。對應 SDK 的 RAWALL 在 `ISP_EVENT_IPP_CFGEND` 排程 `ISP_TRIG_IQ_IPP` 背景工作，API 設定成功不代表下一張已使用新曲線；RAWCAP 的 capture flow 在 `ISP_EVENT_IPP_CFGSTART_IMM` 直接執行 `ISP_TRIG_IQ_IPP_IMM`。此變更用來避免新 RAW 展開配上舊曲線，適用整個 VideoProc session，包含 AGC Off，不在線上切換 pipe。若 RAWCAP 設定失敗，初始化直接回報錯誤，不退回非同步 RAWALL。SDK 事件分支與同步呼叫已有來源及主機測試驗證，板端閃動、對比、實際 FPS 與 capture quality 對其他 ISP 階段的影響仍需更新韌體後確認。
 
 Gain Limit 從黑點開始逐 DN 累加受限的灰階差，結果直接供 CPU 查表與 ISP 擬合使用。若場景僅跨 15 DN，且 Gain Limit 固定為 5 Gray/DN，首次建表時輸出範圍最多約 0～75 Gray，畫面可能偏暗。
 
-在 Toolkit 的 Device Settings → Weighted Mapping → LUT Apply Mode 可切換套用路徑。變更保存至 CFG，並在下一張執行 Weighted Mapping 的影格生效，LUT 歷史會延續。RAW worker 等上張 RAWALL 完成後，才寫入新曲線或切到 CPU 路徑。
-
 在 Serial Terminal 輸入 `GET liveview tone_curve`，或在 UART 使用 **Liveview → 7. Read current Tone Curve**，可透過 ISP API 讀回目前開關、模式、Y/V 混合值及左 65／右 17 組手動節點，並顯示 APP 最近成功提交結果的偏移 `normalization_offset_dn` 與倍率 `normalization_gain`。表格的 X 為展開後、乘以 16 前的 normalized RAW12 座標，Y 為 0～4095。回覆會標示手動曲線是否啟用，詳細欄位與讀回限制見 [Tone Curve 讀回](docs/application_command_api.md#tone-curve-讀回)。
 
-LUT 算法參數修改會保存至 CFG，新一輪背景計算會使用新值並重設歷史。Histogram／Weighted／Off 可於 RAW frame 邊界切換，並同步 ISP Tone Curve 和清除演算法歷史。切換 AGC 時若 ISP 更新失敗，會保留原 runtime 模式。Weighted Mapping 預設關閉，可由選單或 CFG 啟用。`AGC output RAW` 截圖及錄影使用 CPU 完整 LUT 產生 RAW12。Corrected RAW 位於 AGC 之前。校正或快門操作會重設 Weighted 的 LUT 歷史。
+LUT 參數修改會保存至 CFG。調整未生效的增益參數時，背景建表會保留平滑歷史。Histogram／Weighted／Off 可於 RAW frame 邊界切換，並同步 ISP Tone Curve 和清除演算法歷史。切換 AGC 時若 ISP 更新失敗，會保留原 runtime 模式。Weighted Mapping 預設關閉，可由選單或 CFG 啟用。`AGC output RAW` 截圖及錄影使用 CPU 完整 LUT 產生 RAW12。Corrected RAW 位於 AGC 之前。校正或快門操作會重設 Weighted 的 LUT 歷史。
 
-用 `python tests/test_weighted_mapping.py` 逐點驗證 Weighted 與 HE 的 4096 點 LUT，用 `python tests/test_removed_features.py` 驗證 CFG 與 AGC 互斥。實際影像和 FPS 需用目標 SDK 建置並上板確認。
+用 `python tests/test_weighted_mapping.py` 逐點驗證 Weighted 的 4096 點 LUT，用 `python tests/test_removed_features.py` 驗證 CFG 與 AGC 互斥。實際影像和 FPS 需用目標 SDK 建置並上板確認。
 
 ## Gamma
 
@@ -720,7 +707,7 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 - `Pipeline/liveview.c`：在 frame 仍有效時複製 RAW，背景傳送，等待 PC 存檔 ACK。
 - CDC 與 UVC 同時開啟。Liveview Restart 會讓 COM 重新列舉，須在 PC 重新連線。
 
-Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 34 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 Bright/Dark BPR、TDC 操作指引、重載與讀溫。
+Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 30 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 Bright/Dark BPR、TDC 操作指引、重載與讀溫。
 
 Toolkit **File Transfer** 支援原樣上傳 Application CFG 與 ISP CFG，目的地對應上表。韌體校驗完整檔案後替換並保留上一版 `.bak`。收到 Saved 後執行 Liveview Restart 套用。
 

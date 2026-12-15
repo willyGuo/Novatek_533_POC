@@ -32,7 +32,6 @@ typedef struct {
     HD_PATH_ID proc_path;
     FRAME_LEASE proc_lease;
     AGC_WEIGHTED_WORKER *agc_weighted_worker;
-    int weighted_tone_needs_bypass;
     UINT64 weighted_tone_revision;
     AGC_WEIGHTED_TONE weighted_tone;
 } VIDEO_LIVEVIEW;
@@ -372,22 +371,21 @@ int main(void) {
     ++weighted.revision;
     assert(liveview_program_weighted_tone(&state,&weighted)==HD_OK && iq_calls==tone_calls+1);
     assert(applied_tone.tone.manual_lut_left[0]==1000);
+    assert(liveview_program_weighted_tone(&state,NULL)!=HD_OK && iq_calls==tone_calls+1);
+    ++weighted.revision;
+    weighted.tone.nodes[0]=999;
     fail_tone=1;
-    assert(liveview_program_weighted_tone(&state,NULL)!=HD_OK);
-    assert(state.weighted_tone_needs_bypass);
+    assert(liveview_program_weighted_tone(&state,&weighted)!=HD_OK);
+    assert(!state.weighted_tone_revision);
     assert(applied_tone.tone.enable && applied_tone.tone.manual_lut_left[0]==1000);
     fail_tone=0;
-    assert(liveview_program_weighted_tone(&state,NULL)==HD_OK);
-    assert(!state.weighted_tone_needs_bypass && !applied_tone.tone.enable);
-    int bypass_calls=iq_calls;
-    assert(liveview_program_weighted_tone(&state,NULL)==HD_OK && iq_calls==bypass_calls);
     assert(liveview_program_weighted_tone(&state,&weighted)==HD_OK && applied_tone.tone.enable);
     pthread_mutex_unlock(&g_manual_calibration_lock);
-    assert(applied_tone.tone.manual_lut_left[0]==1000);
-    assert(agc_mode_request(AGC_MODE_HISTOGRAM_P1_P99_CPU)==0);
+    assert(applied_tone.tone.manual_lut_left[0]==999);
+    assert(agc_mode_request(AGC_MODE_HISTOGRAM_P1_P99)==0);
     liveview_apply_agc_request(&state);
-    assert(agc_mode_get()==AGC_MODE_HISTOGRAM_P1_P99_CPU && !applied_tone.tone.enable);
-    puts("PASS: RAW12 tone nodes, reuse of completed curves and safe switching between ISP and full CPU LUT");
+    assert(agc_mode_get()==AGC_MODE_HISTOGRAM_P1_P99 && !applied_tone.tone.enable);
+    puts("PASS: RAW12 tone nodes, curve reuse, failed update retry and AGC switching");
     assert(agc_mode_request(AGC_MODE_OFF)==0);
     liveview_apply_agc_request(&state);
     assert(agc_mode_get()==AGC_MODE_OFF && applied_tone.tone.enable);
@@ -400,11 +398,11 @@ int main(void) {
     g_agc_baseline_valid=1;
     AGC_WEIGHTED_WORKER *worker_before_failure=state.agc_weighted_worker;
     state.agc_weighted_worker=NULL;
-    assert(agc_mode_request(AGC_MODE_HISTOGRAM_P1_P99_CPU)==0);
+    assert(agc_mode_request(AGC_MODE_HISTOGRAM_P1_P99)==0);
     liveview_apply_agc_request(&state); assert(agc_mode_get()==AGC_MODE_OFF);
     state.agc_weighted_worker=worker_before_failure;
     /* Both AGC modes restore tone and runtime Off on algorithm failure. */
-    for (int mode=AGC_MODE_HISTOGRAM_P1_P99_CPU; mode<=AGC_MODE_WEIGHTED; ++mode) {
+    for (int mode=AGC_MODE_HISTOGRAM_P1_P99; mode<=AGC_MODE_WEIGHTED; ++mode) {
         assert(agc_mode_set((AGC_MODE)mode)==0);
         applied_tone.tone.enable=0;
         assert(raw_input_begin(&state,&input)==HD_OK);

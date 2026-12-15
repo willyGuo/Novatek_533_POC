@@ -14,10 +14,9 @@ typedef struct {
 	uint32_t percentile_low;  /* Integer percentile: 0..99, below high. */
 	uint32_t percentile_high; /* Integer percentile: 1..100, above low. */
 	uint32_t minimum_span_dn; /* 0 off; otherwise limit contrast around a smoothed brightness reference. */
-	uint32_t lut_apply_mode; /* 0 CPU LUT, 1 ISP Tone Curve. */
 } AGC_HISTOGRAM_P1_P99_PARAMS;
 
-#define AGC_HISTOGRAM_P1_P99_DEFAULT_PARAMS {90U, 1U, 99U, 0U, 0U}
+#define AGC_HISTOGRAM_P1_P99_DEFAULT_PARAMS {90U, 1U, 99U, 0U}
 
 typedef struct {
 	uint16_t previous_p1;

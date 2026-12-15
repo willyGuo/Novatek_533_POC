@@ -30,7 +30,7 @@ int agc_histogram_p1_p99_validate_params(
 	if (params == NULL || params->temporal_previous_percent > 99U ||
 	    params->minimum_span_dn > AGC_HISTOGRAM_P1_P99_MAX_SPAN_DN ||
 	    params->percentile_high > 100U ||
-	    params->percentile_low >= params->percentile_high || params->lut_apply_mode > 1U) {
+	    params->percentile_low >= params->percentile_high) {
 		return -1;
 	}
 	return 0;
@@ -240,7 +240,7 @@ int agc_histogram_p1_p99_build_lut(const uint32_t *histogram, uint32_t *lut, uin
 
 int agc_histogram_p1_p99_is_enabled(void)
 {
-	return agc_mode_get() == AGC_MODE_HISTOGRAM_P1_P99_CPU;
+	return agc_mode_get() == AGC_MODE_HISTOGRAM_P1_P99;
 }
 
 int agc_histogram_p1_p99_menu_run(void)
@@ -260,8 +260,7 @@ int agc_histogram_p1_p99_menu_run(void)
 		printf("mapping: P%u..P%u, RAW12 container 0..4095, %s\n",
 		       params.percentile_low, params.percentile_high,
 		       params.minimum_span_dn ? "minimum-span linear stretch" : "linear stretch");
-		printf("LUT: %s, updated by the background worker\n",
-		       params.lut_apply_mode ? "ISP Tone Curve" : "CPU LUT");
+		printf("ISP Tone Curve updated by the background worker\n");
 		if (params.minimum_span_dn) {
 			printf("Minimum Stretch Span: %u RAW DN\n", params.minimum_span_dn);
 			printf("Brightness Reference: current percentiles, %u%% previous\n",

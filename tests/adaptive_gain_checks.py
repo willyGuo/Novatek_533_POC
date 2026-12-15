@@ -16,7 +16,9 @@ def reference(image, params, raw_curve, history):
     h = np.bincount(image.ravel(), minlength=4096)
     tail = max(1, image.size // 100)
     lo, hi = np.searchsorted(h.cumsum(), [tail, image.size - tail + 1])
-    inside = (DN > lo) & (DN <= hi)
+    # Keep reporting P1-P99 spans for comparison with previous runs.
+    adaptive_hi = np.searchsorted(h[::-1].cumsum(), max(1, image.size // 1000))
+    inside = (DN > lo) & (DN <= 4095 - adaptive_hi)
     smooth = np.convolve(h, np.ones(5), "same") / TAPS
     density = np.minimum(1, smooth * np.count_nonzero(h) / image.size)
     if params.adaptive:
@@ -24,13 +26,13 @@ def reference(image, params, raw_curve, history):
     else:
         gain = np.full(4096, params.high / 10)
     caps = np.rint(gain * 256 / GRAY).astype(np.int64)
-    fresh = raw_curve(image, params.clip, params.cdf_mode).astype(np.int64) * 256
+    fresh = raw_curve(image, params.clip).astype(np.int64) * 256
     history = fresh if history is None else (90 * history + 10 * fresh + 50) // 100
     original = np.diff(history, prepend=0)
     limited = np.minimum(original, caps)
     excess = (original - limited).sum()
     room = (caps - limited) * inside
-    budget = min(excess, room.sum()) if params.adaptive and params.redistribute else 0
+    budget = min(excess, room.sum()) if params.adaptive else 0
     cumulative = limited.cumsum()
     if budget:
         cumulative += room.cumsum() * budget // room.sum()
@@ -108,55 +110,66 @@ def check_adaptive(lib, ws, apply, Params, Tone, raw_curve, tone_apply):
                      dense_max_over=over[dense].max(initial=0))
         return hist, stats, cpu[frame[:96, :160]], isp[frame[:96, :160]]
 
+    # At 640x480 the 307th hottest sample controls the adaptive upper bound.
+    # Probe an empty gap: only redistribution can give its interior a slope.
+    p = Params(12, 14, 0, 0, adaptive=1)
+    for hot in (1, 306, 307, 308, 2458):
+        sample = np.full((480, 640), 1800, dtype=np.uint16)
+        sample.flat[:hot] = 1850
+        run(sample, p)
+        caps = np.ctypeslib.as_array(lib.wm_caps(ws), (4096,))
+        assert caps[1800] == caps[1851] == round(1.4 * 256 / GRAY)
+        assert caps[1825] == round((5.0 if hot >= 307 else 1.4) * 256 / GRAY)
+        assert (lut[1825] > lut[1824]) == (hot >= 307)
+    print("PASS: P1-P99.9 caps and redistribution at 306/307 hot pixels")
+
     # Boundary windows, empty gaps, equal limits, saturated capacity, stale history.
     edge = np.repeat([0, 1, 2, 16, 4093, 4094, 4095], [18, 3, 20, 8, 6, 1, 44]).astype(np.uint16).reshape(10, 10)
-    for mode in (0, 1):
-        for low, high in ((0, 0), (14, 14), (14, 50), (0, 2550), (2550, 2550)):
-            p = Params(0, 1, 1, 4095, cdf_mode=mode, adaptive=1, minimum=low, maximum=high)
-            run(edge, p)
-            run(np.full_like(edge, 4095), p)
-        for setting in ("adaptive", "minimum", "maximum", "redistribute"):
-            p = Params(12, 14, 0, 0, cdf_mode=mode, adaptive=1)
-            run(edge, p)
-            setattr(p, setting, {"adaptive": 0, "minimum": 11, "maximum": 55, "redistribute": 0}[setting])
-            run(edge // 2, p, reset=False)
-        p = Params(12, 1, 1, 4095, cdf_mode=mode, adaptive=1)
+    for low, high in ((0, 0), (14, 14), (14, 50), (0, 2550), (2550, 2550)):
+        p = Params(0, 1, 1, 4095, adaptive=1, minimum=low, maximum=high)
         run(edge, p)
-        saved = lut.copy()
-        run(edge, Params(12, 999, 0, 0, cdf_mode=mode, adaptive=1))
-        np.testing.assert_array_equal(saved, lut)
+        run(np.full_like(edge, 4095), p)
+    for setting in ("adaptive", "minimum", "maximum"):
+        p = Params(12, 14, 0, 0, adaptive=1)
+        run(edge, p)
+        setattr(p, setting, {"adaptive": 0, "minimum": 11, "maximum": 55}[setting])
+        run(edge // 2, p, reset=False)
+    p = Params(12, 1, 1, 4095, adaptive=1)
+    run(edge, p)
+    saved = lut.copy()
+    run(edge, Params(12, 999, 0, 0, adaptive=1))
+    np.testing.assert_array_equal(saved, lut)
 
     rows, details = [], []
-    for mode, cdf in enumerate(("Weighted", "HE")):
-        for name, frames in scenes():
-            for label, adaptive, redistribute in (("A", 0, 0), ("B", 1, 0), ("C", 1, 1)):
-                p = Params(12, 14, 0, 0, cdf_mode=mode, adaptive=adaptive, redistribute=redistribute)
-                history, metrics, cpu_roi, isp_roi = None, [], [], []
-                for index, frame in enumerate(frames):
-                    history, values, cpu, isp = run(frame, p, history, index == 0)
-                    metrics.append(values)
-                    cpu_roi.append(cpu)
-                    isp_roi.append(isp)
-                    details.append(dict(scene=name, cdf=cdf, mode=label, frame=index, **values,
-                                        cpu_bg_std=cpu.std(), isp_bg_std=isp.std(),
-                                        cpu_bg_mean=cpu.mean(), isp_bg_mean=isp.mean()))
-                row = dict(scene=name, cdf=cdf, mode=label)
-                for key in metrics[0]:
-                    reducer = max if "max" in key else np.mean
-                    row[key] = reducer([m[key] for m in metrics])
-                for route, stack in (("cpu", cpu_roi), ("isp", isp_roi)):
-                    row[route+"_bg_std"] = np.mean(np.std(stack, axis=(1, 2)))
-                    row[route+"_temporal"] = np.mean(np.std(stack, axis=0))
-                rows.append(row)
-            a, b, c = rows[-3:]
-            assert a["redistributed"] == b["redistributed"] == 0
-            assert c["cpu_span"] >= b["cpu_span"] >= a["cpu_span"]
-            if name == "bimodal":
-                assert c["cpu_span"] > b["cpu_span"] and c["redistributed"] > 0
-            if name == "hot_tail":
-                assert c["isp_rmse"] < 1 and c["isp_span"] > 0.95*c["cpu_span"]
-            if name == "flat":
-                assert c["cpu_span"] == c["cpu_temporal"] == c["redistributed"] == 0
+    for name, frames in scenes():
+        for label, adaptive in (("A", 0), ("C", 1)):
+            p = Params(12, 14, 0, 0, adaptive=adaptive)
+            history, metrics, cpu_roi, isp_roi = None, [], [], []
+            for index, frame in enumerate(frames):
+                history, values, cpu, isp = run(frame, p, history, index == 0)
+                metrics.append(values)
+                cpu_roi.append(cpu)
+                isp_roi.append(isp)
+                details.append(dict(scene=name, cdf="Weighted", mode=label, frame=index, **values,
+                                    cpu_bg_std=cpu.std(), isp_bg_std=isp.std(),
+                                    cpu_bg_mean=cpu.mean(), isp_bg_mean=isp.mean()))
+            row = dict(scene=name, cdf="Weighted", mode=label)
+            for key in metrics[0]:
+                reducer = max if "max" in key else np.mean
+                row[key] = reducer([m[key] for m in metrics])
+            for route, stack in (("cpu", cpu_roi), ("isp", isp_roi)):
+                row[route+"_bg_std"] = np.mean(np.std(stack, axis=(1, 2)))
+                row[route+"_temporal"] = np.mean(np.std(stack, axis=0))
+            rows.append(row)
+        a, c = rows[-2:]
+        assert a["redistributed"] == 0
+        assert c["cpu_span"] >= a["cpu_span"]
+        if name == "bimodal":
+            assert c["cpu_span"] > a["cpu_span"] and c["redistributed"] > 0
+        if name == "hot_tail":
+            assert c["isp_rmse"] < 1 and c["isp_span"] > 0.95*c["cpu_span"]
+        if name == "flat":
+            assert c["cpu_span"] == c["cpu_temporal"] == c["redistributed"] == 0
     if os.getenv("AGC_REPORT_DIR"):
         root = Path(os.environ["AGC_REPORT_DIR"])
         root.mkdir(parents=True, exist_ok=True)
@@ -166,4 +179,4 @@ def check_adaptive(lib, ws, apply, Params, Tone, raw_curve, tone_apply):
                 writer.writeheader()
                 for record in records:
                     writer.writerow({k: round(v, 6) if isinstance(v, float) else v for k, v in record.items()})
-    print("PASS: adaptive Q8 reference, ISP budgets, mode resets and 7 synthetic A/B/C sequences per CDF")
+    print("PASS: adaptive Q8 reference, ISP budgets, mode resets and 7 synthetic Weighted sequences with fixed and adaptive gain")

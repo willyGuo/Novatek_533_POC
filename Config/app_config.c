@@ -89,7 +89,6 @@ static const HIST_CFG_ITEM histogram_items[] = {
     {"agc_histogram_p1_p99_percentile_low", "Low percentile (%)", offsetof(AGC_HISTOGRAM_P1_P99_PARAMS, percentile_low), 0, 99},
     {"agc_histogram_p1_p99_percentile_high", "High percentile (%)", offsetof(AGC_HISTOGRAM_P1_P99_PARAMS, percentile_high), 1, 100},
     {"agc_histogram_p1_p99_minimum_span_dn", "Minimum span (RAW12 DN; 0 off)", offsetof(AGC_HISTOGRAM_P1_P99_PARAMS, minimum_span_dn), 0, 4095},
-    {"agc_histogram_p1_p99_lut_apply_mode", "LUT Apply Mode (0=CPU LUT, 1=ISP Tone Curve)", offsetof(AGC_HISTOGRAM_P1_P99_PARAMS, lut_apply_mode), 0, 1},
 };
 #define HIST_CFG_COUNT (sizeof(histogram_items) / sizeof(histogram_items[0]))
 static int cfg_histogram_index(const char *key)
@@ -307,16 +306,6 @@ static int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char
             if (cfg_weighted_tenths(value, 2550, &params.adaptive_min_tenths)) return -1;
         } else if (!strcmp(key, "agc_weighted_adaptive_gain_max")) {
             if (cfg_weighted_tenths(value, 2550, &params.adaptive_max_tenths)) return -1;
-        } else if (!strcmp(key, "agc_weighted_lut_redistribution_enable")) {
-            if (cfg_parse_long(value, &int_value) || int_value < 0 || int_value > 1) return -1;
-            params.lut_redistribution_enable = (uint32_t)int_value;
-        } else if (!strcmp(key, "agc_weighted_cdf_mode")) {
-            if (cfg_parse_long(value, &int_value) || int_value < 0 || int_value > AGC_WEIGHTED_CDF_HE) return -1;
-            params.cdf_mode = (uint32_t)int_value;
-        } else if (!strcmp(key, "agc_weighted_lut_apply_mode")) {
-            if (cfg_parse_long(value, &int_value) ||
-                int_value < AGC_WEIGHTED_APPLY_CPU_LUT || int_value > AGC_WEIGHTED_APPLY_ISP_TONE) return -1;
-            params.lut_apply_mode = (uint32_t)int_value;
         } else return 1;
         config->weighted = params;
         return 0;
@@ -439,7 +428,7 @@ static int cfg_apply_runtime(const APP_CONFIG_VALUES *config)
 	tdc_set_interval_sec(config->tdc_interval_sec);
 	cfg_apply_tdc_parameters(config);
 	agc_mode_set(config->agc_weighted_enable ? AGC_MODE_WEIGHTED : config->agc_histogram_p1_p99_enable ?
-        AGC_MODE_HISTOGRAM_P1_P99_CPU : AGC_MODE_OFF);
+        AGC_MODE_HISTOGRAM_P1_P99 : AGC_MODE_OFF);
 	return apply_result;
 }
 
@@ -568,15 +557,6 @@ static int app_config_get_int_impl(const char *key, int *value)
     if (!strcmp(key, "agc_weighted_adaptive_gain_enable")) {
         *value = (int)g_app_config.weighted.adaptive_gain_enable; return 0;
     }
-    if (!strcmp(key, "agc_weighted_lut_redistribution_enable")) {
-        *value = (int)g_app_config.weighted.lut_redistribution_enable; return 0;
-    }
-    if (!strcmp(key, "agc_weighted_cdf_mode")) {
-        *value = (int)g_app_config.weighted.cdf_mode; return 0;
-    }
-    if (!strcmp(key, "agc_weighted_lut_apply_mode")) {
-        *value = (int)g_app_config.weighted.lut_apply_mode; return 0;
-    }
     if (strcmp(key, "fps") == 0) {
 		*value = (int)g_app_config.fps;
 	} else if (strcmp(key, "liveview_mirror") == 0) {
@@ -618,7 +598,7 @@ static int app_config_get_int_impl(const char *key, int *value)
 static void app_config_request_agc(void)
 {
     agc_mode_request(g_app_config.agc_weighted_enable ? AGC_MODE_WEIGHTED :
-        g_app_config.agc_histogram_p1_p99_enable ? AGC_MODE_HISTOGRAM_P1_P99_CPU : AGC_MODE_OFF);
+        g_app_config.agc_histogram_p1_p99_enable ? AGC_MODE_HISTOGRAM_P1_P99 : AGC_MODE_OFF);
 }
 
 static int app_config_update_text_impl(const char *key, const char *value_text)
@@ -799,14 +779,14 @@ static int app_config_show_file(void)
 	       agc_mode_name(agc_mode_get()));
 
 	printf("\n");
-    printf("Weighted Mapping: CFG=%s, runtime=%s; RAW12, bins=4096, histogram redistribution=on, CDF=%s\n",
-        view.agc_weighted_enable ? "on" : "off", agc_weighted_is_enabled() ? "on" : "off", view.weighted.cdf_mode == AGC_WEIGHTED_CDF_HE ? "HE" : "Weighted");
+    printf("Weighted Mapping: CFG=%s, runtime=%s; RAW12, bins=4096, histogram redistribution=on\n",
+        view.agc_weighted_enable ? "on" : "off", agc_weighted_is_enabled() ? "on" : "off");
     printf("Clip=%.1f, Gain High=%.1f, Low=%.1f, High Span=%u DN\n",
         view.weighted.clip_tenths / 10.0, view.weighted.gain_limit_tenths / 10.0,
         view.weighted.gain_limit_low_tenths / 10.0, view.weighted.gain_limit_high_span_dn);
-    printf("Adaptive Gain=%u, Min=%.1f, Max=%.1f, LUT Redistribution=%u (Adaptive only)\n",
+    printf("Adaptive Gain=%u, Min=%.1f, Max=%.1f, LUT Redistribution=on when Adaptive\n",
         view.weighted.adaptive_gain_enable, view.weighted.adaptive_min_tenths / 10.0,
-        view.weighted.adaptive_max_tenths / 10.0, view.weighted.lut_redistribution_enable);
+        view.weighted.adaptive_max_tenths / 10.0);
 	return 0;
 }
 
@@ -1164,11 +1144,9 @@ static int app_config_histogram_p1_p99_menu_run(void)
         printf("3. Low percentile: CFG=%u, runtime=%u\n", view.histogram_p1_p99.percentile_low, runtime.percentile_low);
         printf("4. High percentile: CFG=%u, runtime=%u\n", view.histogram_p1_p99.percentile_high, runtime.percentile_high);
         printf("5. Minimum span (RAW12 DN; 0 off): CFG=%u, runtime=%u\n", view.histogram_p1_p99.minimum_span_dn, runtime.minimum_span_dn);
-        printf("6. LUT Apply Mode: %s (0=CPU LUT, 1=ISP Tone Curve)\n",
-            runtime.lut_apply_mode == AGC_WEIGHTED_APPLY_ISP_TONE ? "ISP Tone Curve" : "CPU LUT");
 		printf("0. Back\n");
 		printf("Smoothing is applied to P1/P99 thresholds, not output pixels.\n");
-		printf("Curve parameter changes reset temporal history. LUT apply mode can change during liveview.\n");
+		printf("Curve parameter changes reset temporal history.\n");
 		printf("AGC selection applies on next completed RAW frame boundary; no restart.\n");
 
 		option = menu_read_option();
@@ -1186,7 +1164,7 @@ static int app_config_histogram_p1_p99_menu_run(void)
 				(int)view.histogram_p1_p99.temporal_previous_percent,
 				0, 99, " %");
 			break;
-        case 3: case 4: case 5: case 6: {
+        case 3: case 4: case 5: {
             unsigned i = (unsigned)option - 2U;
             ret = app_config_prompt_int(histogram_items[i].label, histogram_items[i].key,
                 (int)*cfg_histogram_value(&view.histogram_p1_p99, i),
@@ -1209,15 +1187,14 @@ static int app_config_weighted_menu_run(void)
 {
     static const char *keys[] = {"agc_weighted_enable", "agc_weighted_clip_limit",
         "agc_weighted_gain_limit", "agc_weighted_gain_limit_low", "agc_weighted_gain_limit_high_span_dn",
-        "agc_weighted_lut_apply_mode", "agc_weighted_cdf_mode",
         "agc_weighted_adaptive_gain_enable", "agc_weighted_adaptive_gain_min",
-        "agc_weighted_adaptive_gain_max", "agc_weighted_lut_redistribution_enable"};
+        "agc_weighted_adaptive_gain_max"};
     int option, ret = 0;
     for (;;) {
         APP_CONFIG_VALUES view=cfg_snapshot();
         printf("----------------------------------------\nWeighted Mapping AGC setting\n");
-        printf("Weighted Mapping: CFG=%s, runtime=%s; RAW12, bins=4096, histogram redistribution=on, CDF=%s\n",
-            view.agc_weighted_enable ? "on" : "off", agc_weighted_is_enabled() ? "on" : "off", view.weighted.cdf_mode == AGC_WEIGHTED_CDF_HE ? "HE" : "Weighted");
+        printf("Weighted Mapping: CFG=%s, runtime=%s; RAW12, bins=4096, histogram redistribution=on\n",
+            view.agc_weighted_enable ? "on" : "off", agc_weighted_is_enabled() ? "on" : "off");
         printf("Clip=%.1f, Gain High=%.1f, Low=%.1f, High Span=%u DN\n",
             view.weighted.clip_tenths / 10.0, view.weighted.gain_limit_tenths / 10.0,
             view.weighted.gain_limit_low_tenths / 10.0, view.weighted.gain_limit_high_span_dn);
@@ -1226,14 +1203,9 @@ static int app_config_weighted_menu_run(void)
         printf("3. Gain Limit High (Gray/RAW12 DN, step 0.1, 0 off)\n");
         printf("4. Gain Limit Low (Gray/RAW12 DN, step 0.1)\n");
         printf("5. Gain Limit High Span (0 fixed High, 1..4095 RAW12 DN)\n");
-        printf("6. LUT Apply Mode (current: %s, 0=CPU LUT, 1=ISP Tone Curve)\n",
-            view.weighted.lut_apply_mode == AGC_WEIGHTED_APPLY_ISP_TONE ? "ISP Tone Curve" : "CPU LUT");
-        printf("7. Gray Distribution (current: %s, 0=Weighted, 1=HE)\n",
-            view.weighted.cdf_mode == AGC_WEIGHTED_CDF_HE ? "HE" : "Weighted");
-        printf("8. Adaptive Gain (0=High/Low/Span, 1=Adaptive): %u\n", view.weighted.adaptive_gain_enable);
-        printf("9. Adaptive Gain Min (0..255 Gray/DN): %.1f\n", view.weighted.adaptive_min_tenths / 10.0);
-        printf("10. Adaptive Gain Max (0..255 Gray/DN): %.1f\n", view.weighted.adaptive_max_tenths / 10.0);
-        printf("11. LUT Redistribution (Adaptive only, 0=off, 1=on): %u\n", view.weighted.lut_redistribution_enable);
+        printf("6. Adaptive Gain (0=High/Low/Span, 1=Adaptive): %u\n", view.weighted.adaptive_gain_enable);
+        printf("7. Adaptive Gain Min (0..255 Gray/DN): %.1f\n", view.weighted.adaptive_min_tenths / 10.0);
+        printf("8. Adaptive Gain Max (0..255 Gray/DN): %.1f\n", view.weighted.adaptive_max_tenths / 10.0);
         printf("0. Back\nFixed: 4096 bins (1 RAW12 DN/bin), histogram redistribution on; LUT Smooth previous=90%%.\n");
         option = menu_read_option();
         if (option == 0 || option == -1) return ret;
@@ -1449,9 +1421,6 @@ static int app_config_save_impl(void)
     fprintf(fp, "agc_weighted_adaptive_gain_enable=%u\n", g_app_config.weighted.adaptive_gain_enable);
     fprintf(fp, "agc_weighted_adaptive_gain_min=%.1f\n", g_app_config.weighted.adaptive_min_tenths / 10.0);
     fprintf(fp, "agc_weighted_adaptive_gain_max=%.1f\n", g_app_config.weighted.adaptive_max_tenths / 10.0);
-    fprintf(fp, "agc_weighted_lut_redistribution_enable=%u\n", g_app_config.weighted.lut_redistribution_enable);
-    fprintf(fp, "agc_weighted_cdf_mode=%u\n", g_app_config.weighted.cdf_mode);
-    fprintf(fp, "agc_weighted_lut_apply_mode=%u\n", g_app_config.weighted.lut_apply_mode);
 	if (ferror(fp)) {
 		printf("write config temp (%s) fail\n", APP_CONFIG_TEMP_PATH);
 		goto save_fail;
@@ -1598,7 +1567,6 @@ static const APP_CONFIG_SETTING config_settings[] = {
     {"agc_histogram_p1_p99_percentile_low","Histogram","frame",0,99,1},
     {"agc_histogram_p1_p99_percentile_high","Histogram","frame",1,100,1},
     {"agc_histogram_p1_p99_minimum_span_dn","Histogram","frame",0,4095,1},
-    {"agc_histogram_p1_p99_lut_apply_mode","Histogram","frame",0,1,1},
     {"agc_weighted_enable","AGC","frame",0,1,1},
     {"agc_weighted_clip_limit","Weighted","frame",0,100,0.1},
     {"agc_weighted_gain_limit","Weighted","frame",0,UINT32_MAX / 10.0,0.1},
@@ -1607,9 +1575,6 @@ static const APP_CONFIG_SETTING config_settings[] = {
     {"agc_weighted_adaptive_gain_enable","Weighted","frame",0,1,1},
     {"agc_weighted_adaptive_gain_min","Weighted","frame",0,255,0.1},
     {"agc_weighted_adaptive_gain_max","Weighted","frame",0,255,0.1},
-    {"agc_weighted_lut_redistribution_enable","Weighted","frame",0,1,1},
-    {"agc_weighted_cdf_mode","Weighted","frame",0,AGC_WEIGHTED_CDF_HE,1},
-    {"agc_weighted_lut_apply_mode","Weighted","frame",AGC_WEIGHTED_APPLY_CPU_LUT,AGC_WEIGHTED_APPLY_ISP_TONE,1},
 };
 size_t app_config_setting_count(void) { return sizeof(config_settings)/sizeof(config_settings[0]); }
 const APP_CONFIG_SETTING *app_config_setting(size_t index)
@@ -1656,8 +1621,7 @@ static int cfg_validate_upload(const char *path)
 	if (!fp) return -1;
 
 	while (cfg_read_pair(fp, line, sizeof(line), &key, &value)) {
-        if ((!strncmp(key, "agc_weighted_adaptive_gain_", sizeof("agc_weighted_adaptive_gain_") - 1) ||
-             !strcmp(key, "agc_weighted_lut_redistribution_enable")) &&
+        if (!strncmp(key, "agc_weighted_adaptive_gain_", sizeof("agc_weighted_adaptive_gain_") - 1) &&
             cfg_store_pair(&candidate, key, value) < 0) {
             fclose(fp);
             return -1;

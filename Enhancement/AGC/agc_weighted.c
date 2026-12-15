@@ -20,10 +20,10 @@
 static AGC_WEIGHTED_PARAMS g_params = AGC_WEIGHTED_DEFAULT_PARAMS;
 static pthread_mutex_t g_params_lock = PTHREAD_MUTEX_INITIALIZER;
 int agc_weighted_validate_params(const AGC_WEIGHTED_PARAMS *p) {
-    return !p || p->adaptive_gain_enable > 1U || p->lut_redistribution_enable > 1U ||
+    return !p || p->adaptive_gain_enable > 1U ||
         p->adaptive_min_tenths > p->adaptive_max_tenths || p->adaptive_max_tenths > 2550U ||
-        p->cdf_mode > AGC_WEIGHTED_CDF_HE || p->clip_tenths > 1000 || p->gain_limit_high_span_dn >= AGC_WEIGHTED_BINS ||
-        p->lut_apply_mode > AGC_WEIGHTED_APPLY_ISP_TONE ? -1 : 0;
+        p->clip_tenths > 1000 ||
+        p->gain_limit_high_span_dn >= AGC_WEIGHTED_BINS ? -1 : 0;
 }
 void agc_weighted_get_params(AGC_WEIGHTED_PARAMS *p) {
     if (!p) return;
@@ -35,13 +35,18 @@ int agc_weighted_set_params(const AGC_WEIGHTED_PARAMS *p) {
 }
 int agc_weighted_is_enabled(void) { return agc_mode_get() == AGC_MODE_WEIGHTED; }
 static int weighted_history_matches(const AGC_WEIGHTED_PARAMS *a, const AGC_WEIGHTED_PARAMS *b) {
-    return a->adaptive_gain_enable == b->adaptive_gain_enable &&
-        a->adaptive_min_tenths == b->adaptive_min_tenths &&
-        a->adaptive_max_tenths == b->adaptive_max_tenths &&
-        a->lut_redistribution_enable == b->lut_redistribution_enable &&
-        a->cdf_mode == b->cdf_mode && a->clip_tenths == b->clip_tenths && a->gain_limit_tenths == b->gain_limit_tenths &&
-        a->gain_limit_low_tenths == b->gain_limit_low_tenths &&
-        a->gain_limit_high_span_dn == b->gain_limit_high_span_dn;
+    if (a->clip_tenths != b->clip_tenths || a->adaptive_gain_enable != b->adaptive_gain_enable)
+        return 0;
+    if (a->adaptive_gain_enable)
+        return a->adaptive_min_tenths == b->adaptive_min_tenths &&
+               a->adaptive_max_tenths == b->adaptive_max_tenths;
+    if (a->gain_limit_tenths != b->gain_limit_tenths)
+        return 0;
+    /* High=0 disables limiting. A fixed High (span=0) ignores Low. */
+    if (!a->gain_limit_tenths)
+        return 1;
+    return a->gain_limit_high_span_dn == b->gain_limit_high_span_dn &&
+           (!a->gain_limit_high_span_dn || a->gain_limit_low_tenths == b->gain_limit_low_tenths);
 }
 void agc_weighted_state_reset(AGC_WEIGHTED_WORKSPACE *ws) {
     if (ws) ws->temporal_valid = 0;
@@ -160,17 +165,6 @@ static void weighted_build_lut(uint16_t *lut, uint32_t *scratch,
             excess -= added;
         }
     }
-    if (p->cdf_mode == AGC_WEIGHTED_CDF_HE) {
-        /* CDF_min is the first occupied bin. There are two
-         * distinct occupied endpoints, both retained even when clipping. */
-        uint64_t total = processed_pixels - counts[first], cumulative = 0;
-        const uint64_t scale = weighted_cdf_scale(total);
-        for (i = first + 1U; i <= last; ++i) {
-            cumulative += counts[i];
-            lut[i] = weighted_cdf_dn(cumulative, total, scale);
-        }
-        return;
-    }
     /* Endpoints occur once, interior counts twice. */
     uint64_t total = 2U * processed_pixels - counts[first] - counts[last], cumulative = 0;
     const uint64_t scale = weighted_cdf_scale(total);
@@ -267,9 +261,11 @@ static uint32_t adaptive_limit_q8(const uint32_t *hist, unsigned i, uint64_t pix
 static void weighted_adaptive_lut(AGC_WEIGHTED_WORKSPACE *ws, uint64_t pixels,
     uint32_t first, uint32_t unique, const AGC_WEIGHTED_PARAMS *p)
 {
-    uint64_t tail = pixels / 100U;
-    if (!tail) tail = 1;
-    const uint64_t ranks[] = {tail - 1U, pixels - tail};
+    /* Adaptive caps and redistribution share (P1, P99.9]. Count from each
+     * end as before, retaining at least one sample for small frames. */
+    const uint64_t low_tail = pixels >= 100U ? pixels / 100U : 1U;
+    const uint64_t high_tail = pixels >= 1000U ? pixels / 1000U : 1U;
+    const uint64_t ranks[] = {low_tail - 1U, pixels - high_tail};
     unsigned bounds[2];
     histogram_rank_dns(ws->histogram, first, ranks, 2, bounds);
     const unsigned low = bounds[0], high = bounds[1];
@@ -287,7 +283,7 @@ static void weighted_adaptive_lut(AGC_WEIGHTED_WORKSPACE *ws, uint64_t pixels,
         else if (inside) capacity += cap - step;
     }
 
-    uint64_t budget = p->lut_redistribution_enable ? (excess < capacity ? excess : capacity) : 0;
+    uint64_t budget = excess < capacity ? excess : capacity;
     /* Carry the division remainder across bins. The final remainder is zero,
      * so all budget is spent and no step can exceed its integer Q8 capacity.
      * budget <= 4095*256 and each product is below 2^40. */
@@ -354,11 +350,9 @@ int agc_weighted_build_lut_u12(const uint16_t *input, size_t input_stride,
     return 0;
 }
 
-/* Specialize the lookup loop like the tone preview: the public path has no
- * job-copy pointer arithmetic or branch inside the loop. */
-static inline __attribute__((always_inline)) int weighted_apply_lut_u12(const uint16_t *input,
-    size_t input_stride, uint16_t *output, size_t output_stride, uint32_t width, uint32_t height,
-    const uint16_t lut[AGC_WEIGHTED_BINS], uint16_t *job_input, int copy_job)
+int agc_weighted_apply_lut_u12(const uint16_t *input, size_t input_stride,
+    uint16_t *output, size_t output_stride, uint32_t width, uint32_t height,
+    const uint16_t lut[AGC_WEIGHTED_BINS])
 {
     if (!lut ||
         !weighted_frame_layout_valid(input, input_stride, width, height) ||
@@ -368,45 +362,9 @@ static inline __attribute__((always_inline)) int weighted_apply_lut_u12(const ui
     for (uint32_t y = 0; y < height; y++) {
         const uint16_t *in = (const uint16_t *)((const uint8_t *)input + y * input_stride);
         uint16_t *out = (uint16_t *)((uint8_t *)output + y * output_stride);
-        /* Copy the row first; the lookup then reads it from cache, so the
-         * frame leaves DRAM once and both loops keep their fast forms. */
-        if (copy_job)
-            memcpy(job_input + (size_t)y * width, in, (size_t)width * sizeof(*in));
         for (uint32_t x = 0; x < width; x++) {
             uint16_t pixel = in[x];
             out[x] = lut[pixel > 4095U ? 4095U : pixel];
-        }
-    }
-    return 0;
-}
-
-int agc_weighted_apply_lut_u12(const uint16_t *input, size_t input_stride,
-    uint16_t *output, size_t output_stride, uint32_t width, uint32_t height,
-    const uint16_t lut[AGC_WEIGHTED_BINS])
-{
-    return weighted_apply_lut_u12(input, input_stride, output, output_stride, width, height,
-        lut, NULL, 0);
-}
-
-int agc_weighted_apply_lut_capture_u12(const uint16_t *input, size_t input_stride,
-    uint16_t *capture, size_t capture_stride, uint16_t *rawall, size_t rawall_stride,
-    uint32_t width, uint32_t height, const uint16_t lut[AGC_WEIGHTED_BINS])
-{
-    if (!lut || capture == rawall ||
-        !weighted_frame_layout_valid(input, input_stride, width, height) ||
-        !weighted_frame_layout_valid(capture, capture_stride, width, height) ||
-        !weighted_frame_layout_valid(rawall, rawall_stride, width, height) ||
-        (input == capture && input_stride != capture_stride) ||
-        (input == rawall && input_stride != rawall_stride))
-        return -1;
-    for (uint32_t y = 0; y < height; y++) {
-        const uint16_t *in = (const uint16_t *)((const uint8_t *)input + y * input_stride);
-        uint16_t *raw12 = (uint16_t *)((uint8_t *)capture + y * capture_stride);
-        uint16_t *packed = (uint16_t *)((uint8_t *)rawall + y * rawall_stride);
-        for (uint32_t x = 0; x < width; x++) {
-            uint16_t value = lut[in[x] > 4095U ? 4095U : in[x]];
-            raw12[x] = value;
-            packed[x] = (uint16_t)(value << 4);
         }
     }
     return 0;
@@ -817,7 +775,6 @@ typedef enum {
     AGC_LUT_CALCULATING,
     /* Completed jobs start here. */
     AGC_LUT_ERROR,
-    AGC_LUT_CPU_READY,
     AGC_LUT_TONE_READY
 } AGC_LUT_STATE;
 
@@ -833,7 +790,7 @@ struct AGC_WEIGHTED_WORKER {
     uint32_t width, height;
 
     /* RAW thread only. */
-    AGC_LUT_STATE active_state;
+    int active_valid;
     AGC_MODE previous_mode;
     AGC_LUT_PARAMS previous_params;
     unsigned generation;
@@ -876,9 +833,7 @@ static void *weighted_worker_run(void *arg)
         /* RAW cannot overwrite these settings while the job is calculating. */
         const AGC_WEIGHTED_PARAMS *params = &worker->job_params.weighted;
         const AGC_HISTOGRAM_P1_P99_PARAMS *histogram_params = &worker->job_params.histogram;
-        const int histogram_job = mode == AGC_MODE_HISTOGRAM_P1_P99_CPU;
-        const int build_tone = (histogram_job ? histogram_params->lut_apply_mode :
-            params->lut_apply_mode) == AGC_WEIGHTED_APPLY_ISP_TONE;
+        const int histogram_job = mode == AGC_MODE_HISTOGRAM_P1_P99;
         AGC_WEIGHTED_LUT *published = &worker->results[worker->active_slot ^ 1U];
         pthread_mutex_unlock(&worker->lock);
 
@@ -894,9 +849,8 @@ static void *weighted_worker_run(void *arg)
             uint16_t low, high;
             weighted_histogram(ws, worker->job_input, row_bytes, worker->width, worker->height);
             result = agc_histogram_p1_p99_build_lut(ws->histogram, ws->scratch, pixels,
-                histogram_params, &worker->histogram_state,
-                build_tone ? &low : NULL, build_tone ? &high : NULL);
-            if (result >= 0 && build_tone) {
+                histogram_params, &worker->histogram_state, &low, &high);
+            if (result >= 0) {
                 unsigned span = AGC_WEIGHTED_BINS - 1U;
                 if (result == AGC_HISTOGRAM_P1_P99_STATUS_MIN_SPAN)
                     span = histogram_params->minimum_span_dn;
@@ -912,24 +866,15 @@ static void *weighted_worker_run(void *arg)
         if (result >= 0) {
             if (histogram_job) {
                 const int flat = result == AGC_HISTOGRAM_P1_P99_STATUS_FLAT_RANGE;
-                for (unsigned i = 0; i < AGC_WEIGHTED_BINS; ++i) {
-                    uint16_t value = flat ? (uint16_t)i : (uint16_t)ws->scratch[i];
-                    published->points[i] = value;
-                    published->rawall_points[i] = (uint16_t)(value << 4);
-                }
+                for (unsigned i = 0; i < AGC_WEIGHTED_BINS; ++i)
+                    published->points[i] = flat ? (uint16_t)i : (uint16_t)ws->scratch[i];
             } else {
-                for (unsigned i = 0; i < AGC_WEIGHTED_BINS; ++i) {
-                    uint16_t value = ws->lut[i];
-                    published->points[i] = value;
-                    published->rawall_points[i] = (uint16_t)(value << 4);
-                }
+                memcpy(published->points, ws->lut, sizeof(published->points));
             }
-            if (build_tone)
-                published->tone = weighted_build_tone(ws, published->points, pixels);
+            published->tone = weighted_build_tone(ws, published->points, pixels);
         }
         pthread_mutex_lock(&worker->lock);
-        worker->job_state = result < 0 ? AGC_LUT_ERROR :
-            (build_tone ? AGC_LUT_TONE_READY : AGC_LUT_CPU_READY);
+        worker->job_state = result < 0 ? AGC_LUT_ERROR : AGC_LUT_TONE_READY;
     }
     pthread_mutex_unlock(&worker->lock);
     return NULL;
@@ -981,7 +926,7 @@ void agc_weighted_worker_reset(AGC_WEIGHTED_WORKER *worker)
 void agc_lut_worker_clear(AGC_WEIGHTED_WORKER *worker)
 {
     if (!worker) return;
-    worker->active_state = AGC_LUT_IDLE;
+    worker->active_valid = 0;
     agc_weighted_worker_reset(worker);
 }
 
@@ -997,11 +942,10 @@ int agc_lut_worker_update_frame(AGC_WEIGHTED_WORKER *worker, const uint16_t *inp
         (params ? agc_weighted_validate_params(params) : agc_histogram_p1_p99_validate_params(histogram_params)))
         return -1;
 
-    AGC_MODE mode = params ? AGC_MODE_WEIGHTED : AGC_MODE_HISTOGRAM_P1_P99_CPU;
-    unsigned apply_mode = params ? params->lut_apply_mode : histogram_params->lut_apply_mode;
+    AGC_MODE mode = params ? AGC_MODE_WEIGHTED : AGC_MODE_HISTOGRAM_P1_P99;
     int mode_changed = worker->previous_mode != mode;
     if (mode_changed)
-        worker->active_state = AGC_LUT_IDLE;
+        worker->active_valid = 0;
     int history_matches = !mode_changed &&
         (params ? weighted_history_matches(&worker->previous_params.weighted, params) :
         agc_histogram_p1_p99_history_matches(&worker->previous_params.histogram, histogram_params));
@@ -1025,13 +969,11 @@ int agc_lut_worker_update_frame(AGC_WEIGHTED_WORKER *worker, const uint16_t *inp
                 uint64_t revision = worker->results[worker->active_slot].revision + 1U;
                 worker->active_slot ^= 1U;
                 worker->results[worker->active_slot].revision = revision;
-                worker->active_state = completed;
+                worker->active_valid = 1;
             }
         }
     }
-    *lut = worker->active_state == AGC_LUT_TONE_READY ||
-        (worker->active_state == AGC_LUT_CPU_READY && apply_mode == AGC_WEIGHTED_APPLY_CPU_LUT) ?
-        &worker->results[worker->active_slot] : NULL;
+    *lut = worker->active_valid ? &worker->results[worker->active_slot] : NULL;
     if (locked) {
         /* Keep one job in flight. Busy frames reuse the last usable LUT. */
         if (status == 0 && worker->job_state == AGC_LUT_IDLE) {
@@ -1043,12 +985,8 @@ int agc_lut_worker_update_frame(AGC_WEIGHTED_WORKER *worker, const uint16_t *inp
                 preview->borrowed = 1;
             } else if (preview && preview->pixels && *lut) {
                 /* Write this frame's RAWALL input in the job-copy pass. */
-                status = apply_mode == AGC_WEIGHTED_APPLY_ISP_TONE ?
-                    weighted_prepare_tone_u12(input, stride, preview->pixels,
-                        worker->width, worker->height, &(*lut)->tone, worker->input, 1) :
-                    weighted_apply_lut_u12(input, stride, preview->pixels,
-                        worker->width * sizeof(*input), worker->width, worker->height,
-                        (*lut)->rawall_points, worker->input, 1);
+                status = weighted_prepare_tone_u12(input, stride, preview->pixels,
+                    worker->width, worker->height, &(*lut)->tone, worker->input, 1);
                 preview->ready = status == 0;
             } else {
                 size_t row_bytes = worker->width * sizeof(*input);

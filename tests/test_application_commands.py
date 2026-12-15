@@ -13,7 +13,7 @@ from test_virtual_com import HARNESS, ROOT, TDC_DIAGNOSTIC_SOURCE
 
 CONFIG = r'''
 #include "Pipeline/command/application_command.h"
-#define CFG_SETTING_COUNT 34
+#define CFG_SETTING_COUNT 30
 static APP_CONFIG_SETTING fixture_settings[CFG_SETTING_COUNT];
 static char fixture_values[CFG_SETTING_COUNT][48], last_key[128];
 static int gamma_enabled;
@@ -125,8 +125,10 @@ int main(int argc,char **argv)
     rx("@6011 SET percentile_linear lut_update_interval_frames 8\r\n");wait_reply(6011,"UNKNOWN_PARAMETER");
     rx("@100 LIST system modules\r\n");wait_reply(100,"weighted_mapping");
     rx("@101 LIST system settings\r\n");wait_reply(101,"\"persistent\":false");
-    rx("@702 SET weighted_mapping cdf_mode 1\r\n");wait_reply(702,"\"apply\":\"frame\"");
-    rx("@703 GET weighted_mapping cdf_mode\r\n");wait_reply(703,"\"value\":\"1\"");
+    rx("@702 SET weighted_mapping cdf_mode 1\r\n");wait_reply(702,"UNKNOWN_PARAMETER");
+    rx("@703 GET weighted_mapping cdf_mode\r\n");wait_reply(703,"UNKNOWN_PARAMETER");
+    rx("@704 SET weighted_mapping lut_redistribution_enable 0\r\n");wait_reply(704,"UNKNOWN_PARAMETER");
+    rx("@705 GET weighted_mapping lut_redistribution_enable\r\n");wait_reply(705,"UNKNOWN_PARAMETER");
     rx("@178 SET tdc sensor_reference_temperature_c -10.5\r\n");wait_reply(178,"\"apply\":\"immediate\"");
     rx("@179 SET tdc lens_reference_temperature_c 32.5\r\n");wait_reply(179,"\"apply\":\"immediate\"");
     rx("@180 GET tdc sensor_reference_temperature_c\r\n");wait_reply(180,"\"value\":\"-10.5\"");
@@ -344,7 +346,7 @@ int main(void) {
     fixture.tone.manual_lut_left[3] = 4090;
     fixture.tone.enable = 0;
     fixture.tone.mode = 0;
-    mode = AGC_MODE_HISTOGRAM_P1_P99_CPU;
+    mode = AGC_MODE_HISTOGRAM_P1_P99;
     assert(liveview_read_tone_curve(&out) == NULL);
     assert(out.left[3] == 4090 && !out.enabled && !out.manual && !strcmp(out.agc, "percentile_linear"));
     failure = -1;
@@ -416,7 +418,7 @@ def main():
             if kind == 1:
                 replies[request] = json.loads(data)
         schema = replies[101]["settings"]
-        assert len(schema) == 36 and sum(item["persistent"] for item in schema) == 34
+        assert len(schema) == 32 and sum(item["persistent"] for item in schema) == 30
         for request in (102, 6000):
             assert "GET liveview performance" not in replies[request]["commands"]
         retired_modules = {"spatial_mean", "temporal_basic", "temporal_motion"}
@@ -457,7 +459,7 @@ def main():
                                 "value": "0x016D", "apply": "immediate", "persistent": True}
         assert replies[165]["apply"] == "runtime_only" and replies[165]["persistent"] is False
         assert replies[186]["ok"] is False
-        print("PASS: 36 setting descriptors, exact 34-CFG coverage and binary CRC/header")
+        print("PASS: 32 setting descriptors, exact 30-CFG coverage and binary CRC/header")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Exercise LUT scheduling and CPU/ISP handoff for both AGCs."""
+"""Exercise LUT scheduling and ISP preview for both AGCs."""
 import os
 from pathlib import Path
 import shutil
@@ -45,13 +45,12 @@ static void wait_for_job(AGC_WEIGHTED_WORKER *w)
         nanosleep(&pause, NULL);
     }
 }
-static void test_cpu_lut_modes(void)
+static void test_tone_results(void)
 {
     const uint16_t input[] = {1900, 1902, 1904, 1906, 1908, 1910, 1912, 1914};
     const AGC_WEIGHTED_LUT *lut = NULL;
     AGC_WEIGHTED_PARAMS p = AGC_WEIGHTED_DEFAULT_PARAMS;
     AGC_HISTOGRAM_P1_P99_PARAMS h = AGC_HISTOGRAM_P1_P99_DEFAULT_PARAMS;
-    p.lut_apply_mode = h.lut_apply_mode = AGC_WEIGHTED_APPLY_CPU_LUT;
     for (unsigned histogram = 0; histogram < 2; ++histogram) {
         AGC_WEIGHTED_WORKER *w = agc_weighted_worker_start(8, 1);
         assert(w);
@@ -64,30 +63,9 @@ static void test_cpu_lut_modes(void)
         do { assert(PATH_UPDATE() == 0); assert(test_now_us() < deadline); }
         while (!has_job(w));
         wait_for_job(w);
-        assert(PATH_UPDATE() == 0 && lut && w->active_state == AGC_LUT_CPU_READY);
-        /* A real worker must leave tone storage untouched in CPU mode. */
-        assert(!memcmp(&lut->tone, &sentinel, sizeof(sentinel)));
-        AGC_WEIGHTED_LUT cpu = *lut;
-        unsigned generation = w->generation;
-        p.lut_apply_mode = h.lut_apply_mode = AGC_WEIGHTED_APPLY_ISP_TONE;
-        assert(PATH_UPDATE() == 0 && !lut);
-        assert(w->generation == generation); /* Preserve temporal LUT history. */
-        deadline = test_now_us() + 2000000;
-        do {
-            wait_for_job(w);
-            assert(PATH_UPDATE() == 0 && test_now_us() < deadline);
-        } while (!lut);
-        assert(w->active_state == AGC_LUT_TONE_READY);
-        assert(!memcmp(lut->points, cpu.points, sizeof(cpu.points)));
-        assert(!memcmp(lut->rawall_points, cpu.rawall_points, sizeof(cpu.rawall_points)));
+        assert(PATH_UPDATE() == 0 && lut && w->active_valid);
+        assert(memcmp(&lut->tone, &sentinel, sizeof(sentinel)));
         assert(lut->tone.input_gain_shift > 0);
-        p.lut_apply_mode = h.lut_apply_mode = AGC_WEIGHTED_APPLY_CPU_LUT;
-        assert(PATH_UPDATE() == 0 && lut);
-        deadline = test_now_us() + 2000000;
-        do {
-            wait_for_job(w);
-            assert(PATH_UPDATE() == 0 && lut && test_now_us() < deadline);
-        } while (w->active_state == AGC_LUT_TONE_READY);
         agc_weighted_worker_stop(w);
 #undef PATH_UPDATE
     }
@@ -102,7 +80,6 @@ static void test_schedule(AGC_MODE mode)
     w->width = w->height = 1;
     AGC_WEIGHTED_PARAMS p = AGC_WEIGHTED_DEFAULT_PARAMS;
     AGC_HISTOGRAM_P1_P99_PARAMS h = AGC_HISTOGRAM_P1_P99_DEFAULT_PARAMS;
-    h.lut_apply_mode = AGC_WEIGHTED_APPLY_ISP_TONE;
     w->previous_mode = mode;
     if (mode == AGC_MODE_WEIGHTED)
         w->previous_params.weighted = p;
@@ -119,6 +96,11 @@ static void test_schedule(AGC_MODE mode)
     assert(UPDATE() == 0); /* First submission. */
     assert(w->job_state == AGC_LUT_CALCULATING && !lut && w->job_mode == mode && w->input[0] == 100);
     assert(!preview.ready && isp_raw == UINT16_MAX);
+    if (mode == AGC_MODE_WEIGHTED) {
+        unsigned pending_generation = w->generation;
+        ++p.gain_limit_tenths; /* Inactive while adaptive is enabled. */
+        assert(UPDATE() == 0 && !lut && w->generation == pending_generation);
+    }
     assert(UPDATE() == 0 && !lut); /* Still computing the first LUT. */
 
     w->job_state = AGC_LUT_TONE_READY;
@@ -155,7 +137,7 @@ static void test_schedule(AGC_MODE mode)
     assert(UPDATE() == 0 && w->job_state == AGC_LUT_CALCULATING && lut->revision == 1); /* Recover on the next frame. */
     const unsigned generation = w->generation;
     agc_lut_worker_clear(w);
-    assert(w->active_state == AGC_LUT_IDLE && w->generation != generation);
+    assert(!w->active_valid && w->generation != generation);
     w->job_state = AGC_LUT_IDLE;
     assert(UPDATE() == 0 && !lut && w->job_state == AGC_LUT_CALCULATING && w->job_generation == w->generation);
     /* Resetting history never lets the producer overwrite the in-flight plane. */
@@ -183,9 +165,9 @@ static void test_schedule(AGC_MODE mode)
     free(w);
 #undef UPDATE
 }
-static void test_cpu_preview(AGC_MODE mode)
+static void test_tone_preview(AGC_MODE mode)
 {
-    /* No thread: a usable CPU result writes RAWALL input in the job-copy pass. */
+    /* A usable tone result writes RAWALL input in the job-copy pass. */
     AGC_WEIGHTED_WORKER *w = calloc(1, sizeof(*w) + 2U * sizeof(uint16_t));
     assert(w);
     assert(pthread_mutex_init(&w->lock, NULL) == 0);
@@ -194,7 +176,6 @@ static void test_cpu_preview(AGC_MODE mode)
     w->height = 1;
     AGC_WEIGHTED_PARAMS p = AGC_WEIGHTED_DEFAULT_PARAMS;
     AGC_HISTOGRAM_P1_P99_PARAMS h = AGC_HISTOGRAM_P1_P99_DEFAULT_PARAMS;
-    p.lut_apply_mode = h.lut_apply_mode = AGC_WEIGHTED_APPLY_CPU_LUT;
     w->previous_mode = mode;
     if (mode == AGC_MODE_WEIGHTED)
         w->previous_params.weighted = p;
@@ -212,10 +193,10 @@ static void test_cpu_preview(AGC_MODE mode)
     assert(w->job_state == AGC_LUT_CALCULATING && w->input[0] == 100 && w->input[1] == 5000);
     assert(rawall[0] == UINT16_MAX && rawall[1] == UINT16_MAX);
 
-    w->job_state = AGC_LUT_CPU_READY;
+    w->job_state = AGC_LUT_TONE_READY;
     AGC_WEIGHTED_LUT *published = &w->results[1];
-    published->rawall_points[200] = 0x0c80;
-    published->rawall_points[4095] = 0xfff0;
+    published->tone.input_offset_dn = 100;
+    published->tone.input_gain_shift = 1;
     input[0] = 200;
     input[1] = 4096;
     assert(UPDATE() == 0 && lut == published && preview.ready);
@@ -231,7 +212,7 @@ static void test_cpu_preview(AGC_MODE mode)
     free(w);
 #undef UPDATE
 }
-static void test_cdf_modes(void)
+static void test_weighted_cdf(void)
 {
     AGC_WEIGHTED_PARAMS p = AGC_WEIGHTED_DEFAULT_PARAMS;
     uint32_t hist[] = {10, 60, 15, 15}, scratch[4];
@@ -239,22 +220,19 @@ static void test_cdf_modes(void)
     p.clip_tenths = 12; /* redistribution yields 20,30,25,25 */
     weighted_build_lut(lut, scratch, &p, hist, 100, 0, 3, 4);
     assert(lut[0] == 0 && lut[1] == 1321 && lut[2] == 2774 && lut[3] == 4095);
-    p.cdf_mode = AGC_WEIGHTED_CDF_HE;
-    weighted_build_lut(lut, scratch, &p, hist, 100, 0, 3, 4);
-    assert(lut[0] == 0 && lut[1] == 1536 && lut[2] == 2815 && lut[3] == 4095);
     p.clip_tenths = 0;
     weighted_build_lut(lut, scratch, &p, hist, 100, 0, 3, 4);
-    assert(lut[0] == 0 && lut[1] == 2730 && lut[2] == 3412 && lut[3] == 4095);
+    assert(lut[0] == 0 && lut[1] == 1638 && lut[2] == 3393 && lut[3] == 4095);
 }
 
 int main(void)
 {
-    test_cdf_modes();
+    test_weighted_cdf();
     test_schedule(AGC_MODE_WEIGHTED);
-    test_schedule(AGC_MODE_HISTOGRAM_P1_P99_CPU);
-    test_cpu_preview(AGC_MODE_WEIGHTED);
-    test_cpu_preview(AGC_MODE_HISTOGRAM_P1_P99_CPU);
-    test_cpu_lut_modes();
+    test_schedule(AGC_MODE_HISTOGRAM_P1_P99);
+    test_tone_preview(AGC_MODE_WEIGHTED);
+    test_tone_preview(AGC_MODE_HISTOGRAM_P1_P99);
+    test_tone_results();
     return 0;
 }
 ''', encoding="utf-8")
@@ -268,8 +246,8 @@ int main(void)
 
         subprocess.run([str(executable)], env=env, check=True, timeout=15)
         print("PASS: idle submission, busy/locked fallback, stale/error rejection and packed ISP preview")
-        print("PASS: CPU LUT preview writes RAWALL input in the job-copy pass; busy frames leave it to the caller")
-        print("PASS: both CPU LUT modes skip tone fitting and preserve mapping history on route changes")
+        print("PASS: Tone preview writes RAWALL input in the job-copy pass; busy frames leave it to the caller")
+        print("PASS: both AGCs publish ISP curves with their first completed LUT")
         print("PASS: borrowed planes survive reset, busy frames and stale results; padded input is copied")
 
 
