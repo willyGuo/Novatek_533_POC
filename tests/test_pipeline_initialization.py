@@ -41,7 +41,7 @@ typedef struct {
     struct { unsigned func; } ctrl_max;
     struct { unsigned func; HD_DIM dim; unsigned pxlfmt, frc; } in_max;
 } HD_VIDEOPROC_DEV_CONFIG;
-typedef struct { unsigned func; } HD_VIDEOPROC_CTRL;
+typedef struct { unsigned func; HD_PATH_ID ref_path_3dnr; } HD_VIDEOPROC_CTRL;
 typedef struct { unsigned delay_trig_lowlatency; } HD_VIDEOPROC_LL_CONFIG;
 typedef struct { unsigned in_func, out_func; } HD_VIDEOPROC_FUNC_CONFIG;
 typedef struct { unsigned enable; } VENDOR_VIDEOPROC_THERMAL_INFO;
@@ -85,6 +85,7 @@ enum {
 #define HD_VIDEO_DIR_NONE 0
 #define HD_VIDEOPROC_PIPE_RAWALL 1
 #define HD_VIDEOPROC_PIPE_RAWCAP 2
+#define HD_VIDEOPROC_FUNC_3DNR 0x00010000U
 #define HD_VIDEOPROC_0_CTRL 400
 #define HD_VIDEOPROC_0_IN_0 401
 #define HD_VIDEOPROC_0_OUT_0 402
@@ -148,6 +149,12 @@ static HD_RESULT hd_videoproc_set(HD_PATH_ID path, unsigned key, void *data)
         HD_VIDEOPROC_DEV_CONFIG *config = data;
         assert(config->pipe == HD_VIDEOPROC_PIPE_RAWCAP);
         assert(config->isp_id == g_thermal_pipeline_id);
+        assert(config->ctrl_max.func == HD_VIDEOPROC_FUNC_3DNR);
+    }
+    if (key == HD_VIDEOPROC_PARAM_CTRL) {
+        HD_VIDEOPROC_CTRL *control = data;
+        assert(control->func == HD_VIDEOPROC_FUNC_3DNR);
+        assert(control->ref_path_3dnr == HD_VIDEOPROC_0_OUT_0);
     }
     return call(key);
 }

@@ -15,10 +15,10 @@ MAX = 4095
 
 class Params(ct.Structure):
     _fields_ = [(name, ct.c_uint32) for name in
-                ("clip", "high", "low", "span", "lut_apply_mode")]
+                ("clip", "high", "low", "span", "lut_apply_mode", "cdf_mode")]
 
-    def __init__(self, clip, high, low, span, lut_apply_mode=1):
-        super().__init__(clip, high, low, span, lut_apply_mode)
+    def __init__(self, clip, high, low, span, lut_apply_mode=1, cdf_mode=0):
+        super().__init__(clip, high, low, span, lut_apply_mode, cdf_mode)
 
 
 class WeightedTone(ct.Structure):
@@ -257,6 +257,18 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
             return out.copy()
 
         try:
+            scene = np.repeat(np.array([1000, 1005, 1010, 1015], dtype=np.uint16),
+                              [10, 60, 15, 15]).reshape(10, 10)
+            weighted = Params(12, 0, 0, 0)
+            he = Params(12, 0, 0, 0, cdf_mode=1)
+            expected_he = apply(scene, he)
+            expected_weighted = apply(scene, weighted)
+            assert not np.array_equal(expected_he, expected_weighted)
+            np.testing.assert_array_equal(apply(scene, he, reset=False), expected_he)
+            np.testing.assert_array_equal(apply(scene, weighted, reset=False), expected_weighted)
+            assert not apply(np.full_like(scene, 1000), he).any()
+            assert lib.agc_weighted_validate_params(ct.byref(Params(12, 0, 0, 0, cdf_mode=2))) < 0
+            print("PASS: switching HE and Weighted resets LUT history in both directions")
             rng = np.random.default_rng(533)
             padded = np.full((4, 9), 65535, dtype=np.uint16)
             padded[:, :5] = [[4096, 4095, 1, 2, 3], [0, 65535, 2, 3, 4],

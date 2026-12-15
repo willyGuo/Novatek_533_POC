@@ -86,8 +86,8 @@ int agc_menu_run(void)
 		case 2: {
 			AGC_WEIGHTED_PARAMS params;
 			agc_weighted_get_params(&params);
-			printf("Weighted Mapping: %s, bins=1024, redistribution=on, RAW12\n",
-				agc_weighted_is_enabled() ? "on" : "off");
+			printf("Weighted Mapping: %s, bins=1024, redistribution=on, RAW12, CDF=%s\n",
+				agc_weighted_is_enabled() ? "on" : "off", params.cdf_mode == AGC_WEIGHTED_CDF_HE ? "HE" : "Weighted");
 			printf("Clip=%.1f, Gain High=%.1f, Low=%.1f, High Span=%u DN\n",
 				params.clip_tenths / 10.0, params.gain_limit_tenths / 10.0,
 				params.gain_limit_low_tenths / 10.0, params.gain_limit_high_span_dn);

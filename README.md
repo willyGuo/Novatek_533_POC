@@ -404,7 +404,7 @@ Liveview 啟動後，UART 選 `5. Run TDC GFX Diagnostic`，或由 Virtual COM �
 表格並列推算值 `Pred RAW` 和從輸出緩衝區實際讀回的 `GFX RAW`，兩者相等且 CPU 檢查一致時顯示 `PASS`。
 Toolkit 的 **Serial Terminal → Sensor & Lens** 也可透過 `GET sensor temperature` 和 `GET lens temperature` 個別讀取溫度。
 
-Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 29 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
+Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 30 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
 
 ## FFC 與黑體／快門 Correction
 
@@ -547,6 +547,19 @@ python tests/test_tdc_generation.py
 
 ## Weighted Mapping AGC（NT533 RAW12）
 
+ATTO640 的 60 FPS 畫質測試設定在 [Config/WeightedMapping](Config/WeightedMapping/)。這組完整 CFG 需透過 Toolkit File Transfer 分別上傳，收到 Saved 後執行 Liveview Restart。編譯韌體不會自動套用。
+
+| 檔案 | 用途 |
+|---|---|
+| [tiffany_thermal.cfg](Config/WeightedMapping/tiffany_thermal.cfg) | Application CFG。啟用 Weighted Mapping 與 ISP Tone Curve，Clip Limit 1.2、Gain Limit High 5.0、High Span 0。保留 60 FPS、鏡像、BPR、NUC、FFC、啟動 FFC 與兩路 TDC 關閉。 |
+| [isp_atto640_0.cfg](Config/WeightedMapping/isp_atto640_0.cfg) | ISP CFG。Gamma 0.7 採 input^(1/0.7)。LCE 中間亮度權重最高 24。Edge 48/48，thin_freq=12、robust_freq=1、平坦區門檻 24/80、str_flat=0、明確邊緣權重 str_edge=112。2DNR 的 filter_lut_b 恢復原曲線以減輕空間濾波，3DNR tnr_str=240,72,20。保留 Post Sharpen 2 的平坦區保護。 |
+
+SoC 初始化同時在 VideoProc 的 ctrl_max.func 與 CTRL.func 設定 HD_VIDEOPROC_FUNC_3DNR，並以 HD_VIDEOPROC_0_OUT_0 為時間降噪參考。此變更需重建與部署 APP。ISP CFG 的開關仍控制 ISP 參數，實際作用、記憶體需求、移動拖影及 60 FPS 穩定性需上板確認。Post Sharpen 2 位於 H.26x 編碼端，MJPEG 預覽主要使用 Edge。匹配 SDK 不解析 NR_M 的 filter_lut 與 filter_blend_w，故本版僅調整有效的 filter_lut_b。
+
+另提供畫質處理全關對照版 [isp_atto640_all_off.cfg](Config/WeightedMapping/isp_atto640_all_off.cfg)，所有 enable 與 *_enable 均設為 0。請搭配 [tiffany_thermal_agc_off.cfg](Config/WeightedMapping/tiffany_thermal_agc_off.cfg) 關閉執行時 AGC，避免 Tone Curve 被重新套用。BPR、NUC、FFC 校正仍保留，CFA 模式與 CST 格式轉換沿用原設定。
+
+這兩份檔案以 ATTO640 裝置下載的 CFG 為基準。上傳會替換整份設定，請先保存裝置現有兩份 CFG。建議先單獨套用 Application CFG，再加入 ISP CFG，比較相同場景下的天空顆粒、屋頂細線、窗框光暈及移動拖影。需要回復時上傳保存的 CFG 並重新啟動 Liveview。
+
 `7. AGC -> 2. Weighted Mapping` 顯示 runtime 狀態；參數由 `2. CFG Setting -> 6. AGC setting -> 2. Weighted Mapping` 設定：
 
 ```text
@@ -566,7 +579,12 @@ python tests/test_tdc_generation.py
 | `agc_weighted_gain_limit` | 1.0 | High，單位 Gray／RAW12 DN，步進 0.1。0 關閉 Gain Limit |
 | `agc_weighted_gain_limit_low` | 0.0 | Low，單位 Gray／RAW12 DN，步進 0.1 |
 | `agc_weighted_gain_limit_high_span_dn` | 0 | 0 固定使用 High；1～4095 為達到 High 的 P99-P1 span，單位 RAW12 DN |
+| `agc_weighted_cdf_mode` | 0 | 灰階分配，0 為 Weighted，1 為 HE |
 | `agc_weighted_lut_apply_mode` | 1 | 0 為 CPU LUT，1 為 ISP Tone Curve |
+
+在 Toolkit 的 Device Settings → Weighted Mapping → Gray Distribution 或 UART 的 CFG Setting → AGC setting → Weighted Mapping → 7 切換。Serial Terminal 可送出 `SET weighted_mapping cdf_mode 1`，改回 Weighted 用 `SET weighted_mapping cdf_mode 0`。需啟用 Weighted Mapping 才會套用。
+
+令 H 為 Clip 與補值後的直方圖。Weighted 從第一個非空 bin 開始累加相鄰權重 `H[i]+H[i+1]`。HE 則以 `(CDF[i]-CDF_min)/(總數-CDF_min)` 分配灰階。兩者共用分組、插值、Gain Limit、平滑與亮度補償。若要比較未裁切的 HE 分配，可將 Clip Limit 設為 0。切換時會重設平滑歷史，等新 LUT 完成後套用。
 
 固定採用 **1024 bins、Redistribution on、Global mapping**，不提供相關切換選項。RAW12 每 bin 包含 4 DN；保留 native histogram 做 Gain Limit／percentile 計算，LUT 插值與輸出均維持 0～4095，不經中間 8-bit 量化。補值沿用參考版策略：只補回原有非空 bins，維持 Clip cap，無容量的剩餘 counts 丟棄。LUT 與 Gain Limit 的亮度偏移在平滑時都採用 90% 的上一筆結果。RAW 範圍很窄時仍依 CDF 產生 LUT，再套用設定的 Gain Limit；整張輸入完全相同時，初始 CDF 映射為 0。
 
@@ -668,7 +686,7 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 - `Pipeline/liveview.c`：在 frame 仍有效時複製 RAW，背景傳送，等待 PC 存檔 ACK。
 - CDC 與 UVC 同時開啟。Liveview Restart 會讓 COM 重新列舉，須在 PC 重新連線。
 
-Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 29 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 Bright/Dark BPR、TDC 操作指引、重載與讀溫。
+Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 30 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 Bright/Dark BPR、TDC 操作指引、重載與讀溫。
 
 Toolkit **File Transfer** 支援原樣上傳 Application CFG 與 ISP CFG，目的地對應上表。韌體校驗完整檔案後替換並保留上一版 `.bak`。收到 Saved 後執行 Liveview Restart 套用。
 

@@ -21,7 +21,7 @@
 static AGC_WEIGHTED_PARAMS g_params = AGC_WEIGHTED_DEFAULT_PARAMS;
 static pthread_mutex_t g_params_lock = PTHREAD_MUTEX_INITIALIZER;
 int agc_weighted_validate_params(const AGC_WEIGHTED_PARAMS *p) {
-    return !p || p->clip_tenths > 1000 || p->gain_limit_high_span_dn >= AGC_WEIGHTED_BINS ||
+    return !p || p->cdf_mode > AGC_WEIGHTED_CDF_HE || p->clip_tenths > 1000 || p->gain_limit_high_span_dn >= AGC_WEIGHTED_BINS ||
         p->lut_apply_mode > AGC_WEIGHTED_APPLY_ISP_TONE ? -1 : 0;
 }
 void agc_weighted_get_params(AGC_WEIGHTED_PARAMS *p) {
@@ -34,7 +34,7 @@ int agc_weighted_set_params(const AGC_WEIGHTED_PARAMS *p) {
 }
 int agc_weighted_is_enabled(void) { return agc_mode_get() == AGC_MODE_WEIGHTED; }
 static int weighted_history_matches(const AGC_WEIGHTED_PARAMS *a, const AGC_WEIGHTED_PARAMS *b) {
-    return a->clip_tenths == b->clip_tenths && a->gain_limit_tenths == b->gain_limit_tenths &&
+    return a->cdf_mode == b->cdf_mode && a->clip_tenths == b->clip_tenths && a->gain_limit_tenths == b->gain_limit_tenths &&
         a->gain_limit_low_tenths == b->gain_limit_low_tenths &&
         a->gain_limit_high_span_dn == b->gain_limit_high_span_dn;
 }
@@ -152,6 +152,17 @@ static void weighted_build_lut(uint16_t *lut, uint32_t *scratch,
             }
             excess -= added;
         }
+    }
+    if (p->cdf_mode == AGC_WEIGHTED_CDF_HE) {
+        /* CDF_min is the first occupied bin. The caller guarantees two
+         * distinct occupied endpoints, both retained even when clipping. */
+        uint64_t total = processed_pixels - counts[first], cumulative = 0;
+        const uint64_t scale = weighted_cdf_scale(total);
+        for (i = first + 1U; i <= last; ++i) {
+            cumulative += counts[i];
+            lut[i] = weighted_cdf_dn(cumulative, total, scale);
+        }
+        return;
     }
     /* Endpoints occur once, interior counts twice. */
     uint64_t total = 2U * processed_pixels - counts[first] - counts[last], cumulative = 0;

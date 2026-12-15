@@ -8,6 +8,7 @@
 #define AGC_WEIGHTED_TONE_LEFT_NUM 65U
 #define AGC_WEIGHTED_TONE_RIGHT_NUM 17U
 #define AGC_WEIGHTED_TONE_NODES (AGC_WEIGHTED_TONE_LEFT_NUM + AGC_WEIGHTED_TONE_RIGHT_NUM - 1U)
+enum { AGC_WEIGHTED_CDF_WEIGHTED = 0, AGC_WEIGHTED_CDF_HE = 1 };
 enum {
     AGC_WEIGHTED_APPLY_CPU_LUT = 0,
     AGC_WEIGHTED_APPLY_ISP_TONE = 1
@@ -18,8 +19,9 @@ typedef struct {
     uint32_t gain_limit_low_tenths; /* Low endpoint in the same units. */
     uint32_t gain_limit_high_span_dn; /* 0 fixed High, else P99-P1 RAW12 DN */
     uint32_t lut_apply_mode;
+    uint32_t cdf_mode;
 } AGC_WEIGHTED_PARAMS;
-#define AGC_WEIGHTED_DEFAULT_PARAMS {20,10,0,0,AGC_WEIGHTED_APPLY_ISP_TONE}
+#define AGC_WEIGHTED_DEFAULT_PARAMS {20,10,0,0,AGC_WEIGHTED_APPLY_ISP_TONE,AGC_WEIGHTED_CDF_WEIGHTED}
 typedef struct {
     uint32_t histogram[AGC_WEIGHTED_BINS];
     uint32_t scratch[AGC_WEIGHTED_BINS];

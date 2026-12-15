@@ -31,6 +31,7 @@ const VCOM_APP_SETTING vcom_app_settings[] = {
     {"weighted_mapping", "gain_limit", "agc_weighted_gain_limit"},
     {"weighted_mapping", "gain_limit_low", "agc_weighted_gain_limit_low"},
     {"weighted_mapping", "gain_limit_high_span_dn", "agc_weighted_gain_limit_high_span_dn"},
+    {"weighted_mapping", "cdf_mode", "agc_weighted_cdf_mode"},
     {"weighted_mapping", "lut_apply_mode", "agc_weighted_lut_apply_mode"},
     {"percentile_linear", "enable", "agc_histogram_p1_p99_enable"},
     {"percentile_linear", "percentile_low", "agc_histogram_p1_p99_percentile_low"},

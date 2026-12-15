@@ -324,7 +324,7 @@ static HD_RESULT set_proc_cfg(HD_PATH_ID *p_video_proc_ctrl, HD_DIM* p_max_dim, 
 	HD_VIDEOPROC_CTRL video_ctrl_param = {0};
 	HD_VIDEOPROC_LL_CONFIG video_ll_param = {0};
 	HD_PATH_ID video_proc_ctrl = 0;
-	UINT32 alg_func = 0;
+	const UINT32 alg_func = HD_VIDEOPROC_FUNC_3DNR;
 
 	ret = hd_videoproc_open(0, _out_id, &video_proc_ctrl); //open this for device control
 	if (ret != HD_OK)
@@ -371,6 +371,7 @@ static HD_RESULT set_proc_cfg(HD_PATH_ID *p_video_proc_ctrl, HD_DIM* p_max_dim, 
 	}
 
 	video_ctrl_param.func = alg_func;
+	video_ctrl_param.ref_path_3dnr = HD_VIDEOPROC_0_OUT_0;
 
 	ret = hd_videoproc_set(video_proc_ctrl, HD_VIDEOPROC_PARAM_CTRL, &video_ctrl_param);
 	if (ret != HD_OK) return ret;

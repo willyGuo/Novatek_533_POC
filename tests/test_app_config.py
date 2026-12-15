@@ -312,7 +312,7 @@ int main(void) {
     assert(app_config_load()==0);
     assert(!memcmp(&old_histogram,&g_app_config.histogram_p1_p99,sizeof(old_histogram)));
     char value_text[48];
-    assert(app_config_setting_count()==29);
+    assert(app_config_setting_count()==30);
     const APP_CONFIG_SETTING *fps_setting=NULL;
     unsigned required_settings=0;
     for (size_t i=0; i<app_config_setting_count(); ++i) {
@@ -341,8 +341,15 @@ int main(void) {
     assert(g_app_config.weighted.lut_apply_mode==AGC_WEIGHTED_APPLY_ISP_TONE);
     assert(app_config_set_remote("agc_weighted_lut_apply_mode","2")<0);
     assert(app_config_set_remote("agc_weighted_lut_apply_mode","0")==0);
+    assert(g_app_config.weighted.cdf_mode==AGC_WEIGHTED_CDF_WEIGHTED);
+    assert(app_config_set_remote("agc_weighted_cdf_mode","2")<0);
+    assert(app_config_set_remote("agc_weighted_cdf_mode","-1")<0);
+    assert(app_config_set_remote("agc_weighted_cdf_mode","1")==0);
+    assert(app_config_get_text("agc_weighted_cdf_mode",value_text,sizeof(value_text))==0);
+    assert(!strcmp(value_text,"1"));
     AGC_WEIGHTED_PARAMS live_weighted;
     agc_weighted_get_params(&live_weighted);
+    assert(live_weighted.cdf_mode==AGC_WEIGHTED_CDF_HE);
     assert(live_weighted.lut_apply_mode==AGC_WEIGHTED_APPLY_CPU_LUT);
     assert(app_config_get_text("agc_weighted_lut_apply_mode",value_text,sizeof(value_text))==0);
     assert(!strcmp(value_text,"0"));
@@ -354,10 +361,12 @@ int main(void) {
         assert(app_config_set_remote(retired_band_keys[i],"1")<0);
         assert(app_config_get_text(retired_band_keys[i],value_text,sizeof(value_text))<0);
     }
+    assert(app_config_set_remote("agc_weighted_cdf_mode","0")==0);
     fp=fopen(APP_CONFIG_PATH,"w"); assert(fp);
     fprintf(fp,"agc_weighted_band_weight=1.5\n");
     fprintf(fp,"agc_weighted_band_low_percentile=99\n");
     fprintf(fp,"agc_weighted_fast_optimize_enable=1\nagc_weighted_fast_optimize_strength_percent=100\n");
+    fprintf(fp,"agc_weighted_cdf_mode=1\n");
     fprintf(fp,"agc_weighted_clip_limit=2.5\n");
     fprintf(fp,"agc_weighted_lut_apply_mode=1\n");
     fprintf(fp,"agc_weighted_lut_update_interval_frames=12\n");
@@ -366,12 +375,14 @@ int main(void) {
     fclose(fp);
     assert(app_config_load()==0);
     assert(g_app_config.weighted.clip_tenths==25);
+    assert(g_app_config.weighted.cdf_mode==AGC_WEIGHTED_CDF_HE);
     assert(g_app_config.weighted.lut_apply_mode==AGC_WEIGHTED_APPLY_ISP_TONE);
     /* Reject invalid FPS before replacing the original or its backup. */
     assert(app_config_save()==0);
     char old_file[16384],current_file[16384];
     FILE *original=fopen(APP_CONFIG_PATH,"rb");assert(original);
     size_t old_size=fread(old_file,1,sizeof(old_file)-1,original);fclose(original);old_file[old_size]=0;
+    assert(strstr(old_file,"agc_weighted_cdf_mode=1"));
     assert(!strstr(old_file,"raw_temporal_denoise_"));
     assert(strstr(old_file,"agc_histogram_p1_p99_temporal_previous_percent=83"));
     assert(!strstr(old_file,"sensor_fps="));
@@ -432,7 +443,7 @@ int main(void) {
     assert(g_app_config.fps==30 && host_fps==30);
     puts("PASS: application CFG migrates once, remote SET replaces values, and restart prefers new path");
     puts("PASS: whole-file CFG upload, byte-exact backup, protection until restart and normal CFG loading");
-    puts("PASS: 29 persistent Virtual COM settings, retired keys ignored on load and omitted on save");
+    puts("PASS: 30 persistent Virtual COM settings, retired keys ignored on load and omitted on save");
     puts("PASS: legacy sensor_fps loads safely, is omitted on save and is unavailable for GET or SET");
     puts("PASS: startup FFC deferred, interval/wait/FFC immediate and Histogram cross-field bounds");
     puts("PASS: previous RAW filter keys ignored, Histogram smoothing preserved across save and reload");

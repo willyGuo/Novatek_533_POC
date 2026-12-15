@@ -231,8 +231,25 @@ static void test_cpu_preview(AGC_MODE mode)
     free(w);
 #undef UPDATE
 }
+static void test_cdf_modes(void)
+{
+    AGC_WEIGHTED_PARAMS p = AGC_WEIGHTED_DEFAULT_PARAMS;
+    uint32_t hist[] = {10, 60, 15, 15}, scratch[4];
+    uint16_t lut[4];
+    p.clip_tenths = 12; /* redistribution yields 20,30,25,25 */
+    weighted_build_lut(lut, scratch, &p, hist, 100, 0, 3, 4);
+    assert(lut[0] == 0 && lut[1] == 1321 && lut[2] == 2774 && lut[3] == 4095);
+    p.cdf_mode = AGC_WEIGHTED_CDF_HE;
+    weighted_build_lut(lut, scratch, &p, hist, 100, 0, 3, 4);
+    assert(lut[0] == 0 && lut[1] == 1536 && lut[2] == 2815 && lut[3] == 4095);
+    p.clip_tenths = 0;
+    weighted_build_lut(lut, scratch, &p, hist, 100, 0, 3, 4);
+    assert(lut[0] == 0 && lut[1] == 2730 && lut[2] == 3412 && lut[3] == 4095);
+}
+
 int main(void)
 {
+    test_cdf_modes();
     test_schedule(AGC_MODE_WEIGHTED);
     test_schedule(AGC_MODE_HISTOGRAM_P1_P99_CPU);
     test_cpu_preview(AGC_MODE_WEIGHTED);
