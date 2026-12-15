@@ -235,7 +235,7 @@ static void test_cdf_modes(void)
 {
     AGC_WEIGHTED_PARAMS p = AGC_WEIGHTED_DEFAULT_PARAMS;
     uint32_t hist[] = {10, 60, 15, 15}, scratch[4];
-    uint16_t lut[4];
+    uint16_t lut[AGC_WEIGHTED_BINS];
     p.clip_tenths = 12; /* redistribution yields 20,30,25,25 */
     weighted_build_lut(lut, scratch, &p, hist, 100, 0, 3, 4);
     assert(lut[0] == 0 && lut[1] == 1321 && lut[2] == 2774 && lut[3] == 4095);

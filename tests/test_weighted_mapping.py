@@ -15,10 +15,13 @@ MAX = 4095
 
 class Params(ct.Structure):
     _fields_ = [(name, ct.c_uint32) for name in
-                ("clip", "high", "low", "span", "lut_apply_mode", "cdf_mode")]
+                ("clip", "high", "low", "span", "lut_apply_mode", "cdf_mode",
+                 "adaptive", "minimum", "maximum", "redistribute")]
 
-    def __init__(self, clip, high, low, span, lut_apply_mode=1, cdf_mode=0):
-        super().__init__(clip, high, low, span, lut_apply_mode, cdf_mode)
+    def __init__(self, clip, high, low, span, lut_apply_mode=1, cdf_mode=0,
+                 adaptive=0, minimum=14, maximum=50, redistribute=1):
+        super().__init__(clip, high, low, span, lut_apply_mode, cdf_mode,
+                         adaptive, minimum, maximum, redistribute)
 
 
 class WeightedTone(ct.Structure):
@@ -37,16 +40,15 @@ class WeightedLut(ct.Structure):
                 ("tone", WeightedTone), ("revision", ct.c_uint64)]
 
 
-def curve_reference(image, clip, cdf_mode=0):
-    """Independent occupied-bin clipping, interval integration and interpolation."""
+def lut_reference(image, clip, cdf_mode=0):
+    """Independent reference for the entire native RAW12 LUT, including empty DNs."""
     native = np.bincount(image.ravel(), minlength=4096)
-    grouped = native.reshape(1024, 4).sum(axis=1)
-    occupied = np.flatnonzero(grouped)
-    counts = grouped.copy()
+    occupied = np.flatnonzero(native)
+    counts = native.copy()
     if clip:
         cap = max(1, round(image.size * clip / (10 * len(occupied))))
         counts = np.minimum(counts, cap)
-        excess = min(int((grouped - counts).sum()), int((cap-counts[occupied]).sum()))
+        excess = min(int((native - counts).sum()), int((cap-counts[occupied]).sum()))
         while excess:
             eligible = occupied[counts[occupied] < cap]
             if not len(eligible):
@@ -59,13 +61,13 @@ def curve_reference(image, clip, cdf_mode=0):
             counts[eligible] += increment
             excess -= int(increment.sum())
     first, last = occupied[[0, -1]]
-    intervals = counts[first+1:last+1].copy()
-    if cdf_mode == 0:
-        intervals += counts[first:last]
-    knots = np.r_[0, np.rint(np.cumsum(intervals) * MAX / intervals.sum())]
-    positions = np.arange(first, last+1) * 4 + 1.5
-    positions[0], positions[-1] = image.min(), image.max()
-    return np.rint(np.interp(image, positions, knots)).astype(np.uint16)
+    lut = np.zeros(MAX + 1, dtype=np.uint16)
+    if first != last:
+        cdf = np.cumsum(counts)
+        values = cdf - cdf[first] if cdf_mode else 2 * cdf - counts - counts[first]
+        lut[first:last] = np.rint(values[first:last] * MAX / values[last]).astype(np.uint16)
+        lut[last:] = MAX
+    return lut
 
 
 def tone_input(image, tone):
@@ -104,6 +106,8 @@ def main():
         unit.write_text('#include <stdlib.h>\n#include "'+source+'"\n' + r'''
 void *wm_new(void) { return calloc(1,sizeof(AGC_WEIGHTED_WORKSPACE)); }
 void wm_drop(AGC_WEIGHTED_WORKSPACE *ws) { free(ws); }
+const uint32_t *wm_caps(AGC_WEIGHTED_WORKSPACE *ws) { return ws->adaptive_caps_valid ? ws->scratch : NULL; }
+const uint32_t *wm_history(AGC_WEIGHTED_WORKSPACE *ws) { return ws->previous_lut_q8; }
 uint16_t *wm_lut(AGC_WEIGHTED_WORKSPACE *ws) { return ws->lut; }
 uint32_t wm_slope_limit_q8(const AGC_WEIGHTED_WORKSPACE *ws) { return ws->tone_slope_limit_q8; }
 const uint32_t *wm_histogram(AGC_WEIGHTED_WORKSPACE *ws) { return ws->histogram; }
@@ -154,6 +158,9 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
         lib.agc_weighted_state_reset.argtypes = [ct.c_void_p]
         lib.agc_weighted_validate_params.argtypes = [ct.POINTER(Params)]
         ptr = ct.POINTER(ct.c_uint16)
+        for function in (lib.wm_caps, lib.wm_history):
+            function.argtypes = [ct.c_void_p]
+            function.restype = ct.POINTER(ct.c_uint32)
         lib.wm_lut.argtypes = [ct.c_void_p]
         lib.wm_lut.restype = ptr
         lib.wm_slope_limit_q8.argtypes = [ct.c_void_p]
@@ -280,25 +287,29 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
             ramp = np.linspace(0, MAX, 64*96).astype(np.uint16).reshape(64, 96)
             skew = rng.integers(100, 3600, (64, 96), dtype=np.uint16)
             skew[:40] = 1000
-            for image in (ramp, skew):
-                for clip in (0, 5, 20, 1000):
-                    params = Params(clip, 0, 0, 0)
-                    result = apply(image, params)
-                    expected = curve_reference(image, clip)
-                    error = np.abs(result.astype(int)-expected.astype(int)).max()
-                    assert error <= 1, (clip, error)
-            print("PASS: 1024-bin clipping/redistribution and interpolated RAW12 vs independent reference (<=1 DN)")
-            for span in (16, 63, 64):
-                image = np.tile(np.arange(2000, 2000 + span + 1, dtype=np.uint16), (64, 1))
-                result = apply(image, Params(0, 0, 0, 0))
-                expected = curve_reference(image, 0)
-                assert np.max(np.abs(result.astype(int) - expected.astype(int))) <= 1
-                assert result.min() == 0 and result.max() == MAX
-            single_bin = np.tile(np.array([2000, 2001], dtype=np.uint16), (64, 16))
-            result = apply(single_bin, Params(0, 0, 0, 0))
-            np.testing.assert_array_equal(result, (single_bin - 2000) * MAX)
-            assert not apply(np.full((16, 17), 2000, dtype=np.uint16), Params(0, 0, 0, 0)).any()
-            print("PASS: narrow RAW spans use the full CDF without minimum-span blending; constant input maps to zero")
+            # All four adjacent DNs used to share one bin.
+            adjacent = np.repeat(np.arange(1000, 1004, dtype=np.uint16),
+                                 [10, 60, 15, 15]).reshape(10, 10)
+            sparse = np.array([[0, 1, 1, 1, 1, 8, 4094, 4095, 4095]], dtype=np.uint16)
+            flat = np.full((16, 17), 2000, dtype=np.uint16)
+            for mode, expected in enumerate(([0, 1321, 2774, 4095], [0, 1536, 2815, 4095])):
+                apply(adjacent, Params(12, 0, 0, 0, cdf_mode=mode))
+                lut = np.ctypeslib.as_array(lib.wm_lut(ws), shape=(4096,))
+                np.testing.assert_array_equal(lut[1000:1004], expected)
+                for image in (ramp, skew, adjacent, adjacent + 3092, sparse, flat):
+                    for clip in (0, 5, 12, 20, 1000):
+                        result = apply(image, Params(clip, 0, 0, 0, cdf_mode=mode))
+                        reference = lut_reference(image, clip, mode)
+                        np.testing.assert_array_equal(lut, reference)
+                        np.testing.assert_array_equal(result, reference[image])
+                        native = np.ctypeslib.as_array(lib.wm_histogram(ws), shape=(4096,))
+                        np.testing.assert_array_equal(native, np.bincount(image.ravel(), minlength=4096))
+                for span in (1, 16, 63, 64):
+                    image = np.tile(np.arange(2000, 2000 + span + 1, dtype=np.uint16), (64, 1))
+                    result = apply(image, Params(0, 0, 0, 0, cdf_mode=mode))
+                    np.testing.assert_array_equal(result, lut_reference(image, 0, mode)[image])
+                    assert result.min() == 0 and result.max() == MAX
+            print("PASS: exact native 4096-bin LUT, adjacent DNs, sparse gaps, endpoints and flat scenes")
             narrow = rng.integers(1000, 1400, (65, 53), dtype=np.uint16)
             for params in (Params(20, 20, 5, 800), Params(20, 20, 0, 0),
                            Params(20, 100, 50, 800), Params(20, 3000, 10, 800),
@@ -372,6 +383,8 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                 lib.wm_drop(split_ws)
             print("PASS: clipping and LUT apply mode switches preserve the same RAW12 LUT history")
 
+            from adaptive_gain_checks import check_adaptive
+            check_adaptive(lib, ws, apply, Params, WeightedTone, lut_reference, tone_apply)
             high_narrow = np.clip(rng.normal(2427, 7.5, (480, 640)), 0, MAX).astype(np.uint16)
             apply(high_narrow, base)
             raw_lut = np.ctypeslib.as_array(lib.wm_lut(ws), shape=(4096,))
@@ -488,8 +501,8 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                 curves = []
                 for frame_case in (ordinary, hot_tail):
                     raw = apply(frame_case, Params(20, 0, 0, 0, cdf_mode=mode))
-                    expected = curve_reference(frame_case, 20, mode)
-                    np.testing.assert_allclose(raw, expected, rtol=0, atol=1)
+                    expected = lut_reference(frame_case, 20, mode)
+                    np.testing.assert_array_equal(raw, expected[frame_case])
                     curves.append(current_lut() * 256)
                 for gain in (0, 10, 30, 50):
                     params = Params(20, gain, 0, 0, cdf_mode=mode)
@@ -650,6 +663,19 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                     ct.byref(paired.tone)) == 0
                 np.testing.assert_array_equal(normalized, tone_input(submitted, paired.tone).astype(np.uint16) << 4)
 
+                # Switch the same worker through adaptive mapping into Linear.
+                for redistribute in (0, 1):
+                    wait_for_job()
+                    frame[:] = submitted
+                    frame[:, frame.shape[1] // 2:] += 75
+                    params = Params(12, 14, 0, 0, adaptive=1, redistribute=redistribute)
+                    update(params)
+                    wait_for_job()
+                    paired = update(params).contents
+                    apply(frame, params)
+                    lib.wm_tone(ws, frame.size, ct.byref(tone))
+                    np.testing.assert_array_equal(np.asarray(paired.points), current_lut())
+                    assert bytes(paired.tone) == bytes(tone)
                 # Exercise the real shared Histogram worker too, including
                 # narrow input, full-range input and a flat-range result.
                 h = HistogramParams(90, 1, 99, 0, 1)

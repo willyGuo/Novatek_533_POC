@@ -13,7 +13,7 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 
 ## 設定參數
 
-下表 30 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 30 項及 Gamma、快門兩項 runtime-only 設定，共 32 項。
+下表 34 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 34 項及 Gamma、快門兩項 runtime-only 設定，共 36 項。
 
 | Module | Parameter | CFG key | apply |
 |---|---|---|---|
@@ -26,6 +26,10 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 | `weighted_mapping` | `gain_limit` | `agc_weighted_gain_limit` | `frame` |
 | `weighted_mapping` | `gain_limit_low` | `agc_weighted_gain_limit_low` | `frame` |
 | `weighted_mapping` | `gain_limit_high_span_dn` | `agc_weighted_gain_limit_high_span_dn` | `frame` |
+| `weighted_mapping` | `adaptive_gain_enable` | `agc_weighted_adaptive_gain_enable` | `frame` |
+| `weighted_mapping` | `adaptive_gain_min` | `agc_weighted_adaptive_gain_min` | `frame` |
+| `weighted_mapping` | `adaptive_gain_max` | `agc_weighted_adaptive_gain_max` | `frame` |
+| `weighted_mapping` | `lut_redistribution_enable` | `agc_weighted_lut_redistribution_enable` | `frame` |
 | `weighted_mapping` | `cdf_mode` (0 Weighted, 1 HE) | `agc_weighted_cdf_mode` | `frame` |
 | `weighted_mapping` | `lut_apply_mode` (0 CPU LUT, 1 ISP Tone Curve) | `agc_weighted_lut_apply_mode` | `frame` |
 | `percentile_linear` | `enable` | `agc_histogram_p1_p99_enable` | `frame` |
@@ -212,7 +216,7 @@ FILE 指令仍需一般的非零 request ID。type 為 app_cfg／isp_cfg／dpc�
 
 Application 指令只有 GET／SET／EXEC／LIST 格式。舊版 GET key／SET key value、單獨的 LIST／HELP／STATUS，以及 GAMMA／SHUTTER／NUC／FFC／SNAPSHOT／RECORD／LIVEVIEW／FIRMWARE 入口均已移除，會回覆 `ok:false`。HELLO、FILE 及 ACK 為上節列出的特殊協定。
 
-- `Pipeline/command/application_command.c/.h` 提供 30 項設定對照、模組與 EXEC 註冊表，以及 Action／Module 解析。
+- `Pipeline/command/application_command.c/.h` 提供 34 項設定對照、模組與 EXEC 註冊表，以及 Action／Module 解析。
 - `Pipeline/command/virtual_com.c` 依解析結果直接呼叫 CFG、runtime、狀態、溫度、RAW、校正與 DFU 功能，不重建或重新解析舊指令字串。
 - PC 使用 API 2 指令，並讀取 HELLO 回覆的裝置能力。Framing v1 定義封包格式。
 

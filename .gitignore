@@ -1,6 +1,7 @@
 *.o
 tests/*
 !tests/test_lut_worker.py
+!tests/adaptive_gain_checks.py
 !tests/test_tone_frame_sync.py
 !tests/test_atto640_modes.py
 !tests/test_tone_fit_equivalence.py

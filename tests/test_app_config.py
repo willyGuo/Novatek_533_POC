@@ -312,7 +312,7 @@ int main(void) {
     assert(app_config_load()==0);
     assert(!memcmp(&old_histogram,&g_app_config.histogram_p1_p99,sizeof(old_histogram)));
     char value_text[48];
-    assert(app_config_setting_count()==30);
+    assert(app_config_setting_count()==34);
     const APP_CONFIG_SETTING *fps_setting=NULL;
     unsigned required_settings=0;
     for (size_t i=0; i<app_config_setting_count(); ++i) {
@@ -347,8 +347,28 @@ int main(void) {
     assert(app_config_set_remote("agc_weighted_cdf_mode","1")==0);
     assert(app_config_get_text("agc_weighted_cdf_mode",value_text,sizeof(value_text))==0);
     assert(!strcmp(value_text,"1"));
+    assert(g_app_config.weighted.adaptive_gain_enable==1);
+    assert(g_app_config.weighted.adaptive_min_tenths==14 && g_app_config.weighted.adaptive_max_tenths==50);
+    assert(g_app_config.weighted.lut_redistribution_enable==1);
+    assert(app_config_weighted_menu_run()==0);
+    assert(!g_app_config.weighted.adaptive_gain_enable && !g_app_config.weighted.lut_redistribution_enable);
+    assert(g_app_config.weighted.adaptive_min_tenths==15 && g_app_config.weighted.adaptive_max_tenths==48);
+    assert(app_config_set_remote("agc_weighted_adaptive_gain_min","5.1")<0);
+    assert(app_config_set_remote("agc_weighted_adaptive_gain_max","1.3")<0);
+    assert(app_config_set_remote("agc_weighted_adaptive_gain_min","1.45")<0);
+    assert(app_config_set_remote("agc_weighted_adaptive_gain_max","255.1")<0);
+    assert(app_config_set_remote("agc_weighted_adaptive_gain_enable","2")<0);
+    assert(app_config_set_remote("agc_weighted_lut_redistribution_enable","-1")<0);
+    assert(app_config_set_remote("agc_weighted_adaptive_gain_enable","0")==0);
+    assert(app_config_set_remote("agc_weighted_lut_redistribution_enable","0")==0);
+    assert(app_config_set_remote("agc_weighted_adaptive_gain_min","1.7")==0);
+    assert(app_config_set_remote("agc_weighted_adaptive_gain_max","6.1")==0);
+    assert(app_config_get_text("agc_weighted_adaptive_gain_min",value_text,sizeof(value_text))==0);
+    assert(!strcmp(value_text,"1.7"));
     AGC_WEIGHTED_PARAMS live_weighted;
     agc_weighted_get_params(&live_weighted);
+    assert(!live_weighted.adaptive_gain_enable && !live_weighted.lut_redistribution_enable);
+    assert(live_weighted.adaptive_min_tenths==17 && live_weighted.adaptive_max_tenths==61);
     assert(live_weighted.cdf_mode==AGC_WEIGHTED_CDF_HE);
     assert(live_weighted.lut_apply_mode==AGC_WEIGHTED_APPLY_CPU_LUT);
     assert(app_config_get_text("agc_weighted_lut_apply_mode",value_text,sizeof(value_text))==0);
@@ -366,6 +386,8 @@ int main(void) {
     fprintf(fp,"agc_weighted_band_weight=1.5\n");
     fprintf(fp,"agc_weighted_band_low_percentile=99\n");
     fprintf(fp,"agc_weighted_fast_optimize_enable=1\nagc_weighted_fast_optimize_strength_percent=100\n");
+    fprintf(fp,"agc_weighted_adaptive_gain_min=6.5\nagc_weighted_adaptive_gain_max=7.0\n");
+    fprintf(fp,"agc_weighted_adaptive_gain_enable=1\nagc_weighted_lut_redistribution_enable=1\n");
     fprintf(fp,"agc_weighted_cdf_mode=1\n");
     fprintf(fp,"agc_weighted_clip_limit=2.5\n");
     fprintf(fp,"agc_weighted_lut_apply_mode=1\n");
@@ -382,6 +404,10 @@ int main(void) {
     char old_file[16384],current_file[16384];
     FILE *original=fopen(APP_CONFIG_PATH,"rb");assert(original);
     size_t old_size=fread(old_file,1,sizeof(old_file)-1,original);fclose(original);old_file[old_size]=0;
+    assert(strstr(old_file,"agc_weighted_adaptive_gain_min=6.5"));
+    assert(strstr(old_file,"agc_weighted_adaptive_gain_max=7.0"));
+    assert(strstr(old_file,"agc_weighted_adaptive_gain_enable=1"));
+    assert(strstr(old_file,"agc_weighted_lut_redistribution_enable=1"));
     assert(strstr(old_file,"agc_weighted_cdf_mode=1"));
     assert(!strstr(old_file,"raw_temporal_denoise_"));
     assert(strstr(old_file,"agc_histogram_p1_p99_temporal_previous_percent=83"));
@@ -393,6 +419,9 @@ int main(void) {
     char staged[512];snprintf(staged,sizeof(staged),"%s/import.cfg",APP_CONFIG_DIR);
     int before_apply=host_apply_calls;
     assert(app_config_install_file(staged)==-1);
+    FILE *bad_gain=fopen(staged,"wb");assert(bad_gain);
+    assert(fputs("agc_weighted_adaptive_gain_max=1.4\nagc_weighted_adaptive_gain_min=5.0\n",bad_gain)!=EOF);
+    assert(!fclose(bad_gain) && app_config_install_file(staged)<0 && !g_app_config_uploaded);
     const char *invalid_profiles[]={"\xef\xbb\xbf" " fps = 45\r\n", "fps=\n", "fps=bad\n",
                                     "fps=30\nfps=61\n", "fps=0\nfps=60\n", "fps=60.0"};
     for (size_t i=0;i<sizeof(invalid_profiles)/sizeof(invalid_profiles[0]);++i) {
@@ -443,7 +472,7 @@ int main(void) {
     assert(g_app_config.fps==30 && host_fps==30);
     puts("PASS: application CFG migrates once, remote SET replaces values, and restart prefers new path");
     puts("PASS: whole-file CFG upload, byte-exact backup, protection until restart and normal CFG loading");
-    puts("PASS: 30 persistent Virtual COM settings, retired keys ignored on load and omitted on save");
+    puts("PASS: 34 persistent Virtual COM settings, retired keys ignored on load and omitted on save");
     puts("PASS: legacy sensor_fps loads safely, is omitted on save and is unavailable for GET or SET");
     puts("PASS: startup FFC deferred, interval/wait/FFC immediate and Histogram cross-field bounds");
     puts("PASS: previous RAW filter keys ignored, Histogram smoothing preserved across save and reload");
@@ -469,14 +498,14 @@ def main():
                                 '#define APP_CONFIG_LEGACY_PATH "' + (tmp / "legacy.cfg").as_posix() + '"')
         # Use the host filesystem without Linux-only directory/fsync operations.
         source = source.replace('#if defined(__LINUX)', '#if 0')
-        # Exercise the actual Liveview UART menu and input parser.
+        # Exercise the actual Liveview and Weighted Mapping UART menus and input parser.
         a = source.index('static int app_config_show_file(')
         prompt = source.index('static int app_config_prompt_int(', a)
-        prompt_end = source.index('static int app_config_prompt_bool(', prompt)
-        menu = source.index('static int app_config_liveview_menu_run(', prompt_end)
-        menu_end = source.index('static int app_config_bpr_menu_run(', menu)
+        menu_end = source.index('static int app_config_bpr_menu_run(', prompt)
+        weighted = source.index('static int app_config_weighted_menu_run(', menu_end)
+        weighted_end = source.index('static int app_config_agc_menu_run(', weighted)
         b = source.index('static int app_config_save_impl(', a)
-        source = source[:a] + source[prompt:prompt_end] + source[menu:menu_end] + source[b:]
+        source = source[:a] + source[prompt:menu_end] + source[weighted:weighted_end] + source[b:]
         source = re.sub(r'#include "([^"]+)"', lambda m:
                         '#include "' + (path.parent / m[1]).resolve().as_posix() + '"'
                         if (path.parent / m[1]).exists() else m[0], source)
@@ -494,7 +523,7 @@ def main():
                         str(ROOT / "Enhancement/AGC/agc_mode.c"), "-pthread", "-lm", "-o", str(exe)],
                        env=env, check=True)
         # Reject 61 and 45 before selecting 60.
-        subprocess.run([str(exe)], input=b"1\n61\n0\n1\n45\n0\n1\n60\n0\n", env=env, check=True)
+        subprocess.run([str(exe)], input=b"1\n61\n0\n1\n45\n0\n1\n60\n0\n8\n0\n9\n1.5\n10\n4.8\n11\n0\n0\n", env=env, check=True)
 
 
 if __name__ == "__main__":

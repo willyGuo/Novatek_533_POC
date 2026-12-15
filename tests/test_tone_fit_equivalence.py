@@ -74,6 +74,7 @@ void test_tone(const uint16_t *input, unsigned width, unsigned height, unsigned 
     static AGC_WEIGHTED_WORKSPACE ws;
     AGC_WEIGHTED_PARAMS params = AGC_WEIGHTED_DEFAULT_PARAMS;
     memset(&ws, 0, sizeof(ws));
+    params.adaptive_gain_enable = 0; /* Regression for the original scalar bounds. */
     params.clip_tenths = clip;
     params.gain_limit_tenths = gain;
     params.gain_limit_low_tenths = low;

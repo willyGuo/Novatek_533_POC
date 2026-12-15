@@ -1,5 +1,5 @@
 /* Ported from Tiffany_thermal/agc_weighted.c; specialized for NT533 RAW12.
- * Fixed: 1024 grouped bins, populated-bin redistribution, global mapping,
+ * Fixed: 4096 native RAW12 bins, populated-bin redistribution, global mapping,
  * 90% LUT history.
  */
 #include "agc_weighted.h"
@@ -20,7 +20,9 @@
 static AGC_WEIGHTED_PARAMS g_params = AGC_WEIGHTED_DEFAULT_PARAMS;
 static pthread_mutex_t g_params_lock = PTHREAD_MUTEX_INITIALIZER;
 int agc_weighted_validate_params(const AGC_WEIGHTED_PARAMS *p) {
-    return !p || p->cdf_mode > AGC_WEIGHTED_CDF_HE || p->clip_tenths > 1000 || p->gain_limit_high_span_dn >= AGC_WEIGHTED_BINS ||
+    return !p || p->adaptive_gain_enable > 1U || p->lut_redistribution_enable > 1U ||
+        p->adaptive_min_tenths > p->adaptive_max_tenths || p->adaptive_max_tenths > 2550U ||
+        p->cdf_mode > AGC_WEIGHTED_CDF_HE || p->clip_tenths > 1000 || p->gain_limit_high_span_dn >= AGC_WEIGHTED_BINS ||
         p->lut_apply_mode > AGC_WEIGHTED_APPLY_ISP_TONE ? -1 : 0;
 }
 void agc_weighted_get_params(AGC_WEIGHTED_PARAMS *p) {
@@ -33,7 +35,11 @@ int agc_weighted_set_params(const AGC_WEIGHTED_PARAMS *p) {
 }
 int agc_weighted_is_enabled(void) { return agc_mode_get() == AGC_MODE_WEIGHTED; }
 static int weighted_history_matches(const AGC_WEIGHTED_PARAMS *a, const AGC_WEIGHTED_PARAMS *b) {
-    return a->cdf_mode == b->cdf_mode && a->clip_tenths == b->clip_tenths && a->gain_limit_tenths == b->gain_limit_tenths &&
+    return a->adaptive_gain_enable == b->adaptive_gain_enable &&
+        a->adaptive_min_tenths == b->adaptive_min_tenths &&
+        a->adaptive_max_tenths == b->adaptive_max_tenths &&
+        a->lut_redistribution_enable == b->lut_redistribution_enable &&
+        a->cdf_mode == b->cdf_mode && a->clip_tenths == b->clip_tenths && a->gain_limit_tenths == b->gain_limit_tenths &&
         a->gain_limit_low_tenths == b->gain_limit_low_tenths &&
         a->gain_limit_high_span_dn == b->gain_limit_high_span_dn;
 }
@@ -97,8 +103,15 @@ static void weighted_build_lut(uint16_t *lut, uint32_t *scratch,
     uint64_t processed_pixels = pixels;
     const uint32_t *counts = histogram;
 
-    /* The caller interpolates these RAW12 knots between the first and last occupied bins. */
-    lut[first] = 0;
+    /* Every native DN addresses one LUT entry, including gaps between peaks. */
+    if (first == last) {
+        memset(lut, 0, AGC_WEIGHTED_BINS * sizeof(*lut));
+        return;
+    }
+    memset(lut, 0, (first + 1U) * sizeof(*lut));
+    for (i = last + 1U; i < AGC_WEIGHTED_BINS; ++i)
+        lut[i] = AGC_WEIGHTED_BINS - 1U;
+
     if (p->clip_tenths) {
         uint64_t cap64 = round_even(pixels * p->clip_tenths, (uint64_t)unique * 10U);
         uint32_t cap = cap64 > pixels ? (uint32_t)pixels : (uint32_t)cap64;
@@ -148,7 +161,7 @@ static void weighted_build_lut(uint16_t *lut, uint32_t *scratch,
         }
     }
     if (p->cdf_mode == AGC_WEIGHTED_CDF_HE) {
-        /* CDF_min is the first occupied bin. The caller guarantees two
+        /* CDF_min is the first occupied bin. There are two
          * distinct occupied endpoints, both retained even when clipping. */
         uint64_t total = processed_pixels - counts[first], cumulative = 0;
         const uint64_t scale = weighted_cdf_scale(total);
@@ -166,75 +179,6 @@ static void weighted_build_lut(uint16_t *lut, uint32_t *scratch,
         cumulative += weight;
         lut[i + 1] = weight ? weighted_cdf_dn(cumulative, total, scale) : lut[i];
     }
-}
-
-static inline __attribute__((always_inline)) void weighted_interpolate(
-    uint16_t *lut, uint32_t left_pos, uint32_t right_pos,
-    uint32_t left, uint32_t right)
-{
-    uint32_t dn = (left_pos + 1U) / 2U, last = right_pos / 2U;
-    uint32_t span = right_pos - left_pos, delta = right - left;
-    uint32_t start = delta * (2U * dn - left_pos);
-    uint32_t step = 2U * delta;
-    uint32_t q = left + start / span, remainder = start % span;
-    uint32_t step_q = step / span, step_remainder = step % span;
-    for (; dn <= last; dn++) {
-        uint32_t value = q + (2U * remainder > span ||
-            (2U * remainder == span && (q & 1U)));
-        lut[dn] = (uint16_t)value;
-        q += step_q;
-        remainder += step_remainder;
-        if (remainder >= span) {
-            ++q;
-            remainder -= span;
-        }
-    }
-}
-
-static void weighted_build_grouped_lut(AGC_WEIGHTED_WORKSPACE *ws,
-    const AGC_WEIGHTED_PARAMS *p, uint64_t pixels, uint32_t min_dn, uint32_t max_dn)
-{
-    enum { shift = 2, width = 1 << shift };
-    uint32_t first = min_dn >> shift, last = max_dn >> shift, unique = 0, i;
-
-    if (min_dn == max_dn) {
-        memset(ws->lut, 0, sizeof(ws->lut));
-        return;
-    }
-    if (first == last) {
-        weighted_interpolate(ws->lut, 2U * min_dn, 2U * max_dn, 0, 4095U);
-    } else {
-        /* The builder clips into scratch[0..1023]. Reuse the following
-         * entries for the grouped histogram. */
-        uint32_t *histogram = ws->scratch + AGC_WEIGHTED_GROUPED_BINS;
-        /* Bins outside min_dn..max_dn are already zero in the full histogram. */
-        for (i = first; i <= last; i++) {
-            const uint32_t *bin = &ws->histogram[i * width];
-            uint32_t count = bin[0] + bin[1] + bin[2] + bin[3];
-            histogram[i] = count;
-            unique += count != 0;
-        }
-        weighted_build_lut(ws->lut, ws->scratch, p, histogram, pixels, first, last, unique);
-
-        /* Expand from high to low so output DNs cannot overwrite unread
-         * knots. Only the intervals at the two ends have variable width. */
-        uint32_t first_right = 2U * max_dn;
-        if (last - first > 1U) {
-            i = last - 1U;
-            uint32_t pos = 2U * width * i + width - 1U;
-            weighted_interpolate(ws->lut, pos, 2U * max_dn, ws->lut[i], ws->lut[last]);
-            for (; i > first + 1U; --i) {
-                weighted_interpolate(ws->lut, pos - 2U * width, pos,
-                    ws->lut[i - 1U], ws->lut[i]);
-                pos -= 2U * width;
-            }
-            first_right = pos;
-        }
-        weighted_interpolate(ws->lut, 2U * min_dn, first_right, ws->lut[first],
-            ws->lut[first + 1U]);
-    }
-    memset(ws->lut, 0, min_dn * sizeof(ws->lut[0]));
-    for (i = max_dn + 1U; i < AGC_WEIGHTED_BINS; i++) ws->lut[i] = 4095U;
 }
 
 static uint32_t clamp_dn(uint32_t dn, uint32_t first, uint32_t last)
@@ -298,6 +242,71 @@ static int weighted_frame_layout_valid(const uint16_t *frame, size_t stride,
         !(stride & 1U) && height <= SIZE_MAX / stride;
 }
 
+
+/* Step i covers (i-1,i]. Use only valid taps at the RAW12 boundaries.
+ * 4095*256/2550 = 34944/85 converts tenths Gray to RAW12 Q8. Cancelling
+ * the factor 30 keeps even 2550*5*UINT32_MAX*34944 inside uint64_t. */
+static uint32_t adaptive_limit_q8(const uint32_t *hist, unsigned i, uint64_t pixels,
+    uint32_t unique, const AGC_WEIGHTED_PARAMS *p)
+{
+    unsigned left = i >= 2U ? i - 2U : 0;
+    unsigned right = i + 2U < AGC_WEIGHTED_BINS ? i + 2U : AGC_WEIGHTED_BINS - 1U;
+    uint64_t sum = 0;
+    for (unsigned j = left; j <= right; ++j) sum += hist[j];
+    uint64_t denominator = pixels * (right - left + 1U);
+    uint64_t density = sum * unique;
+    if (density > denominator) density = denominator;
+    uint64_t gain = p->adaptive_min_tenths * density +
+        p->adaptive_max_tenths * (denominator - density);
+    return (uint32_t)round_even(gain * 34944U, denominator * 85U);
+}
+
+/* The spare histogram plane is free after clipping. Keep its per-step caps
+ * until tone fitting finishes. The native histogram and temporal history
+ * remain unmodified. */
+static void weighted_adaptive_lut(AGC_WEIGHTED_WORKSPACE *ws, uint64_t pixels,
+    uint32_t first, uint32_t unique, const AGC_WEIGHTED_PARAMS *p)
+{
+    uint64_t tail = pixels / 100U;
+    if (!tail) tail = 1;
+    const uint64_t ranks[] = {tail - 1U, pixels - tail};
+    unsigned bounds[2];
+    histogram_rank_dns(ws->histogram, first, ranks, 2, bounds);
+    const unsigned low = bounds[0], high = bounds[1];
+    const uint32_t minimum = (uint32_t)round_even(p->adaptive_min_tenths * 34944ULL, 85U);
+    const uint32_t *curve = ws->previous_lut_q8;
+    uint32_t *caps = ws->scratch;
+    caps[0] = minimum;
+    uint64_t capacity = 0, excess = 0;
+    for (unsigned i = 1; i < AGC_WEIGHTED_BINS; ++i) {
+        int inside = i > low && i <= high;
+        uint32_t cap = inside ? adaptive_limit_q8(ws->histogram, i, pixels, unique, p) : minimum;
+        caps[i] = cap;
+        uint32_t step = curve[i] - curve[i - 1U];
+        if (step > cap) excess += step - cap;
+        else if (inside) capacity += cap - step;
+    }
+
+    uint64_t budget = p->lut_redistribution_enable ? (excess < capacity ? excess : capacity) : 0;
+    /* Carry the division remainder across bins. The final remainder is zero,
+     * so all budget is spent and no step can exceed its integer Q8 capacity.
+     * budget <= 4095*256 and each product is below 2^40. */
+    uint64_t remainder = 0;
+    uint32_t output = 0;
+    ws->lut[0] = 0;
+    for (unsigned i = 1; i < AGC_WEIGHTED_BINS; ++i) {
+        uint32_t step = curve[i] - curve[i - 1U];
+        if (step > caps[i]) step = caps[i];
+        if (budget && i > low && i <= high && step < caps[i]) {
+            uint64_t numerator = budget * (caps[i] - step) + remainder;
+            step += (uint32_t)(numerator / capacity);
+            remainder = numerator % capacity;
+        }
+        output += step;
+        ws->lut[i] = (uint16_t)((output + 128U) >> 8);
+    }
+}
+
 int agc_weighted_build_lut_u12(const uint16_t *input, size_t input_stride,
     uint32_t width, uint32_t height, AGC_WEIGHTED_WORKSPACE *ws, const AGC_WEIGHTED_PARAMS *p)
 {
@@ -314,9 +323,12 @@ int agc_weighted_build_lut_u12(const uint16_t *input, size_t input_stride,
     /* The validated, nonempty frame always contributes to at least one bin. */
     while (!ws->histogram[first]) ++first;
     while (!ws->histogram[last]) --last;
-    uint32_t limit_q8 = p->gain_limit_tenths
+    uint32_t unique = 0;
+    if (p->clip_tenths || p->adaptive_gain_enable)
+        for (i = first; i <= last; ++i) unique += ws->histogram[i] != 0;
+    uint32_t limit_q8 = !p->adaptive_gain_enable && p->gain_limit_tenths
         ? weighted_gain_limit_q8(ws->histogram, first, last, pixels, p) : WEIGHTED_RAW12_MAX_Q8;
-    weighted_build_grouped_lut(ws, p, pixels, first, last);
+    weighted_build_lut(ws->lut, ws->scratch, p, ws->histogram, pixels, first, last, unique);
 
     /* Keep the smoothed Q8 curve in history before limiting its slope.
      * Accumulate the capped steps from black without shifting the output. */
@@ -326,11 +338,14 @@ int agc_weighted_build_lut_u12(const uint16_t *input, size_t input_stride,
         if (ws->temporal_valid)
             value = (value * 10U + ws->previous_lut_q8[i] * 90U + 50U) / 100U;
         ws->previous_lut_q8[i] = value;
+        if (p->adaptive_gain_enable) continue;
         uint32_t step = value - previous;
         previous = value;
         limited += step < limit_q8 ? step : limit_q8;
         ws->lut[i] = (uint16_t)((limited + 128U) >> 8);
     }
+    ws->adaptive_caps_valid = p->adaptive_gain_enable;
+    if (ws->adaptive_caps_valid) weighted_adaptive_lut(ws, pixels, first, unique, p);
     ws->tone_slope_limit_q8 = limit_q8;
     ws->last_params = *p;
     ws->last_width = width;
@@ -512,6 +527,44 @@ static void weighted_tone_sample_nodes(const uint16_t *lut, AGC_WEIGHTED_TONE *t
             tone->input_offset_dn, raw_per_input_dn));
 }
 
+
+/* Integrate each raw step over the normalized knot interval. Positions
+ * are in units of 1/scale DN, so fractional boundaries need no rounding.
+ * The ISP interpolates with a single slope, so also cap the segment
+ * by its tightest local slope. This protects partially dense transitions. */
+static unsigned adaptive_node_budget(const AGC_WEIGHTED_WORKSPACE *ws,
+    const AGC_WEIGHTED_TONE *tone, unsigned index)
+{
+    unsigned scale = 1U << tone->input_gain_shift;
+    unsigned begin = weighted_tone_knot(index - 1U), end = weighted_tone_knot(index);
+    uint64_t total = 0;
+    uint32_t tightest = WEIGHTED_RAW12_MAX_Q8;
+    for (unsigned x = begin; x < end;) {
+        unsigned dn = tone->input_offset_dn + x / scale + 1U;
+        if (dn >= AGC_WEIGHTED_BINS) break;
+        unsigned next = (x / scale + 1U) * scale;
+        if (next > end) next = end;
+        total += (uint64_t)(next - x) * ws->scratch[dn];
+        if (ws->scratch[dn] < tightest) tightest = ws->scratch[dn];
+        x = next;
+    }
+    uint64_t local_limit = (uint64_t)(end - begin) * tightest;
+    if (total > local_limit) total = local_limit;
+    return (unsigned)(total / (scale * 256U));
+}
+
+/* Apply the same integer bounds before scoring either sampling grid and
+ * after rounding the fitted curve, including the zero-cost fast path. */
+static void weighted_bound_nodes(const AGC_WEIGHTED_WORKSPACE *ws, AGC_WEIGHTED_TONE *tone)
+{
+    if (!ws->adaptive_caps_valid) return;
+    for (unsigned i = 1; i < AGC_WEIGHTED_TONE_NODES; ++i) {
+        unsigned low = tone->nodes[i - 1U];
+        unsigned high = low + adaptive_node_budget(ws, tone, i);
+        tone->nodes[i] = (uint16_t)clamp_dn(tone->nodes[i], low, high);
+    }
+}
+
 static double weighted_tone_cost(const AGC_WEIGHTED_WORKSPACE *ws, const uint16_t *lut,
     const AGC_WEIGHTED_TONE *tone, unsigned first, unsigned last,
     const unsigned anchors[2], uint64_t pixels)
@@ -555,7 +608,9 @@ static void weighted_fit_tone(const AGC_WEIGHTED_WORKSPACE *ws, const uint16_t *
         values[i] = sampled;
         if (i) {
             unsigned span = weighted_tone_knot(i) - weighted_tone_knot(i - 1U);
-            maximum_step[i - 1U] = fmin(max_dn, span * (double)ws->tone_slope_limit_q8 * q8_to_input_slope);
+            maximum_step[i - 1U] = ws->adaptive_caps_valid
+                ? adaptive_node_budget(ws, tone, i)
+                : fmin(max_dn, span * (double)ws->tone_slope_limit_q8 * q8_to_input_slope);
             values[i] = fmin(values[i - 1U] + maximum_step[i - 1U],
                 fmax(values[i - 1U], values[i]));
         }
@@ -696,19 +751,12 @@ static void weighted_fit_tone(const AGC_WEIGHTED_WORKSPACE *ws, const uint16_t *
         tone->nodes[i] = (uint16_t)lround(fmin(max_dn, fmax(0.0, values[i])));
 }
 
-static AGC_WEIGHTED_TONE weighted_build_tone(const AGC_WEIGHTED_WORKSPACE *ws, const uint16_t *lut,
-    uint64_t pixels)
+static AGC_WEIGHTED_TONE weighted_fit_grid(const AGC_WEIGHTED_WORKSPACE *ws, const uint16_t *lut,
+    AGC_WEIGHTED_TONE sampled, unsigned first, unsigned last, const unsigned anchors[2],
+    uint64_t pixels, double *cost)
 {
-    AGC_WEIGHTED_TONE sampled = {0}, fitted = {0};
-    uint64_t tail = pixels / 100U;
-    if (!tail) tail = 1U;
-    const uint64_t ranks[] = {0, tail - 1U, pixels - tail, pixels - 1U};
-    unsigned dns[4];
-    histogram_rank_dns(ws->histogram, 0, ranks, 4, dns);
-    unsigned first = dns[0], last = dns[3];
-    const unsigned *anchors = &dns[1];
-    weighted_tone_normalization(&sampled, first, last);
     weighted_tone_sample_nodes(lut, &sampled);
+    weighted_bound_nodes(ws, &sampled);
 
     double sampled_cost = weighted_tone_cost(ws, lut, &sampled, first, last, anchors, pixels);
     /* Compare the full-range grid with half its gain, which places more of
@@ -717,17 +765,51 @@ static AGC_WEIGHTED_TONE weighted_build_tone(const AGC_WEIGHTED_WORKSPACE *ws, c
         AGC_WEIGHTED_TONE dense = sampled;
         --dense.input_gain_shift;
         weighted_tone_sample_nodes(lut, &dense);
+        weighted_bound_nodes(ws, &dense);
         double dense_cost = weighted_tone_cost(ws, lut, &dense, first, last, anchors, pixels);
         if (dense_cost < sampled_cost) {
             sampled = dense;
             sampled_cost = dense_cost;
         }
     }
-    if (sampled_cost == 0.0) return sampled; /* Zero weighted error is already optimal. */
-    fitted = sampled;
+    *cost = sampled_cost;
+    if (sampled_cost == 0.0) return sampled;
+    AGC_WEIGHTED_TONE fitted = sampled;
     weighted_fit_tone(ws, lut, &fitted, first, last, anchors, pixels);
+    weighted_bound_nodes(ws, &fitted);
     double fitted_cost = weighted_tone_cost(ws, lut, &fitted, first, last, anchors, pixels);
-    return fitted_cost < sampled_cost ? fitted : sampled;
+    if (fitted_cost >= sampled_cost) return sampled;
+    *cost = fitted_cost;
+    return fitted;
+}
+
+static AGC_WEIGHTED_TONE weighted_build_tone(const AGC_WEIGHTED_WORKSPACE *ws, const uint16_t *lut,
+    uint64_t pixels)
+{
+    AGC_WEIGHTED_TONE sampled = {0};
+    uint64_t tail = pixels / 100U;
+    if (!tail) tail = 1U;
+    const uint64_t ranks[] = {0, tail - 1U, pixels - tail, pixels - 1U};
+    unsigned dns[4];
+    histogram_rank_dns(ws->histogram, 0, ranks, 4, dns);
+    unsigned first = dns[0], last = dns[3];
+    const unsigned *anchors = &dns[1];
+    weighted_tone_normalization(&sampled, first, last);
+    double cost;
+    AGC_WEIGHTED_TONE best = weighted_fit_grid(ws, lut, sampled, first, last, anchors, pixels, &cost);
+    /* A remote outlier may force both dense peaks into one ISP segment.
+     * Try the anchor range as well, scoring even the clipped tails against
+     * the native histogram. Keep the original grid on ties. */
+    if (ws->adaptive_caps_valid && cost > 0.0 && anchors[0] < anchors[1]) {
+        AGC_WEIGHTED_TONE central = {0};
+        weighted_tone_normalization(&central, anchors[0], anchors[1]);
+        if (central.input_gain_shift > sampled.input_gain_shift) {
+            double central_cost;
+            central = weighted_fit_grid(ws, lut, central, first, last, anchors, pixels, &central_cost);
+            if (central_cost < cost) best = central;
+        }
+    }
+    return best;
 }
 
 typedef enum {
@@ -820,6 +902,7 @@ static void *weighted_worker_run(void *arg)
                     span = histogram_params->minimum_span_dn;
                 else if (result == AGC_HISTOGRAM_P1_P99_STATUS_OK)
                     span = (unsigned)high - low;
+                ws->adaptive_caps_valid = 0;
                 ws->tone_slope_limit_q8 = WEIGHTED_RAW12_MAX_Q8 / span;
             }
         } else {

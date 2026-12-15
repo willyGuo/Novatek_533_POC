@@ -4,7 +4,6 @@
 #include <stdint.h>
 #include "agc_histogram_p1_p99.h"
 #define AGC_WEIGHTED_BINS 4096U
-#define AGC_WEIGHTED_GROUPED_BINS 1024U
 #define AGC_WEIGHTED_TONE_LEFT_NUM 65U
 #define AGC_WEIGHTED_TONE_RIGHT_NUM 17U
 #define AGC_WEIGHTED_TONE_NODES (AGC_WEIGHTED_TONE_LEFT_NUM + AGC_WEIGHTED_TONE_RIGHT_NUM - 1U)
@@ -20,8 +19,11 @@ typedef struct {
     uint32_t gain_limit_high_span_dn; /* 0 fixed High, else P99-P1 RAW12 DN */
     uint32_t lut_apply_mode;
     uint32_t cdf_mode;
+    uint32_t adaptive_gain_enable;
+    uint32_t adaptive_min_tenths, adaptive_max_tenths;
+    uint32_t lut_redistribution_enable;
 } AGC_WEIGHTED_PARAMS;
-#define AGC_WEIGHTED_DEFAULT_PARAMS {20,10,0,0,AGC_WEIGHTED_APPLY_ISP_TONE,AGC_WEIGHTED_CDF_WEIGHTED}
+#define AGC_WEIGHTED_DEFAULT_PARAMS {20,10,0,0,AGC_WEIGHTED_APPLY_ISP_TONE,AGC_WEIGHTED_CDF_WEIGHTED,1,14,50,1}
 typedef struct {
     uint32_t histogram[AGC_WEIGHTED_BINS];
     uint32_t scratch[AGC_WEIGHTED_BINS];
@@ -31,6 +33,7 @@ typedef struct {
     uint32_t last_width,last_height;
     int temporal_valid;
     uint32_t tone_slope_limit_q8;
+    int adaptive_caps_valid; /* scratch[i] holds the Q8 cap from i-1 to i */
 } AGC_WEIGHTED_WORKSPACE;
 typedef struct AGC_WEIGHTED_WORKER AGC_WEIGHTED_WORKER;
 typedef struct {
@@ -58,7 +61,7 @@ void agc_weighted_get_params(AGC_WEIGHTED_PARAMS *);
 int agc_weighted_set_params(const AGC_WEIGHTED_PARAMS *);
 int agc_weighted_is_enabled(void);
 void agc_weighted_state_reset(AGC_WEIGHTED_WORKSPACE *);
-/* Build the RAW12 LUT from 1024 grouped bins. Only populated bins receive
+/* Build the RAW12 LUT directly from 4096 native bins. Only populated bins receive
  * redistributed counts. The workspace starts zeroed and belongs to one worker.
  * Clamp UINT16 input into RAW12. Returns 0 on success or -1 on error.
  */
