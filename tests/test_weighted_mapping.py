@@ -37,7 +37,7 @@ class WeightedLut(ct.Structure):
                 ("tone", WeightedTone), ("revision", ct.c_uint64)]
 
 
-def curve_reference(image, clip):
+def curve_reference(image, clip, cdf_mode=0):
     """Independent occupied-bin clipping, interval integration and interpolation."""
     native = np.bincount(image.ravel(), minlength=4096)
     grouped = native.reshape(1024, 4).sum(axis=1)
@@ -59,7 +59,9 @@ def curve_reference(image, clip):
             counts[eligible] += increment
             excess -= int(increment.sum())
     first, last = occupied[[0, -1]]
-    intervals = counts[first:last] + counts[first+1:last+1]
+    intervals = counts[first+1:last+1].copy()
+    if cdf_mode == 0:
+        intervals += counts[first:last]
     knots = np.r_[0, np.rint(np.cumsum(intervals) * MAX / intervals.sum())]
     positions = np.arange(first, last+1) * 4 + 1.5
     positions[0], positions[-1] = image.min(), image.max()
@@ -103,8 +105,6 @@ def main():
 void *wm_new(void) { return calloc(1,sizeof(AGC_WEIGHTED_WORKSPACE)); }
 void wm_drop(AGC_WEIGHTED_WORKSPACE *ws) { free(ws); }
 uint16_t *wm_lut(AGC_WEIGHTED_WORKSPACE *ws) { return ws->lut; }
-uint32_t wm_shadow_lift_q8(const AGC_WEIGHTED_WORKSPACE *ws) { return ws->shadow_lift_q8; }
-uint32_t wm_scene_lift_q8(const AGC_WEIGHTED_WORKSPACE *ws) { return ws->scene_lift_q8; }
 uint32_t wm_slope_limit_q8(const AGC_WEIGHTED_WORKSPACE *ws) { return ws->tone_slope_limit_q8; }
 const uint32_t *wm_histogram(AGC_WEIGHTED_WORKSPACE *ws) { return ws->histogram; }
 uint16_t wm_cdf_dn(uint64_t cumulative, uint64_t total) {
@@ -156,10 +156,6 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
         ptr = ct.POINTER(ct.c_uint16)
         lib.wm_lut.argtypes = [ct.c_void_p]
         lib.wm_lut.restype = ptr
-        lib.wm_shadow_lift_q8.argtypes = [ct.c_void_p]
-        lib.wm_shadow_lift_q8.restype = ct.c_uint32
-        lib.wm_scene_lift_q8.argtypes = [ct.c_void_p]
-        lib.wm_scene_lift_q8.restype = ct.c_uint32
         lib.wm_slope_limit_q8.argtypes = [ct.c_void_p]
         lib.wm_slope_limit_q8.restype = ct.c_uint32
         lib.wm_histogram.argtypes = [ct.c_void_p]
@@ -459,45 +455,10 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
             cap = np.diff(knots) * (2 * MAX / 255) / (1 << tone.input_gain_shift)
             assert np.all(np.diff(nodes) >= 0) and np.all(np.diff(nodes) <= np.ceil(cap) + 1)
 
-            # Ordinary scenes can use the higher slope without losing the dark
-            # background that was readable at Gain Limit 2.0.
             ranks = (0, 2, 10, 30, 50, 70, 88, 90, 95, 99, 100)
             dns = (2387, 2393, 2395, 2398, 2412, 2422, 2434, 2436, 2454, 2465, 2479)
             ordinary_pixels = np.interp(np.linspace(0, 100, 480 * 640), ranks, dns)
             ordinary = np.rint(ordinary_pixels).astype(np.uint16).reshape(480, 640)
-            probes = np.array([2398, 2434])
-            apply(ordinary, base)
-            baseline_lut = np.ctypeslib.as_array(lib.wm_lut(ws), shape=(4096,))
-            baseline_levels = baseline_lut[probes].astype(int)
-            assert lib.wm_scene_lift_q8(ws) == 0
-            scene_params = Params(20, 30, 0, 0)
-            ordinary_cpu = apply(ordinary, scene_params)
-            ordinary_lut = np.ctypeslib.as_array(lib.wm_lut(ws), shape=(4096,)).astype(int)
-            ordinary_levels = ordinary_lut[probes]
-            assert abs(ordinary_levels[0] - baseline_levels[0]) <= 2 * 16, (
-                baseline_levels, ordinary_levels)
-            assert np.diff(ordinary_levels)[0] >= np.diff(baseline_levels)[0] + 25 * 16
-            steps = np.diff(ordinary_lut)
-            assert np.all((steps >= 0) & (steps <= np.ceil(3 * MAX / 255)))
-            lib.wm_tone(ws, ordinary.size, ct.byref(tone))
-            ordinary_display = tone_apply(ordinary, tone, knots)
-            assert np.percentile(np.abs(ordinary_display - ordinary_cpu), 95) < 16
-            fitted_levels = tone_apply(probes, tone, knots)
-            assert abs(fitted_levels[0] - baseline_levels[0]) <= 2 * 16
-            assert np.diff(fitted_levels)[0] >= np.diff(baseline_levels)[0] + 25 * 16
-            print("PASS: ordinary scene retains background at higher Gain Limit in CPU and ISP paths")
-
-            gray_q8 = 16 * 256
-            scene_lift_history = [lib.wm_scene_lift_q8(ws)]
-            assert 0 < scene_lift_history[0] <= 16 * gray_q8
-            flat = np.full_like(ordinary, 2412)
-            for _ in range(16):
-                apply(flat, scene_params, reset=False)
-                scene_lift_history.append(lib.wm_scene_lift_q8(ws))
-            lift_steps = np.diff(scene_lift_history)
-            assert np.all((-gray_q8 <= lift_steps) & (lift_steps <= 0))
-            assert scene_lift_history[-1] == 0 and not apply(flat, scene_params).any()
-            print("PASS: ordinary scene lift fades out on flat input at <=1 gray per update")
 
             # Sparse hot pixels retain monotone fitting with the fixed x16 input.
             heat_rng = np.random.default_rng(11)
@@ -518,44 +479,32 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                 [0, 2, 50, 90, 94, 95, 96, 97, 98, 99.9, 100],
                 [2401, 2404, 2408, 2419, 2426, 2450, 2530, 2671, 2724, 2737, 2741]
             ).astype(np.uint16).reshape(480, 640)
-            original = curve_reference(hot_tail, 2)
-            lifted = apply(hot_tail, Params(20, 0, 0, 0))
-            background = hot_tail <= 2419
-            assert np.median(lifted[background]) > np.median(original[background]) + 16 * 15
-            lifted_lut = np.ctypeslib.as_array(lib.wm_lut(ws), shape=(4096,))
-            assert np.min(np.diff(lifted_lut.astype(int))) >= 0
-            cpu = apply(hot_tail, base)
-            lib.wm_tone(ws, hot_tail.size, ct.byref(tone))
-            display = tone_apply(hot_tail, tone, knots)
-            assert np.median(display[background]) > 16 * 25
-            assert np.median(display[hot_tail >= 2724]) > 16 * 150
-            assert np.max(np.abs(display[background] - cpu[background])) < 16 * 4
-            print("PASS: piecewise background lift leaves visible room detail and a distinct hot tail")
+            # Compare both distributions against the same scene-independent
+            # reference, including the first update after a scene change.
+            def current_lut():
+                return np.ctypeslib.as_array(lib.wm_lut(ws), shape=(4096,)).astype(np.int64)
 
-            shadow_params = Params(20, 40, 0, 0)
-            apply(hot_tail, shadow_params)
-            assert lib.wm_shadow_lift_q8(ws) == 16 * gray_q8
-            assert lib.wm_scene_lift_q8(ws) == 0
-            steps = np.diff(np.ctypeslib.as_array(lib.wm_lut(ws), shape=(4096,)).astype(int))
-            assert np.all((steps >= 0) & (steps <= np.ceil(4 * MAX / 255)))
-
-            quiet = np.minimum(hot_tail, 2423)
-            quiet_output = apply(quiet, shadow_params)
-            assert lib.wm_shadow_lift_q8(ws) == 0
-            lift_history = [0]
-            for _ in range(64):
-                apply(hot_tail, shadow_params, reset=False)
-                lift_history.append(lib.wm_shadow_lift_q8(ws))
-            assert lift_history[-1] == 16 * gray_q8
-            for _ in range(16):
-                apply(quiet, shadow_params, reset=False)
-                lift_history.append(lib.wm_shadow_lift_q8(ws))
-            assert lift_history[-1] == 0
-            assert np.max(np.abs(np.diff(lift_history))) <= gray_q8
-            apply(hot_tail, shadow_params)
-            np.testing.assert_array_equal(apply(quiet, shadow_params), quiet_output)
-            assert lib.wm_shadow_lift_q8(ws) == 0
-            print("PASS: shadow lift respects Gain Limit, fades over LUT updates, and resets with history")
+            for mode in (0, 1):
+                curves = []
+                for frame_case in (ordinary, hot_tail):
+                    raw = apply(frame_case, Params(20, 0, 0, 0, cdf_mode=mode))
+                    expected = curve_reference(frame_case, 20, mode)
+                    np.testing.assert_allclose(raw, expected, rtol=0, atol=1)
+                    curves.append(current_lut() * 256)
+                for gain in (0, 10, 30, 50):
+                    params = Params(20, gain, 0, 0, cdf_mode=mode)
+                    limit = round(gain * MAX * 256 / 2550) if gain else MAX * 256
+                    history = None
+                    for index in (0, 1, 1, 0):
+                        frame_case = (ordinary, hot_tail)[index]
+                        apply(frame_case, params, reset=history is None)
+                        fresh = curves[index]
+                        history = fresh if history is None else (90*history + 10*fresh + 50) // 100
+                        steps = np.diff(history, prepend=0)
+                        expected = (np.cumsum(np.minimum(steps, limit)) + 128) >> 8
+                        np.testing.assert_array_equal(current_lut(), expected)
+                    assert apply(hot_tail, params).min() == 0
+            print("PASS: Weighted and HE use only smoothed CDF and capped slopes on ordinary and hot scenes")
 
             # With clipping/gain limiting off, the old fit compressed this scene's
             # P1/P99 output span to about 60 gray levels despite a full-range LUT.

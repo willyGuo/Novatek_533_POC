@@ -1,6 +1,6 @@
 /* Ported from Tiffany_thermal/agc_weighted.c; specialized for NT533 RAW12.
  * Fixed: 1024 grouped bins, populated-bin redistribution, global mapping,
- * 90% LUT/gain history.
+ * 90% LUT history.
  */
 #include "agc_weighted.h"
 #include "agc_mode.h"
@@ -17,7 +17,6 @@
 #include <unistd.h>
 #endif
 #define WEIGHTED_RAW12_MAX_Q8 ((AGC_WEIGHTED_BINS - 1U) * 256U)
-#define WEIGHTED_GRAY_Q8 (16U * 256U)
 static AGC_WEIGHTED_PARAMS g_params = AGC_WEIGHTED_DEFAULT_PARAMS;
 static pthread_mutex_t g_params_lock = PTHREAD_MUTEX_INITIALIZER;
 int agc_weighted_validate_params(const AGC_WEIGHTED_PARAMS *p) {
@@ -39,12 +38,7 @@ static int weighted_history_matches(const AGC_WEIGHTED_PARAMS *a, const AGC_WEIG
         a->gain_limit_high_span_dn == b->gain_limit_high_span_dn;
 }
 void agc_weighted_state_reset(AGC_WEIGHTED_WORKSPACE *ws) {
-    if (ws) {
-        ws->temporal_valid = 0;
-        ws->gain_offset_valid = 0;
-        ws->shadow_lift_q8 = 0;
-        ws->scene_lift_q8 = 0;
-    }
+    if (ws) ws->temporal_valid = 0;
 }
 static uint64_t round_even_from_remainder(uint64_t q, uint64_t r, uint64_t d)
 {
@@ -174,30 +168,11 @@ static void weighted_build_lut(uint16_t *lut, uint32_t *scratch,
     }
 }
 
-static uint32_t agc_weighted_limit_q8(const uint32_t *lut, uint32_t *limited_lut,
-    const uint32_t *histogram, uint32_t limit_q8, uint64_t pixels)
-{
-    uint32_t i, previous = lut[0], limited = 0;
-    uint64_t difference_sum = (uint64_t)histogram[0] * previous;
-    limited_lut[0] = 0;
-    for (i = 1; i < AGC_WEIGHTED_BINS; ++i) {
-        uint32_t current = lut[i];
-        uint32_t step = current - previous;
-        previous = current;
-        if (step > limit_q8) step = limit_q8;
-        limited += step;
-        limited_lut[i] = limited;
-        difference_sum += (uint64_t)histogram[i] * (current - limited);
-    }
-    return (uint32_t)((difference_sum + pixels / 2U) / pixels);
-}
-
 static inline __attribute__((always_inline)) void weighted_interpolate(
     uint16_t *lut, uint32_t left_pos, uint32_t right_pos,
-    uint32_t left, uint32_t right, int lift)
+    uint32_t left, uint32_t right)
 {
-    /* The lift segments share their end points. Apply each knot only once. */
-    uint32_t dn = (left_pos + (lift ? 2U : 1U)) / 2U, last = right_pos / 2U;
+    uint32_t dn = (left_pos + 1U) / 2U, last = right_pos / 2U;
     uint32_t span = right_pos - left_pos, delta = right - left;
     uint32_t start = delta * (2U * dn - left_pos);
     uint32_t step = 2U * delta;
@@ -206,13 +181,7 @@ static inline __attribute__((always_inline)) void weighted_interpolate(
     for (; dn <= last; dn++) {
         uint32_t value = q + (2U * remainder > span ||
             (2U * remainder == span && (q & 1U)));
-        if (lift) {
-            uint32_t weighted = lut[dn];
-            if (value > weighted)
-                lut[dn] = (uint16_t)((value + weighted + 1U) / 2U);
-        } else {
-            lut[dn] = (uint16_t)value;
-        }
+        lut[dn] = (uint16_t)value;
         q += step_q;
         remainder += step_remainder;
         if (remainder >= span) {
@@ -233,10 +202,10 @@ static void weighted_build_grouped_lut(AGC_WEIGHTED_WORKSPACE *ws,
         return;
     }
     if (first == last) {
-        weighted_interpolate(ws->lut, 2U * min_dn, 2U * max_dn, 0, 4095U, 0);
+        weighted_interpolate(ws->lut, 2U * min_dn, 2U * max_dn, 0, 4095U);
     } else {
         /* The builder clips into scratch[0..1023]. Reuse the following
-         * entries for the grouped histogram; Smooth will replace both. */
+         * entries for the grouped histogram. */
         uint32_t *histogram = ws->scratch + AGC_WEIGHTED_GROUPED_BINS;
         /* Bins outside min_dn..max_dn are already zero in the full histogram. */
         for (i = first; i <= last; i++) {
@@ -253,99 +222,24 @@ static void weighted_build_grouped_lut(AGC_WEIGHTED_WORKSPACE *ws,
         if (last - first > 1U) {
             i = last - 1U;
             uint32_t pos = 2U * width * i + width - 1U;
-            weighted_interpolate(ws->lut, pos, 2U * max_dn, ws->lut[i], ws->lut[last], 0);
+            weighted_interpolate(ws->lut, pos, 2U * max_dn, ws->lut[i], ws->lut[last]);
             for (; i > first + 1U; --i) {
                 weighted_interpolate(ws->lut, pos - 2U * width, pos,
-                    ws->lut[i - 1U], ws->lut[i], 0);
+                    ws->lut[i - 1U], ws->lut[i]);
                 pos -= 2U * width;
             }
             first_right = pos;
         }
         weighted_interpolate(ws->lut, 2U * min_dn, first_right, ws->lut[first],
-            ws->lut[first + 1U], 0);
+            ws->lut[first + 1U]);
     }
     memset(ws->lut, 0, min_dn * sizeof(ws->lut[0]));
     for (i = max_dn + 1U; i < AGC_WEIGHTED_BINS; i++) ws->lut[i] = 4095U;
 }
 
-/* Return the hot-tail brightness anchor, or set the ordinary-scene anchor. */
-static int weighted_scene_anchors(AGC_WEIGHTED_WORKSPACE *ws,
-    uint64_t pixels, uint32_t first, uint32_t last, int *scene_background_dn)
-{
-    const uint32_t minimum_scene_span = 24U;
-    uint32_t span = last - first;
-    if (span < (scene_background_dn ? minimum_scene_span : 48U)) return -1;
-
-    /* Rank the main scene and the bright tail in one histogram scan.
-     * Closely spaced ranks let small hot regions qualify without making
-     * a single hot pixel the reference for the whole image. */
-    enum { main_low, scene_low, scene_background, main_median, main_high,
-        tail_99 = main_high + 9, tail_995, tail_999, tail_top };
-    uint64_t ranks[tail_top + 1U];
-    unsigned dn[tail_top + 1U];
-    ranks[main_low] = (pixels - 1U) * 2U / 100U;
-    ranks[scene_low] = (pixels - 1U) / 10U;
-    ranks[scene_background] = (pixels - 1U) * 3U / 10U;
-    ranks[main_median] = (pixels - 1U) / 2U;
-    for (unsigned i = main_high; i <= tail_99; ++i)
-        ranks[i] = (pixels - 1U) * (90U + i - main_high) / 100U;
-    ranks[tail_995] = (pixels - 1U) * 995U / 1000U;
-    ranks[tail_999] = (pixels - 1U) * 999U / 1000U;
-    ranks[tail_top] = (pixels - 1U) * 99999U / 100000U;
-    histogram_rank_dns(ws->histogram, first, ranks, tail_top + 1U, dn);
-
-    uint32_t low = dn[main_low];
-    if (span >= 48U && dn[main_high] - low >= 12U) {
-        for (unsigned i = main_high; i < tail_top; ++i) {
-            uint32_t high = dn[i];
-            uint32_t main_span = high - low;
-            uint32_t rise = dn[i + 1U] - high;
-            if (rise < 12U || 2U * rise < main_span || dn[tail_top] - high < 3U * main_span)
-                continue;
-
-            /* Reserve the main output range while keeping a shoulder for
-             * isolated heat, before history and slope limiting. */
-            uint32_t low_target = first < low ? 24U * 16U : 0U;
-            if (first < low)
-                weighted_interpolate(ws->lut, 2U * first, 2U * low, 0, low_target, 1);
-            weighted_interpolate(ws->lut, 2U * low, 2U * high, low_target, 224U * 16U, 1);
-            weighted_interpolate(ws->lut, 2U * high, 2U * last, 224U * 16U, 4095U, 1);
-            return (int)dn[main_median];
-        }
-    }
-    if (scene_background_dn && dn[main_high] - dn[scene_low] >= minimum_scene_span)
-        *scene_background_dn = (int)dn[scene_background];
-    return -1;
-}
-
 static uint32_t clamp_dn(uint32_t dn, uint32_t first, uint32_t last)
 {
     return dn < first ? first : dn > last ? last : dn;
-}
-
-static uint32_t weighted_lift_amount_q8(uint32_t background_q8, uint32_t target_q8,
-    uint32_t previous_q8, int history_valid)
-{
-    const uint32_t max_lift_q8 = 16U * WEIGHTED_GRAY_Q8;
-    uint32_t lift_q8 = background_q8 < target_q8 ? target_q8 - background_q8 : 0;
-    if (lift_q8 > max_lift_q8) lift_q8 = max_lift_q8;
-    /* The first LUT has no displayed lift to ramp from. */
-    if (!history_valid) return lift_q8;
-    /* Ramp the lift in either direction when the scene changes. */
-    uint32_t min_lift_q8 = previous_q8 > WEIGHTED_GRAY_Q8 ? previous_q8 - WEIGHTED_GRAY_Q8 : 0;
-    return clamp_dn(lift_q8, min_lift_q8, previous_q8 + WEIGHTED_GRAY_Q8);
-}
-
-static uint32_t weighted_apply_lift_q8(uint32_t value, uint32_t lift_q8,
-    uint32_t fade_start, uint32_t fade_end)
-{
-    /* A constant lift preserves contrast. The fade retains the Gain Limit
-     * and leaves the white endpoint unchanged. */
-    if (!lift_q8 || value >= fade_end) return value;
-    const uint32_t fade_width = fade_end - fade_start;
-    if (value < fade_start) return value + lift_q8;
-    return value + (uint32_t)(((uint64_t)lift_q8 * (fade_end - value) + fade_width / 2U) /
-        fade_width);
 }
 
 static uint32_t weighted_gain_limit_q8(const uint32_t *histogram,
@@ -407,8 +301,7 @@ static int weighted_frame_layout_valid(const uint16_t *frame, size_t stride,
 int agc_weighted_build_lut_u12(const uint16_t *input, size_t input_stride,
     uint32_t width, uint32_t height, AGC_WEIGHTED_WORKSPACE *ws, const AGC_WEIGHTED_PARAMS *p)
 {
-    uint32_t i, first = 0, last = AGC_WEIGHTED_BINS - 1U, offset_q8 = 0;
-    int history_valid;
+    uint32_t i, first = 0, last = AGC_WEIGHTED_BINS - 1U;
     uint64_t pixels = (uint64_t)width * height;
     if (!ws || !weighted_frame_layout_valid(input, input_stride, width, height) ||
         pixels > UINT32_MAX || agc_weighted_validate_params(p))
@@ -423,83 +316,26 @@ int agc_weighted_build_lut_u12(const uint16_t *input, size_t input_stride,
     while (!ws->histogram[last]) --last;
     uint32_t limit_q8 = p->gain_limit_tenths
         ? weighted_gain_limit_q8(ws->histogram, first, last, pixels, p) : WEIGHTED_RAW12_MAX_Q8;
-    /* Reference the same scene at 2.0 Gray/RAW12 DN. The configured
-     * effective limit still sets the greatest permitted slope. */
-    const uint32_t scene_reference_limit_q8 = (uint32_t)round_even(2U * WEIGHTED_RAW12_MAX_Q8, 255U);
-    int scene_background_dn = -1;
-    int allow_scene_lift = p->gain_limit_tenths && limit_q8 > scene_reference_limit_q8;
     weighted_build_grouped_lut(ws, p, pixels, first, last);
-    int shadow_median_dn = weighted_scene_anchors(ws, pixels, first, last,
-        allow_scene_lift ? &scene_background_dn : NULL);
-    history_valid = ws->temporal_valid;
 
-    /* Keep native RAW12 DN in Q8 during LUT blending and slope limiting. Apply Gain Limit
-     * afterward so rounding cannot violate its fractional cap.
-     */
-    for (i = 0; i < AGC_WEIGHTED_BINS; i++) {
+    /* Keep the smoothed Q8 curve in history before limiting its slope.
+     * Accumulate the capped steps from black without shifting the output. */
+    uint32_t previous = 0, limited = 0;
+    for (i = 0; i < AGC_WEIGHTED_BINS; ++i) {
         uint32_t value = ws->lut[i] * 256U;
-        if (history_valid)
-            value = (value * (100U - 90U) +
-                ws->previous_lut_q8[i] * 90U + 50U) / 100U;
+        if (ws->temporal_valid)
+            value = (value * 10U + ws->previous_lut_q8[i] * 90U + 50U) / 100U;
         ws->previous_lut_q8[i] = value;
+        uint32_t step = value - previous;
+        previous = value;
+        limited += step < limit_q8 ? step : limit_q8;
+        ws->lut[i] = (uint16_t)((limited + 128U) >> 8);
     }
+    ws->tone_slope_limit_q8 = limit_q8;
     ws->last_params = *p;
     ws->last_width = width;
     ws->last_height = height;
     ws->temporal_valid = 1;
-    const uint32_t *mapped_q8 = ws->previous_lut_q8;
-    uint32_t scene_target_q8 = 0;
-    ws->tone_slope_limit_q8 = limit_q8;
-    if (p->gain_limit_tenths) {
-        if (scene_background_dn >= 0) {
-            /* Only the reference ordinate is needed. Reuse the limiter's
-             * scratch LUT for the configured gain immediately afterward. */
-            uint32_t scene_offset_q8 = agc_weighted_limit_q8(mapped_q8, ws->scratch,
-                ws->histogram, scene_reference_limit_q8, pixels);
-            scene_target_q8 = ws->scratch[scene_background_dn] + scene_offset_q8;
-        }
-        offset_q8 = agc_weighted_limit_q8(mapped_q8, ws->scratch, ws->histogram, limit_q8, pixels);
-        mapped_q8 = ws->scratch;
-        if (ws->gain_offset_valid)
-            offset_q8 = (offset_q8 * (100U - 90U) +
-                ws->gain_offset_q8 * 90U + 50U) / 100U;
-        ws->gain_offset_q8 = offset_q8;
-        ws->gain_offset_valid = 1;
-    } else {
-        ws->gain_offset_valid = 0;
-    }
-    uint32_t shadow_lift_q8 = 0;
-    if (shadow_median_dn >= 0 || ws->shadow_lift_q8) {
-        uint32_t background_q8 = shadow_median_dn >= 0 ?
-            mapped_q8[shadow_median_dn] + offset_q8 : WEIGHTED_RAW12_MAX_Q8;
-        shadow_lift_q8 = weighted_lift_amount_q8(background_q8, 56U * WEIGHTED_GRAY_Q8,
-            ws->shadow_lift_q8, history_valid);
-        ws->shadow_lift_q8 = shadow_lift_q8;
-    }
-    uint32_t scene_lift_q8 = 0;
-    if (scene_background_dn >= 0 || ws->scene_lift_q8) {
-        uint32_t background_q8 = scene_background_dn >= 0
-            ? mapped_q8[scene_background_dn] + offset_q8 : 0;
-        scene_lift_q8 = weighted_lift_amount_q8(background_q8, scene_target_q8,
-            ws->scene_lift_q8, history_valid);
-        ws->scene_lift_q8 = scene_lift_q8;
-    }
-    if (shadow_lift_q8 || scene_lift_q8) {
-        for (i = 0; i < AGC_WEIGHTED_BINS; i++) {
-            uint32_t value = clamp_dn(mapped_q8[i] + offset_q8, 0, WEIGHTED_RAW12_MAX_Q8);
-            uint32_t shadow = weighted_apply_lift_q8(value, shadow_lift_q8,
-                64U * WEIGHTED_GRAY_Q8, 192U * WEIGHTED_GRAY_Q8);
-            uint32_t scene = weighted_apply_lift_q8(value, scene_lift_q8,
-                192U * WEIGHTED_GRAY_Q8, WEIGHTED_RAW12_MAX_Q8);
-            /* Apply the larger of the two independently ramped lifts. */
-            uint32_t lifted = scene > shadow ? scene : shadow;
-            ws->lut[i] = (uint16_t)((lifted + 128U) >> 8);
-        }
-        return 0;
-    }
-    for (i = 0; i < AGC_WEIGHTED_BINS; i++)
-        ws->lut[i] = (uint16_t)((clamp_dn(mapped_q8[i] + offset_q8,
-            0, WEIGHTED_RAW12_MAX_Q8) + 128U) >> 8);
     return 0;
 }
 

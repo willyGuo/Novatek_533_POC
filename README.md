@@ -554,6 +554,8 @@ ATTO640 的 60 FPS 畫質測試設定在 [Config/WeightedMapping](Config/Weighte
 | [tiffany_thermal.cfg](Config/WeightedMapping/tiffany_thermal.cfg) | Application CFG。啟用 Weighted Mapping 與 ISP Tone Curve，Clip Limit 1.2、Gain Limit High 5.0、High Span 0。保留 60 FPS、鏡像、BPR、NUC、FFC、啟動 FFC 與兩路 TDC 關閉。 |
 | [isp_atto640_0.cfg](Config/WeightedMapping/isp_atto640_0.cfg) | ISP CFG。Gamma 0.7 採 input^(1/0.7)。LCE 中間亮度權重最高 24。Edge 48/48，thin_freq=12、robust_freq=1、平坦區門檻 24/80、str_flat=0、明確邊緣權重 str_edge=112。2DNR 的 filter_lut_b 恢復原曲線以減輕空間濾波，3DNR tnr_str=240,72,20。保留 Post Sharpen 2 的平坦區保護。 |
 
+另提供 [Gamma 0.5](Config/WeightedMapping/isp_atto640_original_gamma_0_5.cfg) 與 [Gamma 1.5](Config/WeightedMapping/isp_atto640_original_gamma_1_5.cfg) 兩份完整 ISP CFG。兩份皆以 2026-12-14 16:41:16 下載的裝置原始設定為基準，只替換 `[GAMMA]` 的 129 點 `manual_lut`，公式為 `round(1023 × (i/128)^(1/Gamma))`。上傳任一份都會覆蓋裝置目前的 ISP 設定。
+
 SoC 初始化同時在 VideoProc 的 ctrl_max.func 與 CTRL.func 設定 HD_VIDEOPROC_FUNC_3DNR，並以 HD_VIDEOPROC_0_OUT_0 為時間降噪參考。此變更需重建與部署 APP。ISP CFG 的開關仍控制 ISP 參數，實際作用、記憶體需求、移動拖影及 60 FPS 穩定性需上板確認。Post Sharpen 2 位於 H.26x 編碼端，MJPEG 預覽主要使用 Edge。匹配 SDK 不解析 NR_M 的 filter_lut 與 filter_blend_w，故本版僅調整有效的 filter_lut_b。
 
 另提供畫質處理全關對照版 [isp_atto640_all_off.cfg](Config/WeightedMapping/isp_atto640_all_off.cfg)，所有 enable 與 *_enable 均設為 0。請搭配 [tiffany_thermal_agc_off.cfg](Config/WeightedMapping/tiffany_thermal_agc_off.cfg) 關閉執行時 AGC，避免 Tone Curve 被重新套用。BPR、NUC、FFC 校正仍保留，CFA 模式與 CST 格式轉換沿用原設定。
@@ -584,9 +586,9 @@ SoC 初始化同時在 VideoProc 的 ctrl_max.func 與 CTRL.func 設定 HD_VIDEO
 
 在 Toolkit 的 Device Settings → Weighted Mapping → Gray Distribution 或 UART 的 CFG Setting → AGC setting → Weighted Mapping → 7 切換。Serial Terminal 可送出 `SET weighted_mapping cdf_mode 1`，改回 Weighted 用 `SET weighted_mapping cdf_mode 0`。需啟用 Weighted Mapping 才會套用。
 
-令 H 為 Clip 與補值後的直方圖。Weighted 從第一個非空 bin 開始累加相鄰權重 `H[i]+H[i+1]`。HE 則以 `(CDF[i]-CDF_min)/(總數-CDF_min)` 分配灰階。兩者共用分組、插值、Gain Limit、平滑與亮度補償。若要比較未裁切的 HE 分配，可將 Clip Limit 設為 0。切換時會重設平滑歷史，等新 LUT 完成後套用。
+令 H 為 Clip 與補值後的直方圖。Weighted 從第一個非空 bin 開始累加相鄰權重 `H[i]+H[i+1]`。HE 則以 `(CDF[i]-CDF_min)/(總數-CDF_min)` 分配灰階。兩者共用分組、插值、LUT 時間平滑與 Gain Limit。若要比較未裁切的 HE 分配，可將 Clip Limit 設為 0。切換時會重設平滑歷史，等新 LUT 完成後套用。
 
-固定採用 **1024 bins、Redistribution on、Global mapping**，不提供相關切換選項。RAW12 每 bin 包含 4 DN；保留 native histogram 做 Gain Limit／percentile 計算，LUT 插值與輸出均維持 0～4095，不經中間 8-bit 量化。補值沿用參考版策略：只補回原有非空 bins，維持 Clip cap，無容量的剩餘 counts 丟棄。LUT 與 Gain Limit 的亮度偏移在平滑時都採用 90% 的上一筆結果。RAW 範圍很窄時仍依 CDF 產生 LUT，再套用設定的 Gain Limit；整張輸入完全相同時，初始 CDF 映射為 0。
+固定採用 **1024 bins、Redistribution on、Global mapping**，不提供相關切換選項。RAW12 每 bin 包含 4 DN；保留 native histogram 做 Gain Limit／percentile 計算，LUT 插值與輸出均維持 0～4095，不經中間 8-bit 量化。補值沿用參考版策略：只補回原有非空 bins，維持 Clip cap，無容量的剩餘 counts 丟棄。LUT 平滑採用前次曲線的 90% 和本次曲線的 10%，首筆直接使用本次曲線。RAW 範圍很窄時仍依 CDF 產生 LUT，再套用設定的 Gain Limit；整張輸入完全相同時，初始 CDF 映射為 0。
 
 High Span 非零時，LUT 的 Gain Limit 隨目前 native P99-P1 span，由 Low 線性插值至 High，達到 High Span 後維持 High。Gamma 走獨立 ISP 路徑。
 
@@ -600,11 +602,7 @@ Weighted Mapping 與 Percentile Linear 每張處理影格都會嘗試提交 RAW1
 
 VideoProc 改用 `HD_VIDEOPROC_PIPE_RAWCAP`，啟動時印出 `VideoProc pipe: RAWCAP (per-frame synchronous IQ)`。對應 SDK 的 RAWALL 在 `ISP_EVENT_IPP_CFGEND` 排程 `ISP_TRIG_IQ_IPP` 背景工作，API 設定成功不代表下一張已使用新曲線；RAWCAP 的 capture flow 在 `ISP_EVENT_IPP_CFGSTART_IMM` 直接執行 `ISP_TRIG_IQ_IPP_IMM`。此變更用來避免新 RAW 展開配上舊曲線，適用整個 VideoProc session，包含 CPU LUT 與 AGC Off，不在線上切換 pipe。若 RAWCAP 設定失敗，初始化直接回報錯誤，不退回非同步 RAWALL。SDK 事件分支與同步呼叫已有來源及主機測試驗證，板端閃動、對比、實際 FPS 與 capture quality 對其他 ISP 階段的影響仍需更新韌體後確認。
 
-若亮端少量像素的 DN 明顯跳離主體分布，Weighted Mapping 會把分段曲線與 CDF 合併，將較多灰階留給背景及主體，並在亮端保留熱源層次。分段抬升在背景執行緒的 LUT 上完成，接著執行既有時序平滑與 Gain Limit。CPU LUT 與 ISP Tone Curve 共用這份亮度目標。場景過於平坦或亮端未達偵測條件時，沿用原本的 CDF。
-
-偵測到孤立熱源時，背景執行緒以 RAW P50 查詢 Gain Limit 後的 LUT。若對應亮度低於 56 灰階，暗部補償最多抬升 16 階。補償在 64～192 灰階間逐漸減為零。已有前一筆 LUT 歷史時，每次更新的補償量最多變動 1 階，熱源離開時逐步回到零。首次建表直接使用計算出的補償量。CPU LUT 與 ISP Tone Curve 共用補償後的 LUT，補償只在背景建表時計算。
-
-一般場景的 RAW P90–P10 達到 24 DN，且有效 Gain Limit 大於 2.0 Gray／RAW12 DN 時，背景建表會以同一場景在 2.0 時的 RAW P30 映射亮度為參考。若實際 P30 較暗，最多抬升 16 灰階。192 灰階以下等量抬升，保留區間內的灰階差。補償從 192 灰階起向白端漸退。一般場景與孤立熱源各自平滑，補償每次更新最多變動 1 階。切換時逐點取較大的補償。CPU LUT 與 ISP Tone Curve 共用結果，Gain Limit 仍限制曲線的最大斜率。
+Weighted 與 HE 都直接使用插值後的 CDF 曲線做時間平滑。Gain Limit 從黑點開始逐 DN 累加受限的灰階差，結果直接供 CPU 查表與 ISP 擬合使用。若場景僅跨 15 DN，且 Gain Limit 固定為 5 Gray/DN，首次建表時輸出範圍最多約 0～75 Gray，畫面可能偏暗。
 
 要測試人物場景，可在 Toolkit 的 Device Settings → Weighted Mapping 將 **Gain Limit High** 設為 **3.0**，並將 **High Span** 設為 **0** 以固定上限。也可在 Serial Terminal 輸入 `SET weighted_mapping gain_limit 3.0` 和 `SET weighted_mapping gain_limit_high_span_dn 0`。
 
@@ -612,7 +610,7 @@ VideoProc 改用 `HD_VIDEOPROC_PIPE_RAWCAP`，啟動時印出 `VideoProc pipe: R
 
 在 Serial Terminal 輸入 `GET liveview tone_curve`，或在 UART 使用 **Liveview → 7. Read current Tone Curve**，可透過 ISP API 讀回目前開關、模式、Y/V 混合值及左 65／右 17 組手動節點，並顯示 APP 最近成功提交結果的偏移 `normalization_offset_dn` 與倍率 `normalization_gain`。表格的 X 為展開後、乘以 16 前的 normalized RAW12 座標，Y 為 0～4095。回覆會標示手動曲線是否啟用，詳細欄位與讀回限制見 [Tone Curve 讀回](docs/application_command_api.md#tone-curve-讀回)。
 
-LUT 算法參數修改會保存至 CFG，新一輪背景計算會使用新值並重設歷史。Histogram／Weighted／Off 可於 RAW frame 邊界切換，並同步 ISP Tone Curve 和清除演算法歷史。切換 AGC 時若 ISP 更新失敗，會保留原 runtime 模式。Weighted Mapping 預設關閉，可由選單或 CFG 啟用。`AGC output RAW` 截圖及錄影使用 CPU 完整 LUT 產生 RAW12。Corrected RAW 位於 AGC 之前。校正或快門操作會重設 Weighted 的 LUT 和 gain 歷史。
+LUT 算法參數修改會保存至 CFG，新一輪背景計算會使用新值並重設歷史。Histogram／Weighted／Off 可於 RAW frame 邊界切換，並同步 ISP Tone Curve 和清除演算法歷史。切換 AGC 時若 ISP 更新失敗，會保留原 runtime 模式。Weighted Mapping 預設關閉，可由選單或 CFG 啟用。`AGC output RAW` 截圖及錄影使用 CPU 完整 LUT 產生 RAW12。Corrected RAW 位於 AGC 之前。校正或快門操作會重設 Weighted 的 LUT 歷史。
 
 1024-bin 映射源自同層 `Tiffany_thermal/Enhancement/AGC/agc_weighted.c/.h`。用 `python tests/test_weighted_mapping.py` 驗證主機數值，用 `python tests/test_removed_features.py` 驗證 CFG 與 AGC 互斥。實際影像和 FPS 需用目標 SDK 建置並上板確認。
 

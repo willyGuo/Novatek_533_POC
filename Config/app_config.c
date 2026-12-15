@@ -1199,7 +1199,7 @@ static int app_config_weighted_menu_run(void)
             view.weighted.lut_apply_mode == AGC_WEIGHTED_APPLY_ISP_TONE ? "ISP Tone Curve" : "CPU LUT");
         printf("7. Gray Distribution (current: %s, 0=Weighted, 1=HE)\n",
             view.weighted.cdf_mode == AGC_WEIGHTED_CDF_HE ? "HE" : "Weighted");
-        printf("0. Back\nFixed: 1024 bins, redistribution on; LUT/Gain Smooth previous=90%%.\n");
+        printf("0. Back\nFixed: 1024 bins, redistribution on; LUT Smooth previous=90%%.\n");
         option = menu_read_option();
         if (option == 0 || option == -1) return ret;
         if (option == MENU_OPTION_REFRESH) continue;

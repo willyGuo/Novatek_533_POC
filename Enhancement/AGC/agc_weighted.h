@@ -30,10 +30,6 @@ typedef struct {
     AGC_WEIGHTED_PARAMS last_params;
     uint32_t last_width,last_height;
     int temporal_valid;
-    uint32_t gain_offset_q8;
-    int gain_offset_valid;
-    uint32_t shadow_lift_q8;
-    uint32_t scene_lift_q8;
     uint32_t tone_slope_limit_q8;
 } AGC_WEIGHTED_WORKSPACE;
 typedef struct AGC_WEIGHTED_WORKER AGC_WEIGHTED_WORKER;
