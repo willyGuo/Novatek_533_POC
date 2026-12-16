@@ -403,7 +403,7 @@ Liveview 啟動後，UART 選 `5. Run TDC GFX Diagnostic`，或由 Virtual COM �
 表格並列推算值 `Pred RAW` 和從輸出緩衝區實際讀回的 `GFX RAW`，兩者相等且 CPU 檢查一致時顯示 `PASS`。
 Toolkit 的 **Serial Terminal → Sensor & Lens** 也可透過 `GET sensor temperature` 和 `GET lens temperature` 個別讀取溫度。
 
-Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 30 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
+Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 31 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
 
 ## FFC 與黑體／快門 Correction
 
@@ -569,6 +569,7 @@ SoC 初始化同時在 VideoProc 的 ctrl_max.func 與 CTRL.func 設定 HD_VIDEO
 6. Adaptive Gain
 7. Adaptive Gain Min
 8. Adaptive Gain Max
+9. Hot Memory
 0. Back
 ```
 
@@ -579,6 +580,7 @@ SoC 初始化同時在 VideoProc 的 ctrl_max.func 與 CTRL.func 設定 HD_VIDEO
 | `agc_weighted_gain_limit` | 1.0 | Adaptive 關閉時的 High，單位 Gray／RAW12 DN，步進 0.1。0 關閉 Gain Limit |
 | `agc_weighted_gain_limit_low` | 0.0 | Low，單位 Gray／RAW12 DN，步進 0.1 |
 | `agc_weighted_gain_limit_high_span_dn` | 0 | 0 固定使用 High；1～4095 為達到 High 的 P99-P1 span，單位 RAW12 DN |
+| `agc_weighted_hot_memory_enable` | 1 | 0 關閉，1 記憶實際高溫區分布 |
 | `agc_weighted_adaptive_gain_enable` | 1 | 0 使用原 High／Low／Span，1 依直方圖密度調整 |
 | `agc_weighted_adaptive_gain_min` | 1.4 | 0～255 Gray/DN，步進 0.1，Min ≤ Max |
 | `agc_weighted_adaptive_gain_max` | 5.0 | 0～255 Gray/DN，步進 0.1 |
@@ -592,6 +594,14 @@ Clip Limit 設為 0 時直接使用原始計數。啟用時，令 N 為總像素
 令 H 為處理後的直方圖。Weighted 逐 DN 累加相鄰權重 `H[i]+H[i+1]`，直接建立 4096 點 RAW12 LUT，保留相鄰 DN 的個別分布。若只有一個非空 bin，初始 LUT 全為 0。其餘場景的最低與最高非空 DN 分別映射至 0 和 4095，範圍外沿用端點值。
 
 首筆直接使用本次曲線，後續每次更新取前次平滑曲線的 90% 和新曲線的 10%，再套用 Gain Limit。
+
+### Hot Memory 高溫區記憶
+
+使用 Weighted Mapping 時，Hot Memory 預設開啟。首次看見高溫區之前不補償。以原始 RAW12 直方圖估計門檻 `Q50 + max(8, 3 × (Q50 − Q25))` DN。門檻以上占全畫面 1%～15% 時可建立參考，追蹤期間固定門檻。真實占比達到目前目標時停止補償，可重新記錄符合條件的實際分布。大於 15%、均勻場、少於 100 像素或記憶過期時清除舊參考。若中位數或四分位距相對參考變動超過 `max(8, 參考四分位距)` DN，放棄舊參考並重新判斷。相近直方圖的場景仍可能被當作同一場景。
+
+從最後一次記錄起維持目標 3 秒，再用 10 秒線性衰減。真實高溫計數不足時，僅將差額按各高溫 bin 的正缺口比例補回，並等比例縮小門檻以下的計數。整數餘數跨 bin 傳遞，統計總數維持 N。裁切、計數重新分配及 Weighted CDF 採補償直方圖與其非空數量。原始 RAW、Adaptive 密度、RAW 展開與 81 點擬合權重使用實際資料。補償期間 Dynamic Gain 上限和 Adaptive 的 P1／P99.9 邊界從參考值過渡至實際值，避免高溫尾端跨過百分位時突然變動。原有 LUT 時間平滑仍生效。
+
+開關或有效參數切換及工作區重設會清除記憶。背景執行緒沿用兩份 RAW 統計，工作區新增兩個 4096 格 uint32 陣列（合計 32 KiB）與少量狀態，未新增影像掃描。獨立 Percentile Linear 不受影響。若需恢復原演算法，請設 `agc_weighted_hot_memory_enable=0`。
 
 ### Adaptive Gain Limit 與 LUT 灰階差重新分配
 
@@ -608,6 +618,8 @@ Weighted Mapping 啟用時，預設採用 Adaptive Gain，Weighted Mapping 的�
 
 ```text
 SET weighted_mapping adaptive_gain_min 1.4
+SET weighted_mapping hot_memory_enable 1
+GET weighted_mapping hot_memory_enable
 SET weighted_mapping adaptive_gain_max 5.0
 SET weighted_mapping adaptive_gain_enable 1
 GET weighted_mapping adaptive_gain_enable
@@ -707,7 +719,7 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 - `Pipeline/liveview.c`：在 frame 仍有效時複製 RAW，背景傳送，等待 PC 存檔 ACK。
 - CDC 與 UVC 同時開啟。Liveview Restart 會讓 COM 重新列舉，須在 PC 重新連線。
 
-Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 30 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 Bright/Dark BPR、TDC 操作指引、重載與讀溫。
+Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 31 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 Bright/Dark BPR、TDC 操作指引、重載與讀溫。
 
 Toolkit **File Transfer** 支援原樣上傳 Application CFG 與 ISP CFG，目的地對應上表。韌體校驗完整檔案後替換並保留上一版 `.bak`。收到 Saved 後執行 Liveview Restart 套用。
 

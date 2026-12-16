@@ -31,6 +31,7 @@ const VCOM_APP_SETTING vcom_app_settings[] = {
     {"weighted_mapping", "gain_limit", "agc_weighted_gain_limit"},
     {"weighted_mapping", "gain_limit_low", "agc_weighted_gain_limit_low"},
     {"weighted_mapping", "gain_limit_high_span_dn", "agc_weighted_gain_limit_high_span_dn"},
+    {"weighted_mapping", "hot_memory_enable", "agc_weighted_hot_memory_enable"},
     {"weighted_mapping", "adaptive_gain_enable", "agc_weighted_adaptive_gain_enable"},
     {"weighted_mapping", "adaptive_gain_min", "agc_weighted_adaptive_gain_min"},
     {"weighted_mapping", "adaptive_gain_max", "agc_weighted_adaptive_gain_max"},

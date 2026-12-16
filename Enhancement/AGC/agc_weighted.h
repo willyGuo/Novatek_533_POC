@@ -14,9 +14,16 @@ typedef struct {
     uint32_t gain_limit_high_span_dn; /* 0 fixed High, else P99-P1 RAW12 DN */
     uint32_t adaptive_gain_enable;
     uint32_t adaptive_min_tenths, adaptive_max_tenths;
+    uint32_t hot_memory_enable;
 } AGC_WEIGHTED_PARAMS;
-#define AGC_WEIGHTED_DEFAULT_PARAMS {20,10,0,0,1,14,50}
+#define AGC_WEIGHTED_DEFAULT_PARAMS {20,10,0,0,1,14,50,1}
 typedef struct {
+    /* Reference is always learned from a real frame. Effective counts
+     * keep the same population as the native histogram. */
+    uint32_t hot_reference[AGC_WEIGHTED_BINS];
+    uint32_t effective[AGC_WEIGHTED_BINS];
+    uint64_t hot_time_ms;
+    uint32_t hot_count, hot_start, hot_median, hot_width, hot_remaining_ms;
     uint32_t histogram[AGC_WEIGHTED_BINS];
     uint32_t scratch[AGC_WEIGHTED_BINS];
     uint16_t lut[AGC_WEIGHTED_BINS];

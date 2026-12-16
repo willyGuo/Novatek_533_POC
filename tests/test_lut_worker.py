@@ -212,6 +212,48 @@ static void test_tone_preview(AGC_MODE mode)
     free(w);
 #undef UPDATE
 }
+static void test_hot_memory(void)
+{
+    static AGC_WEIGHTED_WORKSPACE ws;
+    uint32_t *h = ws.histogram;
+    const uint32_t *m;
+    h[1800] = 450; h[1802] = 450; h[1830] = 75; h[1831] = 25;
+    assert(weighted_hot_memory(&ws, 1800, 1831, 1000, 0) == h && ws.hot_count == 100);
+    ws.temporal_valid = 1;
+    h[1800] = h[1802] = 475; h[1830] = 30; h[1831] = 20;
+    m = weighted_hot_memory(&ws, 1800, 1831, 1000, 500);
+    assert(m != h && m[1800] == 450 && m[1802] == 450 && m[1830] == 75 && m[1831] == 25);
+    assert(h[1800] == 475 && h[1830] == 30);
+    h[1800] = h[1802] = 500; h[1830] = h[1831] = 0;
+    m = weighted_hot_memory(&ws, 1800, 1802, 1000, 3000);
+    assert(m[1830] + m[1831] == 100 && m[1800] == 450);
+    m = weighted_hot_memory(&ws, 1800, 1802, 1000, 8000);
+    assert(m[1830] + m[1831] == 50 && m[1800] == 475);
+    assert(weighted_hot_fade(&ws, 4000, 2000) == 3000);
+    for (unsigned ms = 3000; ms < 13000; ms += 100) {
+        m = weighted_hot_memory(&ws, 1800, 1802, 1000, ms);
+        assert(m[1800] + m[1802] + m[1830] + m[1831] == 1000);
+        assert(m[1830] + m[1831] == (13000-ms)/100);
+        assert(weighted_hot_fade(&ws, 4000, 2000) == 2000 + (13000-ms)/5);
+    }
+    assert(weighted_hot_memory(&ws, 1800, 1802, 1000, 13000) == h && !ws.hot_count);
+    h[1800] = 499; h[4095] = 1;
+    assert(weighted_hot_memory(&ws, 1800, 4095, 1000, 14000) == h && !ws.hot_count);
+    h[4095] = 0; h[1800] = 300; h[1830] = 200;
+    assert(weighted_hot_memory(&ws, 1800, 1830, 1000, 15000) == h && !ws.hot_count);
+    h[1800] = 400; h[1830] = 100;
+    assert(weighted_hot_memory(&ws, 1800, 1830, 1000, 16000) == h && ws.hot_count);
+    h[1800] = 450; h[1830] = 0; h[1835] = 50;
+    m = weighted_hot_memory(&ws, 1800, 1835, 1000, 16100);
+    assert(m[1830] == 50 && m[1835] == 50);
+    h[1800] = 400; h[1835] = 100;
+    assert(weighted_hot_memory(&ws, 1800, 1835, 1000, 16200) == h);
+    assert(ws.hot_reference[1835] == 100 && ws.hot_reference[1830] == 0);
+    memset(h, 0, sizeof(ws.histogram));
+    h[1200] = h[1202] = 500;
+    assert(weighted_hot_memory(&ws, 1200, 1202, 1000, 16500) == h && !ws.hot_count);
+}
+
 static void test_weighted_cdf(void)
 {
     AGC_WEIGHTED_PARAMS p = AGC_WEIGHTED_DEFAULT_PARAMS;
@@ -227,6 +269,7 @@ static void test_weighted_cdf(void)
 
 int main(void)
 {
+    test_hot_memory();
     test_weighted_cdf();
     test_schedule(AGC_MODE_WEIGHTED);
     test_schedule(AGC_MODE_HISTOGRAM_P1_P99);

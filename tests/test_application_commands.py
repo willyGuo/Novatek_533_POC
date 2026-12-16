@@ -13,7 +13,7 @@ from test_virtual_com import HARNESS, ROOT, TDC_DIAGNOSTIC_SOURCE
 
 CONFIG = r'''
 #include "Pipeline/command/application_command.h"
-#define CFG_SETTING_COUNT 30
+#define CFG_SETTING_COUNT 31
 static APP_CONFIG_SETTING fixture_settings[CFG_SETTING_COUNT];
 static char fixture_values[CFG_SETTING_COUNT][48], last_key[128];
 static int gamma_enabled;
@@ -183,6 +183,12 @@ int main(int argc,char **argv)
     rx("@117 GET ffc status\r\n");wait_reply(117,"ffc_ready");
     rx("@118 GET raw status\r\n");wait_reply(118,"saved");
     rx("@119 GET system status\r\n");wait_reply(119,"\"firmware\":\"host-test\"");
+    rx("@772 SET weighted_mapping linear_blend_percent 25\r\n");wait_reply(772,"UNKNOWN_PARAMETER");
+    rx("@773 GET weighted_mapping linear_blend_percent\r\n");wait_reply(773,"UNKNOWN_PARAMETER");
+    rx("@770 SET weighted_mapping histogram_power 0.75\r\n");wait_reply(770,"UNKNOWN_PARAMETER");
+    rx("@771 GET weighted_mapping histogram_power\r\n");wait_reply(771,"UNKNOWN_PARAMETER");
+    rx("@780 SET weighted_mapping hot_memory_enable 0\r\n");wait_reply(780,"\"value\":\"0\"");
+    rx("@781 GET weighted_mapping hot_memory_enable\r\n");wait_reply(781,"\"value\":\"0\"");
     rx("@120 GET weighted clip_limit\r\n");wait_reply(120,"UNKNOWN_MODULE");
     rx("@121 GET weighted_mapping clip_limit extra\r\n");wait_reply(121,"BAD_REQUEST");
     rx("@122 EXEC firmware ENTER DFU extra\r\n");wait_reply(122,"BAD_REQUEST");assert(!dfu_requests);
@@ -418,7 +424,7 @@ def main():
             if kind == 1:
                 replies[request] = json.loads(data)
         schema = replies[101]["settings"]
-        assert len(schema) == 32 and sum(item["persistent"] for item in schema) == 30
+        assert len(schema) == 33 and sum(item["persistent"] for item in schema) == 31
         for request in (102, 6000):
             assert "GET liveview performance" not in replies[request]["commands"]
         retired_modules = {"spatial_mean", "temporal_basic", "temporal_motion"}
@@ -459,7 +465,7 @@ def main():
                                 "value": "0x016D", "apply": "immediate", "persistent": True}
         assert replies[165]["apply"] == "runtime_only" and replies[165]["persistent"] is False
         assert replies[186]["ok"] is False
-        print("PASS: 32 setting descriptors, exact 30-CFG coverage and binary CRC/header")
+        print("PASS: 33 setting descriptors, exact 31-CFG coverage and binary CRC/header")
 
 
 if __name__ == "__main__":

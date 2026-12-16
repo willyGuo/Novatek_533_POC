@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 #include <limits.h>
 #include <pthread.h>
 #if defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__aarch64__)
@@ -20,7 +21,7 @@
 static AGC_WEIGHTED_PARAMS g_params = AGC_WEIGHTED_DEFAULT_PARAMS;
 static pthread_mutex_t g_params_lock = PTHREAD_MUTEX_INITIALIZER;
 int agc_weighted_validate_params(const AGC_WEIGHTED_PARAMS *p) {
-    return !p || p->adaptive_gain_enable > 1U ||
+    return !p || p->hot_memory_enable > 1U || p->adaptive_gain_enable > 1U ||
         p->adaptive_min_tenths > p->adaptive_max_tenths || p->adaptive_max_tenths > 2550U ||
         p->clip_tenths > 1000 ||
         p->gain_limit_high_span_dn >= AGC_WEIGHTED_BINS ? -1 : 0;
@@ -35,7 +36,8 @@ int agc_weighted_set_params(const AGC_WEIGHTED_PARAMS *p) {
 }
 int agc_weighted_is_enabled(void) { return agc_mode_get() == AGC_MODE_WEIGHTED; }
 static int weighted_history_matches(const AGC_WEIGHTED_PARAMS *a, const AGC_WEIGHTED_PARAMS *b) {
-    if (a->clip_tenths != b->clip_tenths || a->adaptive_gain_enable != b->adaptive_gain_enable)
+    if (a->hot_memory_enable != b->hot_memory_enable || a->clip_tenths != b->clip_tenths ||
+        a->adaptive_gain_enable != b->adaptive_gain_enable)
         return 0;
     if (a->adaptive_gain_enable)
         return a->adaptive_min_tenths == b->adaptive_min_tenths &&
@@ -49,7 +51,11 @@ static int weighted_history_matches(const AGC_WEIGHTED_PARAMS *a, const AGC_WEIG
            (!a->gain_limit_high_span_dn || a->gain_limit_low_tenths == b->gain_limit_low_tenths);
 }
 void agc_weighted_state_reset(AGC_WEIGHTED_WORKSPACE *ws) {
-    if (ws) ws->temporal_valid = 0;
+    if (ws) {
+        ws->temporal_valid = 0;
+        ws->hot_count = 0;
+        ws->hot_remaining_ms = 0;
+    }
 }
 static uint64_t round_even_from_remainder(uint64_t q, uint64_t r, uint64_t d)
 {
@@ -98,6 +104,102 @@ static void histogram_rank_dns(const uint32_t *histogram, unsigned first, const 
     }
     for (; next < count; ++next)
         dns[next] = AGC_WEIGHTED_BINS - 1U;
+}
+
+enum { HOT_HOLD_MS = 3000, HOT_FADE_MS = 10000 };
+
+/* Redistribute exactly target counts with cumulative rounding. Each
+ * product is bounded by UINT32_MAX squared, even for a full histogram. */
+static void weighted_rescale_bins(uint32_t *out, const uint32_t *in, unsigned n,
+    uint64_t source, uint64_t target, int add)
+{
+    uint64_t carry = source / 2U;
+    for (unsigned i = 0; i < n; ++i) {
+        uint64_t value = in[i] * target + carry;
+        out[i] = (add ? out[i] : 0U) + (uint32_t)(value / source);
+        carry = value % source;
+    }
+}
+
+/* Hold a real upper tail across brief occlusions. Replace missing mass
+ * only: a returning source at a slightly different DN also cancels it. */
+static const uint32_t *weighted_hot_memory(AGC_WEIGHTED_WORKSPACE *ws,
+    unsigned first, unsigned last, uint64_t pixels, uint64_t now)
+{
+    const uint32_t *h = ws->histogram;
+    const uint64_t ranks[] = {pixels / 4, pixels / 2, pixels * 3 / 4};
+    unsigned q[3];
+    histogram_rank_dns(h, first, ranks, 3, q);
+    unsigned width = q[2] - q[0];
+    ws->hot_remaining_ms = 0;
+    if (first == last || pixels < 100) {
+        ws->hot_count = 0;
+        return h;
+    }
+    if (!ws->temporal_valid) ws->hot_count = 0;
+    unsigned tolerance = ws->hot_count && ws->hot_width > 8 ? ws->hot_width : 8;
+    if (ws->hot_count && (now < ws->hot_time_ms ||
+        now - ws->hot_time_ms >= HOT_HOLD_MS + HOT_FADE_MS ||
+        abs((int)q[1] - (int)ws->hot_median) > (int)tolerance ||
+        abs((int)width - (int)ws->hot_width) > (int)tolerance)) {
+        ws->hot_count = 0;
+    }
+
+    /* Estimate background width from the cool half, away from the hot tail.
+     * Freeze this boundary while tracking so the source cannot move it. */
+    unsigned gap = 3U * (q[1] - q[0]);
+    unsigned start = ws->hot_count ? ws->hot_start : q[1] + (gap < 8 ? 8 : gap);
+    if (start >= AGC_WEIGHTED_BINS || start <= first) {
+        ws->hot_count = 0;
+        return h;
+    }
+    uint64_t real = 0;
+    for (unsigned i = start; i <= last; ++i) real += h[i];
+    if (real * 100 > pixels * 15) {
+        ws->hot_count = 0;
+        return h;
+    }
+    uint64_t age = ws->hot_count ? now - ws->hot_time_ms : 0;
+    uint64_t target = ws->hot_count;
+    if (age > HOT_HOLD_MS)
+        target = target * (HOT_HOLD_MS + HOT_FADE_MS - age) / HOT_FADE_MS;
+    if (real >= target) {
+        if (real * 100 >= pixels) {
+            memcpy(ws->hot_reference, h, sizeof(ws->hot_reference));
+            ws->hot_count = (uint32_t)real;
+            ws->hot_start = start;
+            ws->hot_time_ms = now;
+            ws->hot_median = q[1];
+            ws->hot_width = width;
+        }
+        return h;
+    }
+
+    ws->hot_remaining_ms = age <= HOT_HOLD_MS ? HOT_FADE_MS :
+        (uint32_t)(HOT_HOLD_MS + HOT_FADE_MS - age);
+
+    /* Scale only the real background. Distribute missing hot counts over
+     * deficits of the stored shape, never on top of an already full bin. */
+    uint64_t deficit = 0;
+    for (unsigned i = start; i < AGC_WEIGHTED_BINS; ++i) {
+        uint32_t ref = ws->hot_reference[i];
+        ws->scratch[i] = ref > h[i] ? ref - h[i] : 0;
+        deficit += ws->scratch[i];
+        ws->effective[i] = h[i];
+    }
+    weighted_rescale_bins(ws->effective, h, start, pixels - real, pixels - target, 0);
+    weighted_rescale_bins(ws->effective + start, ws->scratch + start,
+        AGC_WEIGHTED_BINS - start, deficit, target - real, 1);
+    return ws->effective;
+}
+
+/* Taking a percentile directly on the fading tail would abruptly drop
+ * P99 when its mass crosses 1%. Fade the reference value itself instead. */
+static uint32_t weighted_hot_fade(const AGC_WEIGHTED_WORKSPACE *ws,
+    uint32_t reference, uint32_t live)
+{
+    return (uint32_t)round_even((uint64_t)reference * ws->hot_remaining_ms +
+        (uint64_t)live * (HOT_FADE_MS - ws->hot_remaining_ms), HOT_FADE_MS);
 }
 
 static void weighted_build_lut(uint16_t *lut, uint32_t *scratch,
@@ -268,6 +370,12 @@ static void weighted_adaptive_lut(AGC_WEIGHTED_WORKSPACE *ws, uint64_t pixels,
     const uint64_t ranks[] = {low_tail - 1U, pixels - high_tail};
     unsigned bounds[2];
     histogram_rank_dns(ws->histogram, first, ranks, 2, bounds);
+    if (p->hot_memory_enable && ws->hot_remaining_ms) {
+        unsigned reference[2];
+        histogram_rank_dns(ws->hot_reference, 0, ranks, 2, reference);
+        for (unsigned i = 0; i < 2; ++i)
+            bounds[i] = weighted_hot_fade(ws, reference[i], bounds[i]);
+    }
     const unsigned low = bounds[0], high = bounds[1];
     const uint32_t minimum = (uint32_t)round_even(p->adaptive_min_tenths * 34944ULL, 85U);
     const uint32_t *curve = ws->previous_lut_q8;
@@ -322,9 +430,33 @@ int agc_weighted_build_lut_u12(const uint16_t *input, size_t input_stride,
     uint32_t unique = 0;
     if (p->clip_tenths || p->adaptive_gain_enable)
         for (i = first; i <= last; ++i) unique += ws->histogram[i] != 0;
+    const unsigned native_first = first;
     uint32_t limit_q8 = !p->adaptive_gain_enable && p->gain_limit_tenths
         ? weighted_gain_limit_q8(ws->histogram, first, last, pixels, p) : WEIGHTED_RAW12_MAX_Q8;
-    weighted_build_lut(ws->lut, ws->scratch, p, ws->histogram, pixels, first, last, unique);
+    const uint32_t *mapping = ws->histogram;
+    uint32_t map_unique = unique;
+    if (p->hot_memory_enable) {
+        struct timespec ts;
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+            mapping = weighted_hot_memory(ws, first, last, pixels,
+                (uint64_t)ts.tv_sec * 1000U + ts.tv_nsec / 1000000U);
+        else
+            agc_weighted_state_reset(ws);
+        if (mapping != ws->histogram) {
+            while (!mapping[first]) ++first;
+            last = AGC_WEIGHTED_BINS - 1U;
+            while (!mapping[last]) --last;
+            map_unique = 0;
+            for (i = first; i <= last; ++i) map_unique += mapping[i] != 0;
+        }
+    }
+    if (mapping != ws->histogram && !p->adaptive_gain_enable &&
+        p->gain_limit_tenths && p->gain_limit_high_span_dn) {
+        uint32_t held = weighted_gain_limit_q8(ws->hot_reference, 0,
+            AGC_WEIGHTED_BINS - 1U, pixels, p);
+        limit_q8 = weighted_hot_fade(ws, held, limit_q8);
+    }
+    weighted_build_lut(ws->lut, ws->scratch, p, mapping, pixels, first, last, map_unique);
 
     /* Keep the smoothed Q8 curve in history before limiting its slope.
      * Accumulate the capped steps from black without shifting the output. */
@@ -341,7 +473,7 @@ int agc_weighted_build_lut_u12(const uint16_t *input, size_t input_stride,
         ws->lut[i] = (uint16_t)((limited + 128U) >> 8);
     }
     ws->adaptive_caps_valid = p->adaptive_gain_enable;
-    if (ws->adaptive_caps_valid) weighted_adaptive_lut(ws, pixels, first, unique, p);
+    if (ws->adaptive_caps_valid) weighted_adaptive_lut(ws, pixels, native_first, unique, p);
     ws->tone_slope_limit_q8 = limit_q8;
     ws->last_params = *p;
     ws->last_width = width;

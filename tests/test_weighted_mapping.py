@@ -16,12 +16,12 @@ MAX = 4095
 class Params(ct.Structure):
     _fields_ = [(name, ct.c_uint32) for name in
                 ("clip", "high", "low", "span",
-                 "adaptive", "minimum", "maximum")]
+                 "adaptive", "minimum", "maximum", "memory")]
 
     def __init__(self, clip, high, low, span,
-                 adaptive=0, minimum=14, maximum=50):
+                 adaptive=0, minimum=14, maximum=50, memory=0):
         super().__init__(clip, high, low, span,
-                         adaptive, minimum, maximum)
+                         adaptive, minimum, maximum, memory)
 
 
 class WeightedTone(ct.Structure):
@@ -305,6 +305,7 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                 (1, 14, 100, dict(maximum=60), True),
                 (1, 14, 100, dict(adaptive=0), True),
                 (1, 14, 100, dict(clip=12), True),
+                (1, 14, 100, dict(memory=1), True),
                 (0, 14, 0, dict(low=8, minimum=15, maximum=60), False),
                 (0, 14, 0, dict(high=15), True),
                 (0, 14, 0, dict(span=100), True),
@@ -400,12 +401,47 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                 lib.wm_drop(split_ws)
             print("PASS: clipping preserves the same RAW12 LUT history")
 
-            from adaptive_gain_checks import check_adaptive
+            from adaptive_gain_checks import check_adaptive, check_nodes, scenes
             check_adaptive(lib, ws, apply, Params, WeightedTone, lut_reference, tone_apply)
+            knots = np.r_[np.arange(0, 2048, 32), np.arange(2048, 4096, 128), 4096]
+            for scene_name, frames in scenes():
+                p = Params(12, 14, 0, 0, adaptive=1, memory=1)
+                for index, frame in enumerate(frames):
+                    apply(frame, p, reset=index == 0)
+                    np.testing.assert_array_equal(native, np.bincount(frame.ravel(), minlength=4096))
+                    assert np.all(lut[1:] >= lut[:-1]) and lut[-1] <= MAX, scene_name
+                    t = WeightedTone()
+                    lib.wm_tone(ws, frame.size, ct.byref(t))
+                    check_nodes(t, np.ctypeslib.as_array(lib.wm_caps(ws), (4096,)))
+            # Identical background distribution, 10% hot area leaving and returning.
+            def hot_scene(n):
+                return np.concatenate((np.tile(np.arange(1800, 1810), (10000-n)//10),
+                                       np.full(n, 1830))).astype(np.uint16).reshape(100, 100)
+
+            for mode, high, span, adaptive in (("dynamic", 40, 30, 0), ("adaptive", 40, 30, 1),
+                                               ("unlimited", 0, 0, 0)):
+                drift = []
+                for memory in (0, 1):
+                    p = Params(0, high, 13, span, adaptive=adaptive, minimum=23, maximum=45, memory=memory)
+                    values = []
+                    for index, n in enumerate([1000, 500] + [0]*20 + [500, 1000]):
+                        scene = hot_scene(n)
+                        apply(scene, p, reset=index == 0)
+                        np.testing.assert_array_equal(native, np.bincount(scene.ravel(), minlength=4096))
+                        t = WeightedTone()
+                        lib.wm_tone(ws, scene.size, ct.byref(t))
+                        assert np.all(np.diff(np.asarray(t.nodes, dtype=int)) >= 0)
+                        values.append(tone_apply(np.arange(1800, 1810), t, knots).mean() * 255 / MAX)
+                    drift.append(float(np.ptp(values)))
+                print(f"Hot memory {mode} ISP background range off/on: {drift[0]:.3f}/{drift[1]:.3f} Gray")
+                # Adaptive density and fitting still use real pixels. The
+                # dense background here already hits its minimum slope.
+                assert drift[1] < 1.0 and drift[1] <= drift[0] + 0.001
+                if mode != "adaptive":
+                    assert drift[0] - drift[1] > 1.0
             high_narrow = np.clip(rng.normal(2427, 7.5, (480, 640)), 0, MAX).astype(np.uint16)
             apply(high_narrow, base)
             raw_lut = np.ctypeslib.as_array(lib.wm_lut(ws), shape=(4096,))
-            knots = np.r_[np.arange(0, 2048, 32), np.arange(2048, 4096, 128), 4096]
             tone = WeightedTone()
             lib.wm_tone(ws, high_narrow.size, ct.byref(tone))
             nodes = np.asarray(tone.nodes).astype(int)
