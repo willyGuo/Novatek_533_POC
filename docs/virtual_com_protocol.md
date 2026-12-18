@@ -36,7 +36,7 @@ RAW owner copies a valid frame → fixed RAM capture slot
 
 ## Application Command API 2
 
-韌體使用 Application Command API 2，HELLO 回報 Sensor／Lens 各自的溫度讀取能力，封包使用 Framing v1。完整指令、31 項 CFG 參數對照和操作說明見 [Application Command API 2](application_command_api.md)。
+韌體使用 Application Command API 2，HELLO 回報 Sensor／Lens 各自的溫度讀取能力，封包使用 Framing v1。完整指令、32 項 CFG 參數對照和操作說明見 [Application Command API 2](application_command_api.md)。
 
 ```text
 GET weighted_mapping clip_limit
@@ -62,7 +62,7 @@ request_id 為非零 UINT32，由 PC 遞增；同時等待的要求最多 8 個�
 | 指令 | 行為 |
 |---|---|
 | `HELLO` | 回報 `protocol:1`、RAW 尺寸與位元格式、`chunk`、`link_session` 及裝置能力。每次重新連線時重新握手，結束舊 RAW session。 |
-| `LIST system settings` | 回傳全部 31 個 CFG 及 Gamma／快門兩個 runtime 設定，共 33 項。 |
+| `LIST system settings` | 回傳全部 32 個 CFG 及 Gamma／快門兩個 runtime 設定，共 34 項。 |
 | `GET <module> <parameter>` | 讀取設定或狀態。 |
 | `SET <module> <parameter> <value>` | 驗證、保存 CFG 或套用 runtime 控制，回覆 value、apply 與 persistent。 |
 | `EXEC <module> <operation> [arguments...]` | 直接執行 RAW 擷取、NUC、TDC、FFC、Liveview restart 或 DFU。完整名稱與參數見 [API 2 指令表](application_command_api.md)。 |
@@ -271,12 +271,13 @@ Histogram 與 Weighted enable 互斥；SET 後重新 LIST 取得連動的新值�
 | `agc_weighted_adaptive_gain_enable` | Weighted | 0..1 / 1 | frame |
 | `agc_weighted_adaptive_gain_min` | Weighted | 0..255 / 0.1 Gray/DN | frame |
 | `agc_weighted_adaptive_gain_max` | Weighted | 0..255 / 0.1 Gray/DN | frame |
+| `agc_weighted_adaptive_gain_target_span` | Weighted | 1..255 / 1 Gray | frame |
 
 ## 驗證邊界
 
 - `python tests/test_virtual_com.py`：實際 C service 的指令分流、CRC/chunk、PC ACK、早期 NACK、提前／缺少 ACK、斷線、舊 session、停止取消；另用 Python struct/zlib 驗證完整 614400-byte RAW。
 - `python tests/test_virtual_com_capture.py`：實際背景 writer thread、copy buffer、busy 跳幀、Stop 完成當前張、PC failure 不計數、三種階段。
-- `python tests/test_app_config.py` 驗證 31 項 CFG 設定、保存與回復、數值和跨欄位限制。
+- `python tests/test_app_config.py` 驗證 32 項 CFG 設定、保存與回復、數值和跨欄位限制。
 - `python tests/test_cfg_upload.py`：上傳位元組一致性、上一版備份、CRC／序號與暫存清理。Toolkit 有同名測試，涵蓋兩種 CFG、進度、取消與逾時。
 - Toolkit：`python -m unittest discover -s tests -p test_virtual_com.py -v` 與 `test_serial_terminal.py`，涵蓋 Qt fake COM、自動握手、設定、RAW 存檔與結果路徑、CRC、磁碟錯誤、重連 ACK 隔離。
 

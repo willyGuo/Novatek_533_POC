@@ -91,9 +91,9 @@ int agc_menu_run(void)
 			printf("Clip=%.1f, Gain High=%.1f, Low=%.1f, High Span=%u DN\n",
 				params.clip_tenths / 10.0, params.gain_limit_tenths / 10.0,
 				params.gain_limit_low_tenths / 10.0, params.gain_limit_high_span_dn);
-			printf("Hot Memory=%u, Adaptive Gain=%u, Min=%.1f, Max=%.1f, LUT Redistribution=on when Adaptive\n",
+			printf("Hot Memory=%u, Adaptive Gain=%u, Min=%.1f, Max=%.1f, Target=%u Gray, LUT Redistribution=on when Adaptive\n",
 				params.hot_memory_enable, params.adaptive_gain_enable, params.adaptive_min_tenths / 10.0,
-				params.adaptive_max_tenths / 10.0);
+				params.adaptive_max_tenths / 10.0, params.adaptive_target_span);
 			printf("Settings: CFG Setting -> AGC setting -> Weighted Mapping\n");
 			break;
 		}

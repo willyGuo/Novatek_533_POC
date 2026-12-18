@@ -308,6 +308,15 @@ int main(void) {
         nanosleep(&delay,NULL);
     }
     assert(lut->revision==revision+1);
+    /* Export the current DN through the full LUT while the preview follows
+     * a one-DN change by only 4/16 DN. The source must stay unfiltered. */
+    corrected[0][0] = 3001;
+    assert(liveview_prepare_agc_lut(&stream,&corr,&agc,&slot,&rawall_input,1,
+        NULL,&histogram_params,&lut)==0);
+    assert(corrected[0][0]==3001 && mapped[0][0]==lut->points[3001]);
+    unsigned base = expected_tone_pixel(3000U, &lut->tone);
+    assert(scaled[0][0] == base + (4U << lut->tone.input_gain_shift));
+    assert(scaled[0][0] != expected_tone_pixel(3001U, &lut->tone));
     puts("PASS: Percentile Linear reuses the background worker and matches CPU RAW12 capture");
     agc_weighted_worker_stop(stream.agc_weighted_worker);
     assert(!maps && !unmaps && from_device > 0);
@@ -359,9 +368,10 @@ int main(void) {
     stream.thermal_lut_source = (RAW_INPUT_SLOT){(UINTPTR)spare, (UINTPTR)spare, (UINTPTR)spare};
     RAW_INPUT_SLOT *sources[] = {&stream.thermal_ffc_out, &stream.thermal_nuc_out, &stream.thermal_tdc_out};
     stream.cap_lease.held = 0;
-    {
+    for (int weighted = 0; weighted <= 1; ++weighted) {
         stream.agc_weighted_worker = agc_weighted_worker_start(RAW_SIZE_W, RAW_SIZE_H);
         assert(stream.agc_weighted_worker);
+        uint64_t revision = 0;
         for (int i = 0; i < 9; ++i) {
             RAW_INPUT_SLOT *plane = sources[i%3];
             RAW_INPUT_SLOT old = stream.thermal_lut_source;
@@ -372,16 +382,25 @@ int main(void) {
             uint16_t *pixels = (uint16_t *)plane->va;
             for (unsigned j = 0; j < RAW_SIZE_W * RAW_SIZE_H; ++j) pixels[j] = 1000 + i*10 + j;
             int status = -1;
-            for (int attempt = 0; attempt < 1000 && plane->blk == frame.blk; ++attempt) {
+            int loan = !weighted || i < 2;
+            for (int attempt = 0; attempt < 1000; ++attempt) {
                 status = liveview_prepare_agc_lut(&stream, &frame, &agc, &slot,
-                    &rawall_input, 0, &weighted_params, NULL, &lut);
+                    &rawall_input, 0, weighted ? &weighted_params : NULL,
+                    weighted ? NULL : &histogram_params, &lut);
                 assert(status >= 0);
-                if (plane->blk == frame.blk) nanosleep(&delay,NULL);
+                if (loan ? plane->blk != frame.blk : (lut && lut->revision > revision)) break;
+                nanosleep(&delay,NULL);
             }
             assert(status == (i == 0));
-            assert(stream.thermal_lut_source.blk == frame.blk && stream.thermal_lut_source.va == (UINTPTR)pixels);
-            assert(plane->blk == old.blk && plane->pa == old.pa && plane->va == old.va);
-            memset((void *)plane->va, 0xff, sizeof spare);
+            if (i) { assert(lut && lut->revision > revision); revision = lut->revision; }
+            if (loan) {
+                assert(stream.thermal_lut_source.blk == frame.blk && stream.thermal_lut_source.va == (UINTPTR)pixels);
+                assert(plane->blk == old.blk && plane->pa == old.pa && plane->va == old.va);
+                memset((void *)plane->va, 0xff, sizeof spare);
+            } else {
+                assert(stream.thermal_lut_source.blk == old.blk && plane->blk == frame.blk);
+                assert(pixels[0] == 1000 + i*10);
+            }
             if (status == 0) {
                 uint16_t reference[RAW_SIZE_W*RAW_SIZE_H];
                 assert(lut && rawall_input.blk == slot.blk);

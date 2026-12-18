@@ -16,12 +16,12 @@ MAX = 4095
 class Params(ct.Structure):
     _fields_ = [(name, ct.c_uint32) for name in
                 ("clip", "high", "low", "span",
-                 "adaptive", "minimum", "maximum", "memory")]
+                 "adaptive", "minimum", "maximum", "memory", "target")]
 
     def __init__(self, clip, high, low, span,
-                 adaptive=0, minimum=14, maximum=50, memory=0):
+                 adaptive=0, minimum=14, maximum=50, memory=0, target=160):
         super().__init__(clip, high, low, span,
-                         adaptive, minimum, maximum, memory)
+                         adaptive, minimum, maximum, memory, target)
 
 
 class WeightedTone(ct.Structure):
@@ -106,10 +106,12 @@ def main():
         unit.write_text('#include <stdlib.h>\n#include "'+source+'"\n' + r'''
 void *wm_new(void) { return calloc(1,sizeof(AGC_WEIGHTED_WORKSPACE)); }
 void wm_drop(AGC_WEIGHTED_WORKSPACE *ws) { free(ws); }
-const uint32_t *wm_caps(AGC_WEIGHTED_WORKSPACE *ws) { return ws->adaptive_caps_valid ? ws->scratch : NULL; }
-const uint32_t *wm_history(AGC_WEIGHTED_WORKSPACE *ws) { return ws->previous_lut_q8; }
+int wm_matches(const AGC_WEIGHTED_PARAMS *a, const AGC_WEIGHTED_PARAMS *b) { return weighted_history_matches(a,b); }
 uint16_t *wm_lut(AGC_WEIGHTED_WORKSPACE *ws) { return ws->lut; }
 uint32_t wm_slope_limit_q8(const AGC_WEIGHTED_WORKSPACE *ws) { return ws->tone_slope_limit_q8; }
+void wm_caps(const AGC_WEIGHTED_WORKSPACE *ws, uint32_t *caps) {
+    for(unsigned i=0;i<4096;i++) caps[i]=weighted_final_cap(ws,i);
+}
 const uint32_t *wm_histogram(AGC_WEIGHTED_WORKSPACE *ws) { return ws->histogram; }
 uint16_t wm_cdf_dn(uint64_t cumulative, uint64_t total) {
     return weighted_cdf_dn(cumulative, total, weighted_cdf_scale(total));
@@ -158,13 +160,13 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
         lib.agc_weighted_state_reset.argtypes = [ct.c_void_p]
         lib.agc_weighted_validate_params.argtypes = [ct.POINTER(Params)]
         ptr = ct.POINTER(ct.c_uint16)
-        for function in (lib.wm_caps, lib.wm_history):
-            function.argtypes = [ct.c_void_p]
-            function.restype = ct.POINTER(ct.c_uint32)
+        lib.wm_matches.argtypes = [ct.POINTER(Params), ct.POINTER(Params)]
         lib.wm_lut.argtypes = [ct.c_void_p]
         lib.wm_lut.restype = ptr
         lib.wm_slope_limit_q8.argtypes = [ct.c_void_p]
         lib.wm_slope_limit_q8.restype = ct.c_uint32
+        lib.wm_caps.argtypes = [ct.c_void_p, ct.POINTER(ct.c_uint32)]
+        lib.wm_caps.restype = None
         lib.wm_histogram.argtypes = [ct.c_void_p]
         lib.wm_histogram.restype = ct.POINTER(ct.c_uint32)
         lib.agc_weighted_apply_lut_u12.argtypes = [
@@ -294,11 +296,7 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                 np.testing.assert_array_equal(result, lut_reference(image, 0)[image])
                 assert result.min() == 0 and result.max() == MAX
             print("PASS: exact native 4096-bin LUT, adjacent DNs, sparse gaps, endpoints and flat scenes")
-            # Compare the actual pre-limit Q8 history after changing one parameter.
-            # Disjoint frames make a reset distinguishable from 90% smoothing.
-            left = np.arange(1024, dtype=np.uint16).reshape(32, 32)
-            right = left + 2048
-            history = np.ctypeslib.as_array(lib.wm_history(ws), (4096,))
+            # Only active parameters invalidate the brightness and hot references.
             for adaptive, high, span, changed, reset_expected in (
                 (1, 14, 100, dict(high=20, low=8, span=0), False),
                 (1, 14, 100, dict(minimum=15), True),
@@ -316,18 +314,11 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                 (0, 0, 100, dict(high=14), True),
             ):
                 params = Params(20, high, 5, span, adaptive=adaptive)
-                apply(left, params)
-                before = history.astype(np.int64)
+                before = Params.from_buffer_copy(params)
                 for key, value in changed.items():
                     setattr(params, key, value)
-                apply(right, params, reset=False)
-                actual = history.copy()
-                apply(right, params)
-                fresh = history.astype(np.int64)
-                assert not np.array_equal(before, fresh)
-                expected = fresh if reset_expected else (90*before + 10*fresh + 50) // 100
-                np.testing.assert_array_equal(actual, expected, err_msg=str(changed))
-            print("PASS: only active Weighted parameters reset Q8 history")
+                assert bool(lib.wm_matches(ct.byref(before),ct.byref(params))) != reset_expected
+            print("PASS: only active Weighted parameters reset scene references")
 
             narrow = rng.integers(1000, 1400, (65, 53), dtype=np.uint16)
             for params in (Params(20, 20, 5, 800), Params(20, 20, 0, 0),
@@ -399,7 +390,7 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                     640, 480, split_ws, ct.byref(bad)) == -1
             finally:
                 lib.wm_drop(split_ws)
-            print("PASS: clipping preserves the same RAW12 LUT history")
+            print("PASS: clipping preserves the same RAW12 mapping")
 
             from adaptive_gain_checks import check_adaptive, check_nodes, scenes
             check_adaptive(lib, ws, apply, Params, WeightedTone, lut_reference, tone_apply)
@@ -412,7 +403,9 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                     assert np.all(lut[1:] >= lut[:-1]) and lut[-1] <= MAX, scene_name
                     t = WeightedTone()
                     lib.wm_tone(ws, frame.size, ct.byref(t))
-                    check_nodes(t, np.ctypeslib.as_array(lib.wm_caps(ws), (4096,)))
+                    caps = (ct.c_uint32 * 4096)()
+                    lib.wm_caps(ws, caps)
+                    check_nodes(t, np.asarray(caps, dtype=np.int64))
             # Identical background distribution, 10% hot area leaving and returning.
             def hot_scene(n):
                 return np.concatenate((np.tile(np.arange(1800, 1810), (10000-n)//10),
@@ -420,13 +413,15 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
 
             for mode, high, span, adaptive in (("dynamic", 40, 30, 0), ("adaptive", 40, 30, 1),
                                                ("unlimited", 0, 0, 0)):
-                drift = []
+                drift, limits = [], []
                 for memory in (0, 1):
                     p = Params(0, high, 13, span, adaptive=adaptive, minimum=23, maximum=45, memory=memory)
                     values = []
+                    limits.append([])
                     for index, n in enumerate([1000, 500] + [0]*20 + [500, 1000]):
                         scene = hot_scene(n)
                         apply(scene, p, reset=index == 0)
+                        limits[-1].append(lib.wm_slope_limit_q8(ws))
                         np.testing.assert_array_equal(native, np.bincount(scene.ravel(), minlength=4096))
                         t = WeightedTone()
                         lib.wm_tone(ws, scene.size, ct.byref(t))
@@ -434,10 +429,15 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                         values.append(tone_apply(np.arange(1800, 1810), t, knots).mean() * 255 / MAX)
                     drift.append(float(np.ptp(values)))
                 print(f"Hot memory {mode} ISP background range off/on: {drift[0]:.3f}/{drift[1]:.3f} Gray")
-                # Adaptive density and fitting still use real pixels. The
-                # dense background here already hits its minimum slope.
-                assert drift[1] < 1.0 and drift[1] <= drift[0] + 0.001
-                if mode != "adaptive":
+                assert drift[1] <= drift[0] + 0.001
+                if mode == "adaptive":
+                    # The live 9 DN background triggers the noise guard immediately.
+                    assert limits[0] == limits[1]
+                    assert limits[1][0] == round(4.5 * MAX * 256 / 255)
+                    assert limits[1][2:22] == [round(3.4 * MAX * 256 / 255)] * 20
+                    assert drift[1] < 5.1
+                else:
+                    assert drift[1] < 1.0
                     assert drift[0] - drift[1] > 1.0
             high_narrow = np.clip(rng.normal(2427, 7.5, (480, 640)), 0, MAX).astype(np.uint16)
             apply(high_narrow, base)
@@ -559,17 +559,14 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
             for gain in (0, 10, 30, 50):
                 params = Params(20, gain, 0, 0)
                 limit = round(gain * MAX * 256 / 2550) if gain else MAX * 256
-                history = None
-                for index in (0, 1, 1, 0):
+                for n, index in enumerate((0, 1, 1, 0)):
                     frame_case = (ordinary, hot_tail)[index]
-                    apply(frame_case, params, reset=history is None)
-                    fresh = curves[index]
-                    history = fresh if history is None else (90*history + 10*fresh + 50) // 100
-                    steps = np.diff(history, prepend=0)
+                    apply(frame_case, params, reset=n == 0)
+                    steps = np.diff(curves[index], prepend=0)
                     expected = (np.cumsum(np.minimum(steps, limit)) + 128) >> 8
                     np.testing.assert_array_equal(current_lut(), expected)
                 assert apply(hot_tail, params).min() == 0
-            print("PASS: Weighted uses only smoothed CDF and capped slopes on ordinary and hot scenes")
+            print("PASS: Weighted uses current CDF and capped slopes on ordinary and hot scenes")
 
             # With clipping/gain limiting off, the old fit compressed this scene's
             # P1/P99 output span to about 60 gray levels despite a full-range LUT.
@@ -655,7 +652,7 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
                 assert lut.revision == 2
                 assert np.array_equal(np.asarray(lut.points), expected)
 
-                # The next idle frame submits immediately and keeps the temporal LUT history.
+                # The next idle frame submits immediately and uses the current CDF.
                 apply(frame, base, reset=False)  # The second flat job was submitted while publishing revision 2.
                 frame[:] = ramp
                 wait_for_job()
@@ -729,7 +726,7 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
 
             finally:
                 lib.agc_weighted_worker_stop(worker)
-            print("PASS: background frame copy, consecutive updates, LUT history and stale result rejection")
+            print("PASS: background frame copy, consecutive updates and stale result rejection")
         finally:
             lib.wm_drop(ws)
             if os.name == "nt":

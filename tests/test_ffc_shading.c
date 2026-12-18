@@ -17,9 +17,22 @@ static int host_rename(const char *a, const char *b)
     return rename(a,b);
 #endif
 }
+#include <pthread.h>
+static pthread_mutex_t read_gate = PTHREAD_MUTEX_INITIALIZER;
+static int stall_payload;
+static size_t host_fread(void *dst, size_t size, size_t count, FILE *fp)
+{
+    if (stall_payload && size == 1 && count == 16384 && ftell(fp) == 32 + 16384) {
+        pthread_mutex_lock(&read_gate);
+        pthread_mutex_unlock(&read_gate);
+    }
+    return fread(dst, size, count, fp);
+}
+#define fread host_fread
 #define rename host_rename
 #include "Correction/FFC/ffc.c"
 #undef rename
+#undef fread
 
 static int gfx_calls, fail_gfx;
 int vendor_gfx_grph_trigger(int id, VENDOR_GFX_GRPH_TRIGGER_PARAM *p)
@@ -412,6 +425,26 @@ int main(void)
     assert(g_shading_correction[0]==-15); /* Invalid C is never published. */
     ffc_bind_runtime((UINTPTR)plus,(UINTPTR)minus,(UINT32)BYTES);
     assert(ffc_shading_is_ready()); /* Failed save retained previous disk table. */
+    /* Stall the second payload chunk, including across a rebind. */
+    pthread_mutex_lock(&read_gate);
+    stall_payload = 1;
+    ffc_bind_runtime((UINTPTR)plus,(UINTPTR)minus,(UINT32)BYTES);
+    assert(!ffc_shading_is_ready() && g_shading_base && ffc_init_table()==0);
+    assert(shading_load.abandoned && shading_load.running);
+    assert(__atomic_load_n(&shading_load.bytes, __ATOMIC_RELAXED)==16384);
+    ffc_bind_runtime(0,0,0);
+    ffc_bind_runtime((UINTPTR)plus,(UINTPTR)minus,(UINT32)BYTES);
+    assert(!ffc_shading_is_ready() && shading_load.abandoned);
+    pthread_mutex_unlock(&read_gate);
+    pthread_mutex_lock(&shading_load.lock);
+    while (shading_load.running)
+        pthread_cond_wait(&shading_load.done, &shading_load.lock);
+    pthread_mutex_unlock(&shading_load.lock);
+    stall_payload = 0;
+    assert(!ffc_shading_is_ready());
+    ffc_bind_runtime((UINTPTR)plus,(UINTPTR)minus,(UINT32)BYTES);
+    assert(ffc_shading_is_ready());
+    puts("PASS: stalled shading read falls back, rejects late table and retries on restart");
     FILE *fp=fopen(FFC_SHADING_PATH,"r+b"); assert(fp);
     assert(fseek(fp,32,SEEK_SET)==0); fputc(0,fp); fclose(fp);
     ffc_bind_runtime((UINTPTR)plus,(UINTPTR)minus,(UINT32)BYTES);

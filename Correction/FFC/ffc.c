@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <time.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -119,20 +120,116 @@ static UINT32 ffc_shading_checksum(const INT16 *table)
 static const UINT32 ffc_shading_header[] = {0x53434646U, 1U, 0x5330002U,
     FFC_SHADING_WIDTH, FFC_SHADING_HEIGHT, NUC_GAIN_SHIFT};
 
-static int ffc_read_shading_file(const char *path, INT16 *table, int *tdc_enabled)
+/* Serialized by g_shading_lock on bind. A timed-out reader owns only its
+ * private allocation, never any live FFC or DMA buffers. */
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t done;
+    int running, abandoned, valid, tdc;
+    unsigned bytes;
+} shading_load = {
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .done = PTHREAD_COND_INITIALIZER
+};
+
+static int ffc_read_shading_file(const char *path, INT16 *table, int *tdc_enabled, int boot)
 {
     UINT32 stored[FFC_SHADING_HEADER_WORDS];
+    if (boot) fprintf(stderr, "[BOOT-D2] shading open %s\n", path);
     FILE *fp = fopen(path, "rb");
-    if (!fp) return -1;
+    if (!fp) {
+        if (boot) fprintf(stderr, "[BOOT-D2] shading open failed errno=%d\n", errno);
+        return -1;
+    }
+    if (boot) fprintf(stderr, "[BOOT-D2] shading header read\n");
     int ok = fread(stored, sizeof(stored), 1, fp) == 1 &&
         memcmp(stored, ffc_shading_header, sizeof(ffc_shading_header)) == 0 &&
-        stored[6] <= 1U &&
-        fread(table, sizeof(*table), FFC_SHADING_PIXELS, fp) == FFC_SHADING_PIXELS &&
-        fgetc(fp) == EOF && !ferror(fp) &&
-        stored[7] == (ffc_shading_checksum(table) ^ stored[6]);
+        stored[6] <= 1U;
+    if (ok) {
+        const size_t size = FFC_SHADING_PIXELS * sizeof(*table);
+        size_t count = 0;
+        if (boot) fprintf(stderr, "[BOOT-D2] shading payload read %u bytes\n", (unsigned)size);
+        while (count < size) {
+            size_t chunk = size - count;
+            if (chunk > 16384U) chunk = 16384U;
+            size_t got = fread((unsigned char *)table + count, 1, chunk, fp);
+            count += got;
+            if (boot) __atomic_store_n(&shading_load.bytes, (unsigned)count, __ATOMIC_RELAXED);
+            if (got != chunk) break;
+        }
+        if (boot) fprintf(stderr, "[BOOT-D2] shading bytes=%u; EOF check\n", (unsigned)count);
+        ok = count == size && fgetc(fp) == EOF && !ferror(fp);
+        if (ok) {
+            if (boot) fprintf(stderr, "[BOOT-D2] shading checksum\n");
+            ok = stored[7] == (ffc_shading_checksum(table) ^ stored[6]);
+        }
+    }
+    if (boot) fprintf(stderr, "[BOOT-D2] shading valid=%d io_error=%d; close\n", ok, !!ferror(fp));
     if (fclose(fp) != 0) ok = 0;
+    if (boot) fprintf(stderr, "[BOOT-D2] shading closed result=%d\n", ok);
     if (ok) *tdc_enabled = (int)stored[6];
     return ok ? 0 : -1;
+}
+
+static void *ffc_boot_reader(void *arg)
+{
+    int tdc = 0;
+    int valid = ffc_read_shading_file(FFC_SHADING_PATH, arg, &tdc, 1) == 0;
+    pthread_mutex_lock(&shading_load.lock);
+    int abandoned = shading_load.abandoned;
+    shading_load.valid = valid;
+    shading_load.tdc = tdc;
+    shading_load.running = 0;
+    pthread_cond_signal(&shading_load.done);
+    pthread_mutex_unlock(&shading_load.lock);
+    if (abandoned) free(arg);
+    return NULL;
+}
+
+/* Only the binding thread can publish a validated table. Never join a
+ * blocked filesystem read on timeout, or start more readers on restart. */
+static INT16 *ffc_load_at_boot(UINT32 size, int *tdc)
+{
+    pthread_t thread;
+    struct timespec deadline;
+    pthread_mutex_lock(&shading_load.lock);
+    if (shading_load.running || clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
+        pthread_mutex_unlock(&shading_load.lock);
+        fprintf(stderr, "[BOOT-D2] shading reader unavailable; ordinary FFC\n");
+        return NULL;
+    }
+    deadline.tv_sec += 3;
+    INT16 *table = malloc(size);
+    shading_load.abandoned = 0;
+    __atomic_store_n(&shading_load.bytes, 0U, __ATOMIC_RELAXED);
+    int rc = table ? pthread_create(&thread, NULL, ffc_boot_reader, table) : ENOMEM;
+    if (rc) {
+        pthread_mutex_unlock(&shading_load.lock);
+        free(table);
+        fprintf(stderr, "[BOOT-D2] shading reader start error=%d\n", rc);
+        return NULL;
+    }
+    shading_load.running = 1;
+    while (shading_load.running && !rc)
+        rc = pthread_cond_timedwait(&shading_load.done, &shading_load.lock, &deadline);
+    if (shading_load.running) {
+        shading_load.abandoned = 1;
+        unsigned bytes = __atomic_load_n(&shading_load.bytes, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&shading_load.lock);
+        pthread_detach(thread);
+        fprintf(stderr, "[BOOT-D2] shading %s rc=%d payload=%u/%u; ordinary FFC\n",
+                rc == ETIMEDOUT ? "timeout" : "wait failure", rc, bytes, (unsigned)size);
+        return NULL;
+    }
+    int valid = shading_load.valid;
+    if (valid) *tdc = shading_load.tdc;
+    pthread_mutex_unlock(&shading_load.lock);
+    pthread_join(thread, NULL);
+    if (!valid) {
+        free(table);
+        return NULL;
+    }
+    return table;
 }
 
 static int ffc_save_shading_file(const INT16 *table, int tdc_enabled)
@@ -177,7 +274,7 @@ const char *ffc_install_shading_file(const char *path)
     INT16 *table = malloc(FFC_SHADING_PIXELS * sizeof(*table));
     int tdc_enabled;
     if (!table) return "FFC_SHADING_MEMORY_FAILED";
-    if (ffc_read_shading_file(path, table, &tdc_enabled) != 0) {
+    if (ffc_read_shading_file(path, table, &tdc_enabled, 0) != 0) {
         free(table);
         return "FFC_SHADING_FORMAT_REJECTED";
     }
@@ -396,7 +493,11 @@ void ffc_bind_test_callback(FFC_TEST_CB run_test)
 
 void ffc_bind_runtime(UINTPTR b_plus_va, UINTPTR b_minus_va, UINT32 table_size)
 {
+    int boot = table_size != 0;
+    if (boot) fprintf(stderr, "[BOOT-D2] FFC lock wait bytes=%u plus=%d minus=%d\n",
+                      (unsigned)table_size, !!b_plus_va, !!b_minus_va);
     pthread_mutex_lock(&g_shading_lock);
+    if (boot) fprintf(stderr, "[BOOT-D2] FFC locked; free old tables\n");
     free(g_shading_base);
     free(g_shading_correction);
     g_shading_base = NULL;
@@ -413,15 +514,15 @@ void ffc_bind_runtime(UINTPTR b_plus_va, UINTPTR b_minus_va, UINT32 table_size)
     g_refresh_required = 0;
     ++g_table_generation;
     if (b_plus_va && b_minus_va && table_size == FFC_SHADING_PIXELS * sizeof(UINT16)) {
-        INT16 *loaded = malloc(table_size);
         g_shading_base = calloc(1, table_size);
-        if (loaded && g_shading_base && ffc_read_shading_file(FFC_SHADING_PATH, loaded, &g_shading_tdc) == 0) {
-            g_shading_correction = loaded;
+        if (g_shading_base)
+            g_shading_correction = ffc_load_at_boot(table_size, &g_shading_tdc);
+        else
+            fprintf(stderr, "[BOOT-D2] shading base allocation failed\n");
+        if (g_shading_correction)
             printf("FFC shading table loaded: %s\n", FFC_SHADING_PATH);
-        } else {
-            free(loaded);
-            printf("FFC shading table missing/invalid; ordinary FFC remains available\n");
-        }
+        else
+            printf("FFC shading unavailable; ordinary FFC remains available\n");
     }
     pthread_mutex_unlock(&g_shading_lock);
 }

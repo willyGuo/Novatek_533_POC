@@ -271,6 +271,19 @@ static HD_RESULT mock_release(HD_PATH_ID p, HD_VIDEO_FRAME *f) {
 int main(void) {
     VIDEO_LIVEVIEW state={0}; HD_VIDEO_FRAME input={0}, output={0}; pthread_t worker;
     test_raw_copy_fast_path();
+    assert(raw_profile_us() != 0);
+    UINT64 stamps[] = {1, 3, 6, 10, 15, 21, 28};
+    pthread_mutex_lock(&g_raw_profile_lock);
+    raw_profile_record(stamps);
+    pthread_mutex_unlock(&g_raw_profile_lock);
+    assert(!g_raw_profile.count);
+    for (unsigned k=0; k<9; ++k) raw_profile_record(stamps);
+    assert(g_raw_profile.count==8 && g_raw_profile.next==1);
+    for (unsigned k=0; k<6; ++k) assert(g_raw_profile.us[0][k]==k+2);
+    stamps[3]=1;
+    raw_profile_record(stamps);
+    assert(g_raw_profile.next==1);
+    raw_profile_print();
     assert(raw_input_wait(&state)==HD_OK && deadline_reads==0);
     uint16_t pixels[2][4]={{1,2,3,4},{0}};
     state.raw_input_slots[0].va=(UINTPTR)pixels[0];
@@ -600,13 +613,14 @@ typedef struct { UINT64 timestamp, count; HD_COMMON_MEM_VB_BLK blk; UINTPTR phy_
         request_end = source.index('\n}', request_start) + 2
         copy_start = d
         copy_end = source.index('\n}', copy_start) + 2
+        profile = source[source.index("enum { RAW_PROFILE_SAMPLES"):source.index("/* Returns whether this frame was submitted")]
         unit.write_text(PREFIX +
                         "\n#define clock_gettime raw_deadline_clock\n" + source[a:b] +
                         "#undef clock_gettime\n" + RAW_COPY_PREFIX +
                         source[request_start:request_end] + "\n" + source[copy_start:copy_end] + "\n"
                         + BUFFER_PREFIX + source[e:f] + AGC_PREFIX + source[c:d]
                         + DISPLAY_PREFIX + source[release_start:release_end] + "\n"
-                        + source[display_start:display_end] + "\n" + MAIN, encoding="utf-8")
+                        + source[display_start:display_end] + "\n" + profile + MAIN, encoding="utf-8")
         exe = tmp / "completion.exe"
         subprocess.run([cc, "-std=gnu11", "-D__LINUX", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(tmp),
                         "-I", str(ROOT), str(unit),

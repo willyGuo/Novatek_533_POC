@@ -95,7 +95,7 @@ def main():
                         str(ROOT / "Pipeline/menu_input.c"),
                         "-pthread", "-o", str(exe)],
                        check=True, env=env)
-        subprocess.run([str(exe)], check=True, env=env)
+        subprocess.run([str(exe)], check=True, env=env, timeout=45)
 
 
 if __name__ == "__main__":

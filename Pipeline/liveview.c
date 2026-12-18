@@ -2166,10 +2166,10 @@ static int liveview_prepare_agc_lut(
 	 * Temporary VCAP mappings must never escape raw_cpu_read_close(). */
 	AGC_ISP_PREVIEW preview = {
 		.pixels = (uint16_t *)slot->va,
-		.lend_input = read.correction && !stream->cap_lease.held
+		.lend_input = !capture_raw && read.correction && !stream->cap_lease.held
 	};
 	int status = agc_lut_worker_update_frame(stream->agc_weighted_worker, read.data, read.stride,
-		params, histogram_params, lut, capture_raw ? NULL : &preview);
+		params, histogram_params, lut, &preview);
 	if (preview.borrowed) {
 		/* A new job can start only after the previous worker read ended.
 		 * Rotate immediately, even if no LUT is ready or packing fails. */
@@ -2192,8 +2192,8 @@ static int liveview_prepare_agc_lut(
 	if (status == 0) {
 		uint16_t *pixels = preview.pixels;
 		if (!preview.ready)
-			status = agc_weighted_prepare_tone_u12(read.data, read.stride, pixels,
-				RAW_SIZE_W, RAW_SIZE_H, &(*lut)->tone);
+			status = agc_lut_pack_preview(stream->agc_weighted_worker, read.data,
+				read.stride, pixels, &(*lut)->tone);
 		if (status == 0) {
 			status = hd_common_mem_cache_sync(pixels, output_stride * RAW_SIZE_H,
 				HD_COMMON_MEM_DMA_TO_DEVICE);
@@ -2399,6 +2399,59 @@ static void liveview_service_raw_copy(VIDEO_LIVEVIEW *stream, HD_VIDEO_FRAME *fr
 	pthread_mutex_unlock(&g_raw_copy_lock);
 }
 
+/* Sample one in seven RAW attempts to cover both detail-filter phases.
+ * Record successful submissions only. No printing or blocking on the RAW
+ * thread; the menu copies the latest eight samples before formatting. */
+enum { RAW_PROFILE_SAMPLES = 8, RAW_PROFILE_STAGES = 6 };
+typedef struct {
+    UINT64 us[RAW_PROFILE_SAMPLES][RAW_PROFILE_STAGES];
+    unsigned count, next;
+} RAW_PROFILE;
+static RAW_PROFILE g_raw_profile;
+static pthread_mutex_t g_raw_profile_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static UINT64 raw_profile_us(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+    return (UINT64)ts.tv_sec * 1000000U + ts.tv_nsec / 1000U;
+}
+
+static void raw_profile_record(const UINT64 *times)
+{
+    if (!times[0]) return;
+    for (unsigned i = 0; i < RAW_PROFILE_STAGES; ++i)
+        if (times[i+1] < times[i]) return;
+    if (pthread_mutex_trylock(&g_raw_profile_lock) != 0) return;
+    RAW_PROFILE *p = &g_raw_profile;
+    for (unsigned i = 0; i < RAW_PROFILE_STAGES; ++i)
+        p->us[p->next][i] = times[i+1] - times[i];
+    p->next = (p->next + 1U) % RAW_PROFILE_SAMPLES;
+    if (p->count < RAW_PROFILE_SAMPLES) ++p->count;
+    pthread_mutex_unlock(&g_raw_profile_lock);
+}
+
+static void raw_profile_print(void)
+{
+    pthread_mutex_lock(&g_raw_profile_lock);
+    RAW_PROFILE p = g_raw_profile;
+    pthread_mutex_unlock(&g_raw_profile_lock);
+    if (!p.count) return;
+    static const char *const labels[] = {"pull", "correct", "display", "export", "drain", "submit"};
+    printf("RAW %u samples, mean/peak us:", p.count);
+    for (unsigned i = 0; i < RAW_PROFILE_STAGES; ++i) {
+        UINT64 sum = 0, peak = 0;
+        for (unsigned j = 0; j < p.count; ++j) {
+            UINT64 dt = p.us[j][i];
+            sum += dt;
+            if (dt > peak) peak = dt;
+        }
+        printf(" %s=%llu/%llu", labels[i], (unsigned long long)(sum/p.count),
+            (unsigned long long)peak);
+    }
+    printf("\n");
+}
+
 /* Returns whether this frame was submitted to VideoProc. */
 static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_frame)
 {
@@ -2419,7 +2472,12 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 	RAW_INPUT_SLOT *raw_slot;
 	unsigned correction_epoch;
 
+	static unsigned attempt; /* sole RAW producer */
+	const int sample = attempt++ % 7U == 0;
+	UINT64 times[RAW_PROFILE_STAGES+1];
+	if (sample) times[0] = raw_profile_us();
 	ret = liveview_cap_pull(p_stream0, &vcap_video_frame, 100);
+	if (sample) times[1] = raw_profile_us();
 	if (ret != HD_OK) {
 		if (ret != HD_ERR_UNDERRUN) {
 			printf("cap_pull error=%d !!\r\n\r\n", ret);
@@ -2545,7 +2603,13 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
             ffc_state.table_generation != p_stream0->raw_ffc_generation ||
             nuc_generation != p_stream0->raw_nuc_generation ||
             tdc_generation != p_stream0->raw_tdc_generation) {
-            agc_weighted_worker_reset(p_stream0->agc_weighted_worker);
+            /* A new FFC table changes the RAW domain. Skip preview until
+             * the first matching curve arrives, just as at startup. */
+            if (ffc_state.table_generation != p_stream0->raw_ffc_generation ||
+                ((tag ^ p_stream0->raw_correction_tag) & 4U))
+                agc_lut_worker_clear(p_stream0->agc_weighted_worker);
+            else
+                agc_weighted_worker_reset(p_stream0->agc_weighted_worker);
             p_stream0->raw_history_generation = generation;
             p_stream0->raw_correction_tag = tag;
             p_stream0->raw_ffc_generation = ffc_state.table_generation;
@@ -2570,6 +2634,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 		if (ret != HD_OK) return 0;
 	}
 
+	if (sample) times[2] = raw_profile_us();
 	if (agc_enabled) {
 		if (weighted_enabled) {
 			agc_weighted_get_params(&weighted_params);
@@ -2624,6 +2689,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 		raw_cpu_output_frame(&mul16_video_frame, current_frame, raw_slot->blk, raw_slot->pa);
 	}
 	current_frame = &mul16_video_frame;
+	if (sample) times[3] = raw_profile_us();
 
 	/* A request arriving after the source return or before AGC output is
 	 * available waits for the next eligible frame. Never snapshot a BPR bypass frame. */
@@ -2645,6 +2711,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 	if (raw_capture_ready && liveview_cap_release(p_stream0) != HD_OK)
 		return 0;
 
+	if (sample) times[4] = raw_profile_us();
 	/* N+1 is fully prepared in the other slot while N was in RAWALL. */
 	pthread_mutex_lock(&g_manual_calibration_lock);
 	if (correction_epoch != __atomic_load_n(&g_correction_calibration_generation, __ATOMIC_RELAXED) ||
@@ -2652,6 +2719,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 		pthread_mutex_unlock(&g_manual_calibration_lock);
 		return 0;
 	}
+	if (sample) times[5] = raw_profile_us();
 	if (agc_enabled) {
 		ret = liveview_program_weighted_tone(p_stream0, agc_lut);
 		if (ret != HD_OK) {
@@ -2677,6 +2745,10 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 		return 0;
 	}
 
+	if (sample) {
+		times[6] = raw_profile_us();
+		raw_profile_record(times);
+	}
 	return 1;
 
 release_vcap_frame:
@@ -3028,19 +3100,25 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 		liveview_on_manual_calibration_state);
 	bpr_bind_calibration_state_callback(
 		liveview_on_manual_calibration_state);
-	nuc_init_table();
+	fprintf(stderr, "[BOOT-D2] NUC init begin\n");
+	int nuc_status = nuc_init_table();
+	fprintf(stderr, "[BOOT-D2] NUC returned %d; FFC bind begin\n", nuc_status);
 	ffc_bind_runtime(stream[0].thermal_ffc_b_plus_va,
 					 stream[0].thermal_ffc_b_minus_va,
 			 VDO_RAW_BUFSIZE(RAW_SIZE_W, RAW_SIZE_H, CAP_OUT_FMT));
-	ffc_init_table();
-	// init TDC memory
+	fprintf(stderr, "[BOOT-D2] FFC bind returned; FFC init begin\n");
+	int ffc_status = ffc_init_table();
+	fprintf(stderr, "[BOOT-D2] FFC init returned %d; TDC init begin\n", ffc_status);
 	ret = init_thermal_TDC_mem();
+	fprintf(stderr, "[BOOT-D2] TDC init returned %d\n", (int)ret);
 	if (ret != HD_OK) {
 		printf("init thermal mem failed\n");
 		goto exit;
 	}
 
+	fprintf(stderr, "[BOOT-D2] APP config begin\n");
 	ret = app_config_load();
+	fprintf(stderr, "[BOOT-D2] APP config returned %d\n", (int)ret);
 	if (ret != 0) {
 		printf("apply CFG settings failed; check the messages above\n");
 	}
@@ -3160,6 +3238,9 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 	}
 	ctx->proc_thread_created = 1;
 
+	pthread_mutex_lock(&g_raw_profile_lock);
+	memset(&g_raw_profile, 0, sizeof(g_raw_profile));
+	pthread_mutex_unlock(&g_raw_profile_lock);
 	liveview_set_ffc_test_worker_active(1);
 	ret = pthread_create(&stream[0].cap_thread_id, NULL, raw_pipeline_thread, &stream[0]);
 	if (ret != 0) {
@@ -4187,6 +4268,7 @@ int liveview_menu_run(void)
 			       liveview_get_result(),
 			       liveview_get_shutter_fault() ? "yes" : "no", g_fps,
 			       g_startup_skip_frames);
+			raw_profile_print();
 			break;
 
 		case 2:

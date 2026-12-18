@@ -309,6 +309,9 @@ static int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char
             if (cfg_weighted_tenths(value, 2550, &params.adaptive_min_tenths)) return -1;
         } else if (!strcmp(key, "agc_weighted_adaptive_gain_max")) {
             if (cfg_weighted_tenths(value, 2550, &params.adaptive_max_tenths)) return -1;
+        } else if (!strcmp(key, "agc_weighted_adaptive_gain_target_span")) {
+            if (cfg_parse_long(value, &int_value) || int_value < 1 || int_value > 255) return -1;
+            params.adaptive_target_span = (uint32_t)int_value;
         } else return 1;
         config->weighted = params;
         return 0;
@@ -563,6 +566,9 @@ static int app_config_get_int_impl(const char *key, int *value)
     if (!strcmp(key, "agc_weighted_adaptive_gain_enable")) {
         *value = (int)g_app_config.weighted.adaptive_gain_enable; return 0;
     }
+    if (!strcmp(key, "agc_weighted_adaptive_gain_target_span")) {
+        *value = (int)g_app_config.weighted.adaptive_target_span; return 0;
+    }
     if (strcmp(key, "fps") == 0) {
 		*value = (int)g_app_config.fps;
 	} else if (strcmp(key, "liveview_mirror") == 0) {
@@ -790,9 +796,9 @@ static int app_config_show_file(void)
     printf("Clip=%.1f, Gain High=%.1f, Low=%.1f, High Span=%u DN\n",
         view.weighted.clip_tenths / 10.0, view.weighted.gain_limit_tenths / 10.0,
         view.weighted.gain_limit_low_tenths / 10.0, view.weighted.gain_limit_high_span_dn);
-    printf("Hot Memory=%u, Adaptive Gain=%u, Min=%.1f, Max=%.1f, LUT Redistribution=on when Adaptive\n",
+    printf("Hot Memory=%u, Adaptive Gain=%u, Min=%.1f, Max=%.1f, Target=%u Gray, LUT Redistribution=on when Adaptive\n",
         view.weighted.hot_memory_enable, view.weighted.adaptive_gain_enable, view.weighted.adaptive_min_tenths / 10.0,
-        view.weighted.adaptive_max_tenths / 10.0);
+        view.weighted.adaptive_max_tenths / 10.0, view.weighted.adaptive_target_span);
 	return 0;
 }
 
@@ -1194,7 +1200,8 @@ static int app_config_weighted_menu_run(void)
     static const char *keys[] = {"agc_weighted_enable", "agc_weighted_clip_limit",
         "agc_weighted_gain_limit", "agc_weighted_gain_limit_low", "agc_weighted_gain_limit_high_span_dn",
         "agc_weighted_adaptive_gain_enable", "agc_weighted_adaptive_gain_min",
-        "agc_weighted_adaptive_gain_max", "agc_weighted_hot_memory_enable"};
+        "agc_weighted_adaptive_gain_max", "agc_weighted_hot_memory_enable",
+        "agc_weighted_adaptive_gain_target_span"};
     int option, ret = 0;
     for (;;) {
         APP_CONFIG_VALUES view=cfg_snapshot();
@@ -1213,7 +1220,8 @@ static int app_config_weighted_menu_run(void)
         printf("7. Adaptive Gain Min (0..255 Gray/DN): %.1f\n", view.weighted.adaptive_min_tenths / 10.0);
         printf("8. Adaptive Gain Max (0..255 Gray/DN): %.1f\n", view.weighted.adaptive_max_tenths / 10.0);
         printf("9. Hot Memory (0=off, 1=on): %u\n", view.weighted.hot_memory_enable);
-        printf("0. Back\nFixed: 4096 bins (1 RAW12 DN/bin), histogram redistribution on; LUT Smooth previous=90%%.\n");
+        printf("10. Adaptive Gain Target Span (1..255 Gray): %u\n", view.weighted.adaptive_target_span);
+        printf("0. Back\nFixed: 4096 bins (1 RAW12 DN/bin), histogram redistribution on; automatic brightness stabilization.\n");
         option = menu_read_option();
         if (option == 0 || option == -1) return ret;
         if (option == MENU_OPTION_REFRESH) continue;
@@ -1429,6 +1437,7 @@ static int app_config_save_impl(void)
     fprintf(fp, "agc_weighted_adaptive_gain_enable=%u\n", g_app_config.weighted.adaptive_gain_enable);
     fprintf(fp, "agc_weighted_adaptive_gain_min=%.1f\n", g_app_config.weighted.adaptive_min_tenths / 10.0);
     fprintf(fp, "agc_weighted_adaptive_gain_max=%.1f\n", g_app_config.weighted.adaptive_max_tenths / 10.0);
+    fprintf(fp, "agc_weighted_adaptive_gain_target_span=%u\n", g_app_config.weighted.adaptive_target_span);
 	if (ferror(fp)) {
 		printf("write config temp (%s) fail\n", APP_CONFIG_TEMP_PATH);
 		goto save_fail;
@@ -1584,6 +1593,7 @@ static const APP_CONFIG_SETTING config_settings[] = {
     {"agc_weighted_adaptive_gain_enable","Weighted","frame",0,1,1},
     {"agc_weighted_adaptive_gain_min","Weighted","frame",0,255,0.1},
     {"agc_weighted_adaptive_gain_max","Weighted","frame",0,255,0.1},
+    {"agc_weighted_adaptive_gain_target_span","Weighted","frame",1,255,1},
 };
 size_t app_config_setting_count(void) { return sizeof(config_settings)/sizeof(config_settings[0]); }
 const APP_CONFIG_SETTING *app_config_setting(size_t index)

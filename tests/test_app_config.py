@@ -310,7 +310,7 @@ int main(void) {
     assert(app_config_load()==0);
     assert(!memcmp(&old_histogram,&g_app_config.histogram_p1_p99,sizeof(old_histogram)));
     char value_text[48];
-    assert(app_config_setting_count()==31);
+    assert(app_config_setting_count()==32);
     const APP_CONFIG_SETTING *fps_setting=NULL;
     unsigned required_settings=0;
     for (size_t i=0; i<app_config_setting_count(); ++i) {
@@ -343,7 +343,14 @@ int main(void) {
     assert(app_config_set_remote("agc_weighted_lut_redistribution_enable","0")<0);
     assert(app_config_get_text("agc_weighted_lut_redistribution_enable",value_text,sizeof(value_text))<0);
     assert(g_app_config.weighted.adaptive_gain_enable==1);
-    assert(g_app_config.weighted.adaptive_min_tenths==14 && g_app_config.weighted.adaptive_max_tenths==50);
+    assert(g_app_config.weighted.adaptive_min_tenths==20 && g_app_config.weighted.adaptive_max_tenths==80);
+    assert(g_app_config.weighted.adaptive_target_span==160);
+    assert(app_config_set_remote("agc_weighted_adaptive_gain_target_span","0")<0);
+    assert(app_config_set_remote("agc_weighted_adaptive_gain_target_span","256")<0);
+    assert(app_config_set_remote("agc_weighted_adaptive_gain_target_span","1.5")<0);
+    assert(app_config_set_remote("agc_weighted_adaptive_gain_target_span","140")==0);
+    assert(app_config_get_text("agc_weighted_adaptive_gain_target_span",value_text,sizeof(value_text))==0);
+    assert(!strcmp(value_text,"140"));
     assert(app_config_set_remote("agc_weighted_linear_blend_percent","20")<0);
     assert(app_config_set_remote("agc_weighted_histogram_power","0.75")<0);
     assert(g_app_config.weighted.hot_memory_enable==1);
@@ -369,6 +376,7 @@ int main(void) {
     AGC_WEIGHTED_PARAMS live_weighted;
     agc_weighted_get_params(&live_weighted);
     assert(!live_weighted.adaptive_gain_enable);
+    assert(live_weighted.adaptive_target_span==150);
     assert(live_weighted.adaptive_min_tenths==17 && live_weighted.adaptive_max_tenths==61);
     assert(app_config_get_text("agc_weighted_lut_apply_mode",value_text,sizeof(value_text))<0);
     assert(app_config_get_text("agc_histogram_p1_p99_lut_apply_mode",value_text,sizeof(value_text))<0);
@@ -385,6 +393,7 @@ int main(void) {
     fprintf(fp,"agc_weighted_band_low_percentile=99\n");
     fprintf(fp,"agc_weighted_fast_optimize_enable=1\nagc_weighted_fast_optimize_strength_percent=100\n");
     fprintf(fp,"agc_weighted_adaptive_gain_min=6.5\nagc_weighted_adaptive_gain_max=7.0\n");
+    fprintf(fp,"agc_weighted_adaptive_gain_target_span=175\n");
     fprintf(fp,"agc_weighted_adaptive_gain_enable=1\nagc_weighted_lut_redistribution_enable=0\n");
     fprintf(fp,"agc_weighted_cdf_mode=1\n");
     fprintf(fp,"agc_weighted_clip_limit=2.5\nagc_weighted_hot_memory_enable=0\nagc_weighted_histogram_power=0.65\nagc_weighted_linear_blend_percent=35\n");
@@ -403,6 +412,7 @@ int main(void) {
     assert(!strstr(old_file,"lut_apply_mode"));
     assert(strstr(old_file,"agc_weighted_adaptive_gain_min=6.5"));
     assert(strstr(old_file,"agc_weighted_adaptive_gain_max=7.0"));
+    assert(strstr(old_file,"agc_weighted_adaptive_gain_target_span=175"));
     assert(strstr(old_file,"agc_weighted_hot_memory_enable=0"));
     assert(!strstr(old_file,"agc_weighted_histogram_power="));
     assert(!strstr(old_file,"agc_weighted_linear_blend_percent="));
@@ -472,7 +482,7 @@ int main(void) {
     assert(g_app_config.fps==30 && host_fps==30);
     puts("PASS: application CFG migrates once, remote SET replaces values, and restart prefers new path");
     puts("PASS: whole-file CFG upload, byte-exact backup, protection until restart and normal CFG loading");
-    puts("PASS: 31 persistent Virtual COM settings, retired keys ignored on load and omitted on save");
+    puts("PASS: 32 persistent Virtual COM settings, retired keys ignored on load and omitted on save");
     puts("PASS: legacy sensor_fps loads safely, is omitted on save and is unavailable for GET or SET");
     puts("PASS: startup FFC deferred, interval/wait/FFC immediate and Histogram cross-field bounds");
     puts("PASS: previous RAW filter keys ignored, Histogram smoothing preserved across save and reload");
@@ -523,7 +533,7 @@ def main():
                         str(ROOT / "Enhancement/AGC/agc_mode.c"), "-pthread", "-lm", "-o", str(exe)],
                        env=env, check=True)
         # Reject 61 and 45 before selecting 60.
-        subprocess.run([str(exe)], input=b"1\n61\n0\n1\n45\n0\n1\n60\n0\n6\n0\n7\n1.5\n8\n4.8\n9\n1\n0\n", env=env, check=True)
+        subprocess.run([str(exe)], input=b"1\n61\n0\n1\n45\n0\n1\n60\n0\n6\n0\n7\n1.5\n8\n4.8\n9\n1\n10\n150\n0\n", env=env, check=True)
 
 
 if __name__ == "__main__":

@@ -15,9 +15,18 @@ typedef struct {
     uint32_t adaptive_gain_enable;
     uint32_t adaptive_min_tenths, adaptive_max_tenths;
     uint32_t hot_memory_enable;
+    uint32_t adaptive_target_span; /* 1..255 Gray ceiling for the detail-adjusted target */
 } AGC_WEIGHTED_PARAMS;
-#define AGC_WEIGHTED_DEFAULT_PARAMS {20,10,0,0,1,14,50,1}
+#define AGC_WEIGHTED_DEFAULT_PARAMS {20,10,0,0,1,20,80,1,160}
 typedef struct {
+    unsigned first, last, quartiles[3], anchors[2], warm[3]; /* P85, P90, P97 */
+    unsigned adaptive[4]; /* guarded P1, lower median, band means at P99 and P99.9 */
+} AGC_WEIGHTED_STATS;
+typedef struct {
+    AGC_WEIGHTED_STATS stats, hot_stats;
+    unsigned stats_valid, scene_changed, lower_dn, upper_dn[2], warm_q8[3];
+    uint32_t boost_q8; /* previous total extra output, RAW12 Q8 */
+    unsigned detail_q8, detail_age; /* 0 invalid, 1 measured, 2 reused */
     /* Reference is always learned from a real frame. Effective counts
      * keep the same population as the native histogram. */
     uint32_t hot_reference[AGC_WEIGHTED_BINS];
@@ -27,12 +36,15 @@ typedef struct {
     uint32_t histogram[AGC_WEIGHTED_BINS];
     uint32_t scratch[AGC_WEIGHTED_BINS];
     uint16_t lut[AGC_WEIGHTED_BINS];
-    uint32_t previous_lut_q8[AGC_WEIGHTED_BINS];
     AGC_WEIGHTED_PARAMS last_params;
     uint32_t last_width,last_height;
-    int temporal_valid;
     uint32_t tone_slope_limit_q8;
-    int adaptive_caps_valid; /* scratch[i] holds the Q8 cap from i-1 to i */
+    struct {
+        unsigned low, median, high;
+        uint32_t cold_q8, warm_q8;
+    } split; /* Only active for a long cold tail. */
+    unsigned boost_first, boost_last; /* scratch holds final Q8 caps in this range */
+    int adaptive_caps_valid; /* enforce integer ISP node budgets */
 } AGC_WEIGHTED_WORKSPACE;
 typedef struct AGC_WEIGHTED_WORKER AGC_WEIGHTED_WORKER;
 typedef struct {
@@ -81,6 +93,10 @@ int agc_weighted_prepare_tone_u12(const uint16_t *input, size_t input_stride,
     uint16_t *output, uint32_t width, uint32_t height, const AGC_WEIGHTED_TONE *tone);
 
 AGC_WEIGHTED_WORKER *agc_weighted_worker_start(uint32_t width, uint32_t height);
+/* RAW thread only. Advance display NR exactly once when the job-copy pass
+ * did not already pack this frame. Never use the result for RAW export. */
+int agc_lut_pack_preview(AGC_WEIGHTED_WORKER *worker, const uint16_t *input,
+    size_t stride, uint16_t *output, const AGC_WEIGHTED_TONE *tone);
 /* Stop and join the calculator after the RAW caller has exited. */
 void agc_weighted_worker_stop(AGC_WEIGHTED_WORKER *worker);
 /* The RAW thread owns reset/update and the returned LUT. Reset starts a new
@@ -92,9 +108,11 @@ void agc_lut_worker_clear(AGC_WEIGHTED_WORKER *worker);
  * the latest completed LUT. A NULL LUT means the first usable job is pending.
  * The returned LUT remains usable until the next call on the RAW thread.
  * Supply one set of AGC parameters. An optional ISP
- * preview can be filled in the same pass as a new job's input copy. Its packed
- * buffer must be separate from the input, and ready is false when separate
- * apply is needed. */
+ * preview can be filled in the same pass as a new job's input copy.
+ * With display history, Weighted uses rounded, denoised RAW12 before
+ * normalization. Histogram and calls without preview use raw input.
+ * Keep the packed preview separate from input. If ready is false and a
+ * LUT is available, the caller must pack the preview. */
 int agc_lut_worker_update_frame(AGC_WEIGHTED_WORKER *worker, const uint16_t *input,
     size_t stride, const AGC_WEIGHTED_PARAMS *params, const AGC_HISTOGRAM_P1_P99_PARAMS *histogram_params,
     const AGC_WEIGHTED_LUT **lut, AGC_ISP_PREVIEW *preview);

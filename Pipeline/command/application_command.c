@@ -35,6 +35,7 @@ const VCOM_APP_SETTING vcom_app_settings[] = {
     {"weighted_mapping", "adaptive_gain_enable", "agc_weighted_adaptive_gain_enable"},
     {"weighted_mapping", "adaptive_gain_min", "agc_weighted_adaptive_gain_min"},
     {"weighted_mapping", "adaptive_gain_max", "agc_weighted_adaptive_gain_max"},
+    {"weighted_mapping", "adaptive_gain_target_span", "agc_weighted_adaptive_gain_target_span"},
     {"percentile_linear", "enable", "agc_histogram_p1_p99_enable"},
     {"percentile_linear", "percentile_low", "agc_histogram_p1_p99_percentile_low"},
     {"percentile_linear", "percentile_high", "agc_histogram_p1_p99_percentile_high"},
