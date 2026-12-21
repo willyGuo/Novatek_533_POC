@@ -227,6 +227,34 @@ static void test_tone_preview(AGC_MODE mode)
     }
     assert(rawall[0] == (100*16 + 9)*2);
     assert(input[0] == 201 && input[1] == 4096 && rawall[2] == 0x7654);
+
+    /* Switching NUC on invalidates the native-DN curve and history. Only
+     * the histogram copy rounds. The source is never lent as a u12 frame. */
+    w->job_state = AGC_LUT_IDLE;
+    preview.input_q3 = 1;
+    input[0] = 8 * 200 + 3;
+    input[1] = 65535;
+    assert(UPDATE() == 0 && !lut && !preview.borrowed && !preview.ready);
+    assert(!w->display_valid && w->input[0] == 200 && w->input[1] == 4095);
+    w->job_state = AGC_LUT_TONE_READY;
+    published = &w->results[w->active_slot ^ 1U];
+    published->tone.input_offset_dn = 100;
+    published->tone.input_gain_shift = 2;
+    assert(!UPDATE() && lut == published && preview.ready && !preview.borrowed);
+    assert(rawall[0] == (100 * 16 + 6) * 4 && rawall[1] == 65520);
+    assert(w->input[0] == 200 && w->input[1] == 4095);
+    assert(!agc_lut_pack_preview(w, input, sizeof(input), rawall, &lut->tone));
+    assert(rawall[0] == (100 * 16 + 6) * 4);
+    published->points[200] = 400;
+    published->points[201] = 480;
+    published->points[4095] = 4095;
+    assert(!agc_weighted_apply_lut_q3(input, sizeof(input), rawall, sizeof(rawall),
+                                      2, 1, published->points));
+    assert(rawall[0] == 430 && rawall[1] == 4095 && rawall[2] == 0x7654);
+    w->job_state = AGC_LUT_IDLE;
+    preview.input_q3 = 0;
+    input[0] = 200;
+    assert(!UPDATE() && !lut && !w->display_valid && preview.borrowed);
     pthread_cond_destroy(&w->ready);
     pthread_mutex_destroy(&w->lock);
     free(w);

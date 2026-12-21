@@ -283,8 +283,17 @@ static void test_shading_upload(void)
     remove(stage);
     assert(ffc_shading_is_ready() && g_shading_correction[0] == -15);
 
-    /* A valid table may use the other TDC mode; loading leaves the switch alone. */
+    /* The old integer-DN profile must not load into a Q3 session. */
     bin[FFC_SHADING_FILE_BYTES - 1] ^= 1;
+    assert(bin[8] == 3);
+    bin[8] = 2;
+    upload = config_file_stage(FFC_SHADING_PATH, stage, sizeof(stage));
+    assert(upload && fwrite(bin, 1, FFC_SHADING_FILE_BYTES, upload) == FFC_SHADING_FILE_BYTES);
+    assert(fclose(upload) == 0);
+    assert(!strcmp(ffc_install_shading_file(stage), "FFC_SHADING_FORMAT_REJECTED"));
+    remove(stage);
+    bin[8] = 3;
+    /* A valid table may use the other TDC mode; loading leaves the switch alone. */
     bin[24] ^= 1;
     bin[28] ^= 1;
     upload = config_file_stage(FFC_SHADING_PATH, stage, sizeof(stage));

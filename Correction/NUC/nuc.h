@@ -5,6 +5,8 @@
 #include "nuc_files.h"
 
 #define NUC_GAIN_SHIFT 7		// MAX: 7
+#define NUC_OUTPUT_FRAC_BITS 3U
+#define NUC_PRODUCT_SHIFT (NUC_GAIN_SHIFT - NUC_OUTPUT_FRAC_BITS)
 #define NUC_GAIN_ONE (1U << NUC_GAIN_SHIFT)
 
 typedef int (*NUC_CAPTURE_RAW_CB)(UINTPTR dst_va, UINT32 size);

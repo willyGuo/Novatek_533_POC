@@ -117,7 +117,7 @@ static UINT32 ffc_shading_checksum(const INT16 *table)
 }
 
 /* Header and payload are native little-endian on the supported target. */
-static const UINT32 ffc_shading_header[] = {0x53434646U, 1U, 0x5330002U,
+static const UINT32 ffc_shading_header[] = {0x53434646U, 1U, 0x5330003U,
     FFC_SHADING_WIDTH, FFC_SHADING_HEIGHT, NUC_GAIN_SHIFT};
 
 /* Serialized by g_shading_lock on bind. A timed-out reader owns only its

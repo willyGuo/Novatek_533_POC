@@ -67,7 +67,7 @@ static int host_mkdir(const char *p, int mode) { (void)mode; return _mkdir(p); }
 #endif
 static int fail_install;
 static int host_rename(const char *a, const char *b) {
-    if (fail_install && strstr(a, "B.bin.new")) {
+    if (fail_install && strstr(a, "B_x8.bin.new")) {
         fail_install = 0; errno = EIO; return -1;
     }
 #ifdef _WIN32
@@ -124,7 +124,7 @@ static void test_nuc_gfx(void)
         const VENDOR_GFX_GRPH_TRIGGER_PARAM *setup = &gfx_requests[0];
         assert(setup->command == VENDOR_GFX_GRPH_CMD_MULTIPLY_DIV);
         assert(setup->format == VENDOR_GFX_GRPH_FORMAT_8BITS);
-        assert(setup->property[0].en && setup->property[0].data.property == NUC_GAIN_SHIFT);
+        assert(setup->property[0].en && setup->property[0].data.property == 4);
         assert(setup->images[0].width == 640 && setup->images[0].height == 1);
         for (unsigned i = 1; i < 4; ++i) {
             assert(gfx_requests[i].format == VENDOR_GFX_GRPH_FORMAT_16BITS);
@@ -223,7 +223,7 @@ int main(void) {
     assert(nuc_calibration_frame_sent(1) == 0);
     assert(nuc_calibration_finish_point(1) == NULL);
     assert(nuc_calibration_phase() == NUC_WAIT_PAIR);
-    assert(!nuc_table_is_loaded() && access(NUC_DIR "/K.bin", F_OK) != 0);
+    assert(!nuc_table_is_loaded() && access(NUC_DIR "/K_q7.bin", F_OK) != 0);
     for (UINT32 i = 0; i < count; ++i) {
         pair[i] = 128;
         pair[count + i] = (UINT16)(i & 1 ? -10 : 10);
@@ -233,12 +233,12 @@ int main(void) {
     fail_cache_after = 2;
     assert(!strcmp(nuc_install_table_pair("pair.bin", 1), "NUC_CACHE_SYNC_FAILED"));
     assert(!nuc_table_is_loaded() && !nuc_is_enabled() && nuc_correction_generation() == generation);
-    assert(access(NUC_DIR "/K.bin", F_OK) != 0 && access(NUC_DIR "/B.bin", F_OK) != 0);
+    assert(access(NUC_DIR "/K_q7.bin", F_OK) != 0 && access(NUC_DIR "/B_x8.bin", F_OK) != 0);
     assert(nuc_calibration_phase() == NUC_WAIT_PAIR && state_balance == 1);
     assert(nuc_install_table_pair("pair.bin", 1) == NULL);
     assert(!nuc_calibration_phase() && !state_balance && bpr_on && nuc_is_enabled());
-    assert(nuc_read_file_to_mem(NUC_DIR "/K.bin", saved_k, bytes) == 0);
-    assert(nuc_read_file_to_mem(NUC_DIR "/B.bin", saved_b, bytes) == 0);
+    assert(nuc_read_file_to_mem(NUC_DIR "/K_q7.bin", saved_k, bytes) == 0);
+    assert(nuc_read_file_to_mem(NUC_DIR "/B_x8.bin", saved_b, bytes) == 0);
     for (UINT32 i = 0; i < count; i++) {
         assert(saved_k[i] == 128);
         assert((INT16)saved_b[i] == (i & 1 ? -10 : 10));
@@ -262,8 +262,8 @@ int main(void) {
     fail_capture = 1;
     assert(!strcmp(nuc_calibration_capture(1, raw), "NUC_HIGH_CAPTURE_FAILED"));
     assert(!nuc_calibration_phase() && !state_balance && !bpr_on && nuc_is_enabled());
-    assert(nuc_read_file_to_mem(NUC_DIR "/K.bin", k, bytes) == 0 && !memcmp(k, saved_k, bytes));
-    assert(nuc_read_file_to_mem(NUC_DIR "/B.bin", b, bytes) == 0 && !memcmp(b, saved_b, bytes));
+    assert(nuc_read_file_to_mem(NUC_DIR "/K_q7.bin", k, bytes) == 0 && !memcmp(k, saved_k, bytes));
+    assert(nuc_read_file_to_mem(NUC_DIR "/B_x8.bin", b, bytes) == 0 && !memcmp(b, saved_b, bytes));
     puts("PASS: unchanged RAW per request, BPR prerequisite, acknowledged capture, and host pair application");
 
     /* A partial file-pair installation rolls back both original files. */
@@ -271,31 +271,31 @@ int main(void) {
     assert(nuc_stage_tables(k, saved_b) == 0);
     fail_install = 1;
     assert(nuc_commit_staged_tables() != 0);
-    assert(nuc_read_file_to_mem(NUC_DIR "/K.bin", k, bytes) == 0);
+    assert(nuc_read_file_to_mem(NUC_DIR "/K_q7.bin", k, bytes) == 0);
     assert(!memcmp(k, saved_k, bytes));
-    assert(nuc_read_file_to_mem(NUC_DIR "/B.bin", b, bytes) == 0);
+    assert(nuc_read_file_to_mem(NUC_DIR "/B_x8.bin", b, bytes) == 0);
     assert(!memcmp(b, saved_b, bytes));
 
     /* Startup recovers an interrupted replacement using both backups. */
-    assert(rename(NUC_DIR "/K.bin", NUC_DIR "/K.bin.bak") == 0);
-    assert(rename(NUC_DIR "/B.bin", NUC_DIR "/B.bin.bak") == 0);
-    assert(nuc_write_mem_to_file(NUC_DIR "/K.bin", saved_k, bytes) == 0);
-    assert(nuc_write_mem_to_file(NUC_DIR "/B.bin.new", saved_b, bytes) == 0);
+    assert(rename(NUC_DIR "/K_q7.bin", NUC_DIR "/K_q7.bin.bak") == 0);
+    assert(rename(NUC_DIR "/B_x8.bin", NUC_DIR "/B_x8.bin.bak") == 0);
+    assert(nuc_write_mem_to_file(NUC_DIR "/K_q7.bin", saved_k, bytes) == 0);
+    assert(nuc_write_mem_to_file(NUC_DIR "/B_x8.bin.new", saved_b, bytes) == 0);
     assert(nuc_reload_table() == 0);
-    assert(access(NUC_DIR "/K.bin.bak", F_OK) != 0);
-    assert(access(NUC_DIR "/B.bin.new", F_OK) != 0);
+    assert(access(NUC_DIR "/K_q7.bin.bak", F_OK) != 0);
+    assert(access(NUC_DIR "/B_x8.bin.new", F_OK) != 0);
 
     /* Invalid gain/truncated B must not partially overwrite runtime buffers. */
     saved_k[0] = 256;
-    assert(nuc_write_mem_to_file(NUC_DIR "/K.bin", saved_k, bytes) == 0);
+    assert(nuc_write_mem_to_file(NUC_DIR "/K_q7.bin", saved_k, bytes) == 0);
     memset(plus, 0x55, bytes);
     assert(nuc_reload_table() != 0 && plus[0] == 0x5555);
     saved_k[0] = 128;
-    assert(nuc_write_mem_to_file(NUC_DIR "/K.bin", saved_k, bytes) == 0);
-    assert(nuc_write_mem_to_file(NUC_DIR "/B.bin", saved_b, 2) == 0);
+    assert(nuc_write_mem_to_file(NUC_DIR "/K_q7.bin", saved_k, bytes) == 0);
+    assert(nuc_write_mem_to_file(NUC_DIR "/B_x8.bin", saved_b, 2) == 0);
     assert(nuc_reload_table() != 0 && plus[0] == 0x5555);
 
-    assert(nuc_write_mem_to_file(NUC_DIR "/B.bin", saved_b, bytes) == 0);
+    assert(nuc_write_mem_to_file(NUC_DIR "/B_x8.bin", saved_b, bytes) == 0);
     assert(nuc_reload_table() == 0);
     for (UINT32 i = 0; i < count; ++i) {
         pair[i] = 129;
@@ -310,8 +310,8 @@ int main(void) {
     assert(nuc_write_mem_to_file("pair.bin", pair, 2U * bytes) == 0);
     fail_install = 1;
     assert(!strcmp(nuc_install_table_pair("pair.bin", 0), "NUC_SAVE_FAILED"));
-    assert(nuc_read_file_to_mem(NUC_DIR "/K.bin", k, bytes) == 0 && !memcmp(k, saved_k, bytes));
-    assert(nuc_read_file_to_mem(NUC_DIR "/B.bin", b, bytes) == 0 && !memcmp(b, saved_b, bytes));
+    assert(nuc_read_file_to_mem(NUC_DIR "/K_q7.bin", k, bytes) == 0 && !memcmp(k, saved_k, bytes));
+    assert(nuc_read_file_to_mem(NUC_DIR "/B_x8.bin", b, bytes) == 0 && !memcmp(b, saved_b, bytes));
     assert(nuc_reload_table() == 0);
     assert(nuc_install_table_pair("pair.bin", 0) == NULL);
     assert(((UINT8 *)k)[0] == 128 && plus[0] == 10 && minus[0] == 0);

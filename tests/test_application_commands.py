@@ -213,7 +213,7 @@ int main(int argc,char **argv)
     rx("@139 EXEC nuc FINISH HIGH\r\n");wait_reply(139,"\"nuc_phase\":3");
     unsigned char *pair=calloc(2,NUC_TABLE_BYTES);assert(pair);
     for (size_t i=0;i<NUC_TABLE_BYTES;i+=2) pair[i]=128;
-    upload_table("nuc_kb",pair,2U*NUC_TABLE_BYTES,NUC_DIR,"nuc_kb_upload","loaded");
+    upload_table("nuc_kb_x8",pair,2U*NUC_TABLE_BYTES,NUC_DIR,"nuc_kb_upload","loaded");
     free(pair);assert(nuc_applies==1 && nuc_phase==0);
     rx("@140 EXEC nuc START\r\n");wait_reply(140,"\"nuc_phase\":1");
     rx("@141 EXEC nuc CANCEL\r\n");wait_reply(141,"\"nuc_phase\":0");
@@ -225,7 +225,7 @@ int main(int argc,char **argv)
     pthread_mutex_lock(&lock);
     while(ffc_raw_event!=146) assert(!pthread_cond_timedwait(&cond,&lock,&ffc_until));
     assert(ends==before_raw+8);pthread_mutex_unlock(&lock);
-    rx("@147 FILE BEGIN nuc_kb 1228800 1\r\n");wait_reply(147,"upload_id");
+    rx("@147 FILE BEGIN nuc_kb_x8 1228800 1\r\n");wait_reply(147,"upload_id");
     unsigned upload_token;
     assert(sscanf(strstr(reply,"\"upload_id\":"),"\"upload_id\":%u",&upload_token)==1);
     int lens_before=lens_reads;

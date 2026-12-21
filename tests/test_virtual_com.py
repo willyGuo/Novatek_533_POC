@@ -359,7 +359,7 @@ static void upload_dpc(void)
     assert(!memcmp(saved,table,sizeof(table)));fclose(file);
 }
 static int send_raw(uint32_t epoch)
-{return virtual_com_raw(100,1,epoch,"snapshot","corrected","snapshot_0001_corrected_raw16_640x480.raw",1,123456,raw,sizeof(raw),640,480,0);}
+{return virtual_com_raw(100,1,epoch,"snapshot","corrected","snapshot_0001_corrected_x8_raw16_640x480.raw",1,123456,raw,sizeof(raw),640,480,0);}
 static void *raw_thread(void *unused) {(void)unused;assert(send_raw(virtual_com_session())<0);return NULL;}
 int main(int argc,char **argv)
 {
@@ -375,7 +375,7 @@ int main(int argc,char **argv)
     rx("@1 GET system status\r\n");wait_reply(1,"HELLO_REQUIRED");
     rx("@2 HEL");rx("LO\r");rx("\n");wait_reply(2,"\"protocol\":1");assert(virtual_com_ready());
     assert(strstr(reply,"\"table_targets\":{\"dpc\":"));
-    assert(strstr(reply,"\"nuc_kb\":"));
+    assert(strstr(reply,"\"nuc_kb_x8\":"));
     assert(strstr(reply,"\"file_download\":true"));
     assert(strstr(reply,"\"record_crc_retry\":true"));
     assert(strstr(reply,"\"snapshot_crc_retry\":true"));
@@ -429,7 +429,7 @@ int main(int argc,char **argv)
     rx("@42 EXEC nuc CAPTURE HIGH\r\n");wait_reply(42,"NUC_WRONG_PHASE");
     rx("@43 EXEC raw SNAPSHOT all\r\n");wait_reply(43,"NUC_BUSY");
     rx("@44 GET system status\r\n");wait_reply(44,"\"nuc_phase\":1");
-    rx("@57 FILE BEGIN nuc_kb 1228800 0\r\n");wait_reply(57,"NUC_WRONG_PHASE");
+    rx("@57 FILE BEGIN nuc_kb_x8 1228800 0\r\n");wait_reply(57,"NUC_WRONG_PHASE");
     rx("@58 FILE GET app_cfg\r\n");wait_reply(58,"NUC_BUSY");
     rx("@59 EXEC nuc FINISH LOW\r\n");wait_reply(59,"NUC_WRONG_PHASE");
     rx("@45 EXEC nuc CAPTURE LOW\r\n");wait_reply(45,"\"nuc_phase\":1");
@@ -438,7 +438,7 @@ int main(int argc,char **argv)
     rx("@46 EXEC nuc CAPTURE HIGH\r\n");wait_reply(46,"\"nuc_phase\":2");
     rx("@62 EXEC nuc FINISH HIGH\r\n");wait_reply(62,"\"nuc_phase\":3");
     static const unsigned char pair[2U * NUC_TABLE_BYTES]={128};
-    upload_table("nuc_kb",pair,sizeof(pair),NUC_DIR,"nuc_kb_upload","loaded");
+    upload_table("nuc_kb_x8",pair,sizeof(pair),NUC_DIR,"nuc_kb_upload","loaded");
     assert(nuc_applies == 1 && nuc_reloads == 0);
     rx("@47 EXEC nuc START\r\n");wait_reply(47,"\"nuc_phase\":1");
     mode=2;
@@ -470,12 +470,12 @@ int main(int argc,char **argv)
     assert(sscanf(strstr(reply,"\"upload_id\":"),"\"upload_id\":%u",&token)==1);
     snprintf(command,sizeof(command),"@26 FILE ABORT %u\r\n",token);rx(command);wait_reply(26,"upload_abort");assert(!virtual_com_upload_busy());
     upload_dpc();
-    upload_table("nuc_kb",pair,sizeof(pair),NUC_DIR,"nuc_kb_upload","loaded");
+    upload_table("nuc_kb_x8",pair,sizeof(pair),NUC_DIR,"nuc_kb_upload","loaded");
     assert(nuc_reloads == 1);
     static const unsigned char shading[FFC_SHADING_FILE_BYTES]={'F','F','C','S'};
     upload_table("ffc_shading",shading,sizeof(shading),FFC_SHADING_PATH,"ffc_shading_upload","loaded");
-    rx("@1101 FILE BEGIN nuc_kb 614400 0\r\n");wait_reply(1101,"UPLOAD_SIZE_REJECTED");
-    rx("@1102 FILE BEGIN nuc_kb 1228800 0\r\n");wait_reply(1102,NUC_DIR);
+    rx("@1101 FILE BEGIN nuc_kb_x8 614400 0\r\n");wait_reply(1101,"UPLOAD_SIZE_REJECTED");
+    rx("@1102 FILE BEGIN nuc_kb_x8 1228800 0\r\n");wait_reply(1102,NUC_DIR);
     assert(sscanf(strstr(reply,"\"upload_id\":"),"\"upload_id\":%u",&token)==1);
     snprintf(command,sizeof(command),"@1103 FILE ABORT %u\r\n",token);rx(command);wait_reply(1103,"upload_abort");
     rx("@1104 FILE GET app_cfg\r\n");wait_reply(1104,"\"bytes\":7");
@@ -580,6 +580,7 @@ def main():
             assert len(data) == size and zlib.crc32(data) == crc
             if kind == 3:
                 begin = json.loads(data)
+                assert begin["counts_per_dn"] == (8 if begin["stage"] == "corrected" else 1)
                 payload.clear()
             elif kind == 4:
                 payload.extend(data)

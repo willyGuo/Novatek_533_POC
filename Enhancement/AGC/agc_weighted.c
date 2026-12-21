@@ -777,9 +777,27 @@ int agc_weighted_build_lut_u12(const uint16_t *input, size_t input_stride,
     return 0;
 }
 
+static int apply_lut(const uint16_t *input, size_t input_stride,
+    uint16_t *output, size_t output_stride, uint32_t width, uint32_t height,
+    const uint16_t lut[AGC_WEIGHTED_BINS], int q3);
+
 int agc_weighted_apply_lut_u12(const uint16_t *input, size_t input_stride,
     uint16_t *output, size_t output_stride, uint32_t width, uint32_t height,
     const uint16_t lut[AGC_WEIGHTED_BINS])
+{
+    return apply_lut(input, input_stride, output, output_stride, width, height, lut, 0);
+}
+
+int agc_weighted_apply_lut_q3(const uint16_t *input, size_t input_stride,
+    uint16_t *output, size_t output_stride, uint32_t width, uint32_t height,
+    const uint16_t lut[AGC_WEIGHTED_BINS])
+{
+    return apply_lut(input, input_stride, output, output_stride, width, height, lut, 1);
+}
+
+static int apply_lut(const uint16_t *input, size_t input_stride,
+    uint16_t *output, size_t output_stride, uint32_t width, uint32_t height,
+    const uint16_t lut[AGC_WEIGHTED_BINS], int q3)
 {
     if (!lut ||
         !weighted_frame_layout_valid(input, input_stride, width, height) ||
@@ -791,7 +809,14 @@ int agc_weighted_apply_lut_u12(const uint16_t *input, size_t input_stride,
         uint16_t *out = (uint16_t *)((uint8_t *)output + y * output_stride);
         for (uint32_t x = 0; x < width; x++) {
             uint16_t pixel = in[x];
-            out[x] = lut[pixel > 4095U ? 4095U : pixel];
+            if (!q3) {
+                out[x] = lut[pixel > 4095U ? 4095U : pixel];
+            } else {
+                /* Interpolate before quantizing the exported AGC output. */
+                unsigned i = pixel >> 3, f = pixel & 7U;
+                out[x] = i >= 4095U ? lut[4095] :
+                    (uint16_t)(((8U - f) * lut[i] + f * lut[i + 1] + 4U) >> 3);
+            }
         }
     }
     return 0;
@@ -833,7 +858,7 @@ static inline uint16x8_t display_temporal_q4x8(uint16x8_t current, uint16x8_t ol
 
 static inline __attribute__((always_inline)) int weighted_prepare_tone_u12(const uint16_t *input,
     size_t input_stride, uint16_t *output, uint32_t width, uint32_t height,
-    const AGC_WEIGHTED_TONE *tone, uint16_t *job_input, uint16_t *history, int valid, int filtered_job)
+    const AGC_WEIGHTED_TONE *tone, uint16_t *job_input, uint16_t *history, int valid, int filtered_job, int input_q3)
 {
     if (!output || !tone || tone->input_offset_dn > 4095U || tone->input_gain_shift > 11U ||
         !weighted_frame_layout_valid(input, input_stride, width, height) ||
@@ -858,7 +883,10 @@ static inline __attribute__((always_inline)) int weighted_prepare_tone_u12(const
 #ifdef AGC_WEIGHTED_TONE_NEON
         for (; width - x >= 8U; x += 8U) {
             uint16x8_t raw = vld1q_u16(row + x);
-            uint16x8_t pixels = vshlq_n_u16(vminq_u16(raw, vdupq_n_u16(4095)), 4);
+            uint16x8_t pixels = input_q3 ?
+                vshlq_n_u16(vminq_u16(raw, vdupq_n_u16(4095U << 3)), 1) :
+                vshlq_n_u16(vminq_u16(raw, vdupq_n_u16(4095)), 4);
+            if (input_q3 && job_row && !filtered_job) raw = vrshrq_n_u16(pixels, 4);
             if (prev) {
                 if (valid) pixels = display_temporal_q4x8(pixels, vld1q_u16(prev + x));
                 vst1q_u16(prev + x, pixels);
@@ -872,7 +900,10 @@ static inline __attribute__((always_inline)) int weighted_prepare_tone_u12(const
 #endif
         for (; x < width; ++x) {
             uint16_t raw = row[x];
-            uint16_t pixel = (uint16_t)((raw > 4095U ? 4095U : raw) << 4);
+            uint16_t pixel = input_q3 ?
+                (uint16_t)((raw > 32760U ? 32760U : raw) << 1) :
+                (uint16_t)((raw > 4095U ? 4095U : raw) << 4);
+            if (input_q3 && job_row && !filtered_job) raw = (uint16_t)((pixel + 8U) >> 4);
             if (prev) {
                 if (valid) pixel = display_temporal_q4(pixel, prev[x]);
                 prev[x] = pixel;
@@ -889,7 +920,7 @@ static inline __attribute__((always_inline)) int weighted_prepare_tone_u12(const
 int agc_weighted_prepare_tone_u12(const uint16_t *input, size_t input_stride,
     uint16_t *output, uint32_t width, uint32_t height, const AGC_WEIGHTED_TONE *tone)
 {
-    return weighted_prepare_tone_u12(input, input_stride, output, width, height, tone, NULL, NULL, 0, 0);
+    return weighted_prepare_tone_u12(input, input_stride, output, width, height, tone, NULL, NULL, 0, 0, 0);
 }
 
 /* At DN 2048 both SDK tables share a knot. Treat 4096 as the endpoint
@@ -1291,6 +1322,7 @@ struct AGC_WEIGHTED_WORKER {
     /* RAW thread only. */
     int active_valid;
     int display_valid;
+    int input_q3;
     AGC_MODE previous_mode;
     AGC_LUT_PARAMS previous_params;
     unsigned generation;
@@ -1502,7 +1534,7 @@ static inline int pack_display(AGC_WEIGHTED_WORKER *worker, const uint16_t *inpu
     uint16_t *history = worker->input + (size_t)worker->width * worker->height;
     int status = weighted_prepare_tone_u12(input, stride, output, worker->width,
         worker->height, tone, job, history, worker->display_valid,
-        worker->display_valid && worker->previous_mode == AGC_MODE_WEIGHTED);
+        worker->display_valid && worker->previous_mode == AGC_MODE_WEIGHTED, worker->input_q3);
     worker->display_valid = status == 0;
     return status;
 }
@@ -1527,7 +1559,9 @@ int agc_lut_worker_update_frame(AGC_WEIGHTED_WORKER *worker, const uint16_t *inp
         return -1;
 
     AGC_MODE mode = params ? AGC_MODE_WEIGHTED : AGC_MODE_HISTOGRAM_P1_P99;
-    int mode_changed = worker->previous_mode != mode;
+    int input_q3 = preview && preview->input_q3;
+    int mode_changed = worker->previous_mode != mode || worker->input_q3 != input_q3;
+    worker->input_q3 = input_q3;
     if (mode_changed)
         worker->active_valid = 0;
     int history_matches = !mode_changed &&
@@ -1565,7 +1599,7 @@ int agc_lut_worker_update_frame(AGC_WEIGHTED_WORKER *worker, const uint16_t *inp
             /* A raw loan is equivalent only before display NR has history
              * or when the histogram mode explicitly needs unfiltered input. */
             int filtered = params && worker->display_valid && preview && preview->pixels && *lut;
-            if (!filtered && preview && preview->lend_input && stride == worker->width * sizeof(*input)) {
+            if (!input_q3 && !filtered && preview && preview->lend_input && stride == worker->width * sizeof(*input)) {
                 /* The caller applies the current LUT after we release this lock.
                  * Both threads only read the completed DMA plane. */
                 worker->job_input = input;
@@ -1577,7 +1611,16 @@ int agc_lut_worker_update_frame(AGC_WEIGHTED_WORKER *worker, const uint16_t *inp
                 preview->ready = status == 0;
             } else {
                 size_t row_bytes = worker->width * sizeof(*input);
-                if (stride == row_bytes) {
+                if (input_q3) {
+                    /* First statistics job has no tone yet. Convert only the
+                     * histogram copy. Keep the display/source plane in Q3. */
+                    for (uint32_t y = 0; y < worker->height; ++y) {
+                        const uint16_t *row = (const uint16_t *)((const uint8_t *)input + y * stride);
+                        uint16_t *dst = worker->input + (size_t)y * worker->width;
+                        for (uint32_t x = 0; x < worker->width; ++x)
+                            dst[x] = row[x] >= 32760U ? 4095U : (uint16_t)((row[x] + 4U) >> 3);
+                    }
+                } else if (stride == row_bytes) {
                     memcpy(worker->input, input, row_bytes * worker->height);
                 } else {
                     for (uint32_t y = 0; y < worker->height; ++y)

@@ -105,11 +105,11 @@ UART 提供 Bright/Dark BPR，以及 TDC 校正指引、重載和讀溫。
 @7 GET nuc status
 ```
 
-START／CANCEL 不帶參數；CAPTURE／FINISH 只接受 LOW 或 HIGH，不帶溫度或張數。`EXEC nuc CANCEL` 可取消未完成的校正。FINISH HIGH 後仍需由 PC 計算 K/B，再執行 FILE BEGIN nuc_kb／DATA／END，成功載入後才完成整次校正。
+START／CANCEL 不帶參數；CAPTURE／FINISH 只接受 LOW 或 HIGH，不帶溫度或張數。`EXEC nuc CANCEL` 可取消未完成的校正。FINISH HIGH 後仍需由 PC 計算 K/B，再執行 FILE BEGIN nuc_kb_x8／DATA／END，成功載入後才完成整次校正。
 
 韌體在 `HELLO` 回傳 `nuc_raw_calibration:true`。Toolkit 的 **Calibrate NUC** 子視窗提供 **Average Frames per Point**，範圍 1～64，預設 4。按 **Start Calibration** 後，Toolkit 保存畫面上的張數供本次低溫和高溫擷取使用，533 驗證並載入 DPC 表。無法載入時回覆 `NUC_DPC_REQUIRED`，請先執行 **Calibrate BPR** 或上傳有效 DPC 表。
 
-待黑體穩定後依序按 **Capture Low**、**Capture High**。Toolkit 每次發一條 `EXEC nuc CAPTURE` 取得一張 640×480 little-endian UINT16 RAW。這些封包使用 `kind:"nuc"` 與 `stage:"nuc_low"` 或 `stage:"nuc_high"`。Toolkit 檢查長度與 CRC 後回 ACK OK，並確認 533 回覆成功。Toolkit 收齊該溫點的張數，於記憶體逐像素平均並四捨五入，再送出 `EXEC nuc FINISH`。兩組平均 RAW 用來計算 Q7 K 和有號加法 B，並以 `FILE BEGIN nuc_kb` 傳回。533 驗證、成對保存及載入後開啟 NUC，回覆 `completed:"nuc_kb_upload"` 與 `apply:"loaded"`。
+待黑體穩定後依序按 **Capture Low**、**Capture High**。Toolkit 每次發一條 `EXEC nuc CAPTURE` 取得一張 640×480 little-endian UINT16 RAW。這些封包使用 `kind:"nuc"` 與 `stage:"nuc_low"` 或 `stage:"nuc_high"`。Toolkit 檢查長度與 CRC 後回 ACK OK，並確認 533 回覆成功。Toolkit 收齊該溫點的張數，於記憶體逐像素平均並四捨五入，再送出 `EXEC nuc FINISH`。兩組平均 RAW 用來計算 Q7 K 和有號加法 B，並以 `FILE BEGIN nuc_kb_x8` 傳回。533 驗證、成對保存及載入後開啟 NUC，回覆 `completed:"nuc_kb_upload"` 與 `apply:"loaded"`。
 
 `GET system status` 的 `nuc_phase` 為 0（閒置）、1（低溫）、2（高溫）或 3（等候 K/B）。`nuc_table_loaded` 和 `nuc_active` 回報表格載入與 NUC 啟用狀態。校正期間允許讀取狀態、擷取當前溫點的 RAW，以及在等候 K/B 階段上傳。重新握手、連線中斷或閒置 15 分鐘會取消未完成的校正並恢復 FFC 排程。取樣、驗證或傳輸在提交前失敗時保留舊 K/B。
 
@@ -146,7 +146,7 @@ Toolkit 等原本的 COM 消失且偵測到單一 USB DFU 裝置（`VID:PID 07b4
 | `app_cfg` | `/mnt/userdata/tiffany_thermal.cfg` |
 | `isp_cfg` | `/mnt/userdata/isp_atto640_0.cfg` |
 | `dpc` | `/mnt/userdata/thermal_op/dpc_table.bin` |
-| `nuc_kb` | `/mnt/userdata/thermal_op/K.bin` 與 `/mnt/userdata/thermal_op/B.bin` |
+| `nuc_kb_x8` | `/mnt/userdata/thermal_op/K_q7.bin` 與 `/mnt/userdata/thermal_op/B_x8.bin` |
 | `tdc_sensor` | `/mnt/userdata/thermal_op/DCC_value.bin` |
 | `tdc_lens` | `/mnt/userdata/thermal_op/LC_value.bin` |
 | `ffc_shading` | `/mnt/userdata/thermal_op/ffc_shading.bin` |
@@ -157,9 +157,9 @@ CFG 最多 2 MiB。DPC 必須是 16,384 bytes 的 Novatek SIE 表，韌體會檢
 
 CFG 由 **Restart Liveview** 載入，USB 重新列舉後需重連 COM。Application CFG 上傳後，個別 CFG 項目的儲存需等重啟載入完畢。DPC 和 NUC K/B 存檔後，正在運行的 Liveview 會重新載入該表組並保留校正開關狀態。Liveview 停止時，會在下次啟動載入已存的表。
 
-K 與 B 各為 640×480 個 little-endian 16-bit 值，每份 614,400 bytes。K 的 Q7 數值範圍是 1 到 255，B 是有號 offset。Toolkit 會以 K 接 B 的順序傳送一筆 1,228,800 bytes 的資料。533 收到完整資料並通過檢查後成對保存與載入。
+K 與 B 各為 640×480 個 little-endian 16-bit 值，每份 614,400 bytes。K 的 Q7 數值範圍是 1 到 255，B 是有號 offset，每格代表 1/8 DN。僅在 HELLO 的 table_targets 包含 `nuc_kb_x8` 時啟用新版 NUC，禁止沿用舊 `nuc_kb` 表。Toolkit 會以 K 接 B 的順序傳送一筆 1,228,800 bytes 的資料。533 收到完整資料並通過檢查後成對保存與載入。
 
-FFC Shading 檔共 614,432 bytes。Toolkit 與 533 會驗證 32-byte header、NT533 profile、尺寸、Q7、TDC 欄位及表格校驗值。上傳通過後替換檔案，運行中的 Liveview 載入新表，套用時沿用現有 FFC Shading、NUC 及 TDC 設定。
+FFC Shading 檔共 614,432 bytes。Toolkit 與 533 會驗證 32-byte header、NT533 profile `0x05330003`、尺寸、Q7、TDC 欄位及表格校驗值。上傳通過後替換檔案，運行中的 Liveview 載入新表，套用時沿用現有 FFC Shading、NUC 及 TDC 設定。
 
 | 命令 | 回覆與行為 |
 |---|---|
@@ -205,10 +205,12 @@ RESPONSE／EVENT／RAW_BEGIN／RAW_END payload 為 UTF-8 JSON object；RAW_DATA 
 RAW_BEGIN metadata：
 
 ```json
-{"kind":"snapshot","stage":"corrected","filename":"snapshot_0001_corrected_raw16_640x480.raw","session_id":1,"link_session":3,"frame_index":1,"timestamp_us":123456,"width":640,"height":480,"bytes":614400,"format":"u16le","container_bits":16,"sensor_bits":12}
+{"kind":"snapshot","stage":"corrected","filename":"snapshot_0001_corrected_raw16_640x480.raw","session_id":1,"link_session":3,"frame_index":1,"timestamp_us":123456,"width":640,"height":480,"bytes":614400,"format":"u16le","container_bits":16,"sensor_bits":12,"counts_per_dn":1}
 ```
 
 `session_id` 識別一次 Snapshot、Recording 或單張 NUC 擷取，`link_session` 識別本次 HELLO 協商。一般擷取以兩者和 kind 歸組，`timestamp_us` 來自 SDK frame timestamp。Recording 的 `frame_index` 從 0 起算。NUC 單張擷取的 `frame_index` 和 `timestamp_us` 為 0。`sensor_bits=12` 表示感測器名義範圍，傳輸保留完整 UINT16。
+
+RAW_BEGIN 的 `counts_per_dn` 表示每 DN 有幾格。實際經 NUC 處理的 corrected 和 ffc_input 檔名含 `_x8_`，值為 8。其餘階段為 1。封包 stage 維持原名，原始資料保存為 little-endian UINT16。
 
 韌體在 HELLO 回傳 `ffc_raw_capture:true` 時，Toolkit 的 Calibration 提供 **Run FFC + Save RAW**。533 將此次取樣保留在 RAM，重新打開快門後使用同一個 snapshot session 傳回四組 `ffc_original` 和 `ffc_input`。每組兩檔共用 `frame_index`（1～4）和擷取的 `timestamp_us`。Original 是依 BPR 開關補點後的 VCAP RAW，FFC 輸入則是經當下啟用的 TDC／NUC 後實際用來平均的 RAW。完成事件記錄 `saved`、`target` 和 `ffc_calibration_ok`。若四組取樣完整且快門重新打開，即使後段校正驗證失敗仍可取回 RAW。
 

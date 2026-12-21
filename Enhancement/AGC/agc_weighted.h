@@ -65,6 +65,7 @@ typedef struct {
      * immutable until the next accepted loan or worker shutdown. */
     int lend_input;
     int borrowed;
+    int input_q3; /* Corrected plane contains 1/8 DN, including FFC. */
 } AGC_ISP_PREVIEW;
 int agc_weighted_validate_params(const AGC_WEIGHTED_PARAMS *);
 void agc_weighted_get_params(AGC_WEIGHTED_PARAMS *);
@@ -81,6 +82,9 @@ int agc_weighted_build_lut_u12(const uint16_t *input, size_t input_stride,
  * Strides are even byte counts.
  * In-place mapping is supported when input and output strides match.
  */
+int agc_weighted_apply_lut_q3(const uint16_t *input, size_t input_stride,
+    uint16_t *output, size_t output_stride, uint32_t width, uint32_t height,
+    const uint16_t lut[AGC_WEIGHTED_BINS]);
 int agc_weighted_apply_lut_u12(const uint16_t *input, size_t input_stride,
     uint16_t *output, size_t output_stride, uint32_t width, uint32_t height,
     const uint16_t lut[AGC_WEIGHTED_BINS]);

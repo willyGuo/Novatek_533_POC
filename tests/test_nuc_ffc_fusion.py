@@ -71,7 +71,7 @@ int vendor_gfx_grph_trigger(int id, VENDOR_GFX_GRPH_TRIGGER_PARAM *p)
     if (++calls == fail_at) return -7;
     if (p->format == VENDOR_GFX_GRPH_FORMAT_8BITS) {
         assert(calls == 1 && p->images[0].height == 1);
-        assert(p->property[0].data.property == NUC_GAIN_SHIFT);
+        assert(p->property[0].data.property == 4);
         return HD_OK;
     }
     assert(p->format == VENDOR_GFX_GRPH_FORMAT_16BITS);
@@ -82,7 +82,7 @@ int vendor_gfx_grph_trigger(int id, VENDOR_GFX_GRPH_TRIGGER_PARAM *p)
     }
     if (p->command == VENDOR_GFX_GRPH_CMD_MULTIPLY_DIV) {
         assert((const UINT8 *)b == k);
-        for (unsigned i = 0; i < N; ++i) dst[i] = clip((a[i] * k[i] + 64) >> 7);
+        for (unsigned i = 0; i < N; ++i) dst[i] = clip((a[i] * k[i]) >> 4);
     } else {
         assert(p->command == VENDOR_GFX_GRPH_CMD_PLUS_SHF || p->command == VENDOR_GFX_GRPH_CMD_MINUS_SHF);
         const int sign = p->command == VENDOR_GFX_GRPH_CMD_PLUS_SHF ? 1 : -1;
@@ -108,7 +108,7 @@ static int frame(int nuc_enabled, int ffc_enabled, int manual_calibration)
     for (unsigned i = 0; i < N; ++i) {
         int x = raw[i];
         if (!manual_calibration && nuc_enabled) {
-            x = clip((x * gains[i] + 64) >> 7);
+            x = clip((x * gains[i]) >> 4);
             x = clip(x - nm[i]);
             x = clip(x + np[i]);
         }

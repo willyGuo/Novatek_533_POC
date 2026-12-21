@@ -196,7 +196,7 @@ Liveview 先等待感測器穩定 2 秒，再確認 JPEG 緩衝區可用。取�
 有效影像區為 `640x480`，little-endian UINT16，每檔 `614400 bytes`，保留 16-bit container，沒有額外 shift 或壓成 8-bit：
 
 - Original：`snapshot_NNNN_input_raw16_640x480.raw`，依 BPR 開關補點後、TDC 前的 VCAP RAW。
-- Corrected：`snapshot_NNNN_corrected_raw16_640x480.raw`，經過已啟用的 TDC／NUC／FFC，保留 AGC 前的 UINT16 數值。三項皆關閉時等於 Original。
+- Corrected 保留 AGC 前的 UINT16 數值。實際套用 NUC 時為 `snapshot_NNNN_corrected_x8_raw16_640x480.raw`，每 8 格代表 1 DN。略過 NUC 時為 `snapshot_NNNN_corrected_raw16_640x480.raw`，每格 1 DN。
 - AGC：`snapshot_NNNN_agc_output_raw16_640x480.raw`，需要 Histogram 或 Weighted Mapping，由 CPU 產生 RAW12。
 
 快照可選單一階段或所有可用階段；錄影選一個階段與目標張數。PC 每個 session 會在 `Thermal_RAW_Results/virtual_com/<timestamp>/` 建立資料夾，包含 RAW、`manifest.json` 與 `frames.jsonl`。Toolkit 會更新 **Open Last Result Folder**。
@@ -356,27 +356,33 @@ Calculate two-point K/B in Toolkit -> Serial Terminal -> Calibrate NUC
 校正資料固定保存於以下路徑。
 
 ```text
-/mnt/userdata/thermal_op/K.bin
-/mnt/userdata/thermal_op/B.bin
+/mnt/userdata/thermal_op/K_q7.bin
+/mnt/userdata/thermal_op/B_x8.bin
 ```
 
-每份 table 對應 640x480 個 pixel，檔案大小各為 614400 bytes。K 檔使用 UINT16 儲存 Q7 係數（128 代表 1 倍）；載入時驗證每個 K 必須在 1..255，再轉為現有 GFX 所需 UINT8 table。B 檔使用 INT16 的加法 offset，以 UINT16 位元形式儲存。GFX 先以一列 8-bit 乘法設定 Q7 位移，再以 16-bit 乘法處理整張影格，單獨執行 NUC 時依序套用負、正偏移。
+每份 table 對應 640x480 個 pixel，檔案大小各為 614400 bytes。K 檔使用 UINT16 儲存 Q7 係數（128 代表 1 倍）；載入時驗證每個 K 必須在 1..255，再轉為現有 GFX 所需 UINT8 table。B 檔使用 INT16 有號加法偏移，每格為 1/8 DN。GFX 先以一列 8-bit 乘法設定右移 4 bit，再以 16-bit 乘法處理整張影格，單獨執行 NUC 時依序套用負、正偏移。
 
 串流同時使用 NUC 與有效 FFC 時，若 NUC 負偏移與 FFC 的減法表皆有非零值，GFX 可先套用 NUC 正偏移，接著一次減去兩張減法表的逐點和，最後套用 FFC 加法。NUC 正負偏移在同一像素互斥，兩個減數相加最大為 65535。兩次減法之間的下限飽和等價，最後的加法仍在飽和之後。合併表使用既有緩衝區，初次建立或換表時需一次 GFX 加法，後續每幀少一次全幅讀寫。校正取樣仍使用完整 NUC 輸出。
 
 ```text
-stored_K[i] = round((high_mean - low_mean) * 128 / (high[i] - low[i]))
-B[i] = round(low_mean - stored_K[i] * low[i] / 128)
-output[i] = ((stored_K[i] * input[i]) >> 7) + B[i]
+ideal_K = (mean(High) - mean(Low)) * 128 / (High[i] - Low[i])
+K[i] = floor(ideal_K) + (u[i] < frac(ideal_K))
+M[i] = (Low[i] + High[i]) / 2
+B_x8[i] = round(8 * mean(M)) - floor(M[i] * K[i] / 16)
+out_x8[i] = sat_u16(sat_u16((RAW[i] * K[i]) >> 4) + B_x8[i])
 ```
 
-本次保留既有 GFX MULTIPLY_DIV / MINUS_SHF / PLUS_SHF 路徑。特別是現有兩次乘法設定及硬體 shift 行為，仍需板端驗證，不能將 table 計算測試視為 GFX 數值驗證。
+Toolkit 使用 Float64 保留完整平均差，以 PCG64 固定種子 533 依列產生每個像素的 u，僅製表一次。當像素溫差為零時使用 K=128、B=0。正負溫差方向不一致、K 超過 255、B 超過 INT16 或乘積位移後超過 UINT16 時拒絕製表。上述截斷模型需以板端 GFX 實測確認。
 
-Toolkit 保留全畫面的分數平均值，K 與有號 B 四捨五入至最近整數，半整數往絕對值較大的方向取整。開始時 533 驗證並載入 `dpc_table.bin`，無有效表時請先做 **Calibrate BPR**。擷取時開啟 BPR、暫停週期 FFC，並略過 TDC／NUC／FFC。K/B 成對保存及載入後，533 開啟 NUC 並恢復 FFC 排程。
+新表使用 `FILE BEGIN nuc_kb_x8`。原本的 `K.bin` 和 `B.bin` 不會自動載入或刪除。升級兩端後請重新執行兩點校正，或上傳由相同感測器的低高溫 RAW 重新計算的表。請重做 FFC，使用 FFC Shading 時也需重做黑體及快門校正。新 shading profile 是 `0x05330003`，拒絕先前的整數 DN 表。
+
+FFC 在當下上游輸入的數值尺度下平均及相減。套用 NUC 時快門參考、FFC 偏移和 shading 都使用 1/8 DN，關閉 NUC 時使用原生 DN。模式變更會更新 FFC 參考並清除 AGC 歷史。Weighted Mapping / Histogram 使用 4096 個 RAW12 統計區間，顯示另將 Q3 轉為 Q4，保留小數供時域濾波和 ISP 映射。AGC 關閉時將 Q3 放大 2 倍或將原生 RAW 放大 16 倍，皆輸出 Q4。
+
+開始時 533 驗證並載入 `dpc_table.bin`，無有效表時請先做 **Calibrate BPR**。擷取時開啟 BPR、暫停週期 FFC，並略過 TDC／NUC／FFC。K/B 成對保存及載入後，533 開啟 NUC 並恢復 FFC 排程。
 
 K/B 先寫入 .new，驗證後搭配 .bak 替換正式檔；替換失敗會嘗試回復原檔，啟動與重新載入時也會處理中斷的更新。載入時先將兩份檔案完整讀入並驗證，才更新 runtime table；手動 reload 失敗保留既有 runtime table。初次啟動沒有有效 K/B 時保持 NUC off。
 
-舊 sensor_temp/point1..point5 與 blackbody_temp 檔案不再使用，也不會自動刪除或轉換。更新後請重新執行兩點校正，或準備與此 Q7／additive-B 格式相符的 K.bin/B.bin。NUC CFG 只保留 nuc_correction，已移除溫度點與切表週期；舊 CFG 的這些 key 會被略過，重新儲存時不再輸出。
+舊 sensor_temp/point1..point5 與 blackbody_temp 檔案不再使用，也不會自動刪除或轉換。更新後請重新執行兩點校正，或準備與此 Q7／additive-B 格式相符的 K_q7.bin/B_x8.bin。NUC CFG 只保留 nuc_correction，已移除溫度點與切表週期；舊 CFG 的這些 key 會被略過，重新儲存時不再輸出。
 
 ## TDC
 
@@ -518,7 +524,7 @@ Histogram 設定入口為 `2. CFG Setting -> 6. AGC setting -> 1. Histogram`：
 
 `agc_histogram_p1_p99_percentile_low` 預設為 `1`，`agc_histogram_p1_p99_percentile_high` 預設為 `99`，兩者需符合 `0 <= low < high <= 100`。`agc_histogram_p1_p99_minimum_span_dn` 的範圍為 0～4095 RAW12 DN，預設 `0` 使用線性拉伸。有設定 Minimum Span 時，低對比場景會限制拉伸倍率，並使用平滑亮度參考。曲線參數保存後於下一版 LUT 完成時套用，整份 CFG 載入時會一起驗證高低百分位。
 
-Histogram 的映射範圍為 RAW12。校正後 UINT16 輸入大於 4095 時，先飽和至 4095 再統計及映射。P1/P99 時間平滑按 LUT 更新計算。預覽以 ISP 節點近似完整曲線，AGC Output RAW 使用完整 4096 點 LUT，Corrected RAW 保留 AGC 前的 UINT16 值。
+Histogram 的映射範圍為 RAW12。NUC 開啟時，32760 格代表 4095 DN。統計副本才會四捨五入到 RAW12，顯示分支保留小數到 Tone Curve，匯出 AGC Output 時在相鄰 LUT 點間做線性插值。P1/P99 時間平滑按 LUT 更新計算。預覽以 ISP 節點近似完整曲線，AGC Output RAW 使用完整 4096 點 LUT，Corrected RAW 保留 AGC 前的 UINT16 值。
 
 新增主機回歸：
 
@@ -714,8 +720,8 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 | `/mnt/userdata/tiffany_thermal.cfg` | 使用者設定 | 設定時立即保存；Liveview Start／Restart 或開機時載入 |
 | `/mnt/userdata/isp_atto640_0.cfg` | ISP cfg，包含 Gamma 完整參數與預設 enable | Liveview 啟動時載入；Gamma menu 只暫時修改目前 runtime enable |
 | `/mnt/userdata/thermal_op/dpc_table.bin` | BPR/DPC table | Toolkit 上傳完成後更新 CPU 補點座標。Liveview 啟動、NUC 校正開始或手動 Reload BPR table 時也會載入 |
-| `/mnt/userdata/thermal_op/K.bin` | 固定 NUC gain table（Q7） | 兩點校正或 Toolkit 上傳後成對載入。Liveview 啟動或手動 reload 時也會載入 |
-| `/mnt/userdata/thermal_op/B.bin` | 固定 NUC additive offset table | 與 K.bin 成對載入 |
+| `/mnt/userdata/thermal_op/K_q7.bin` | 固定 NUC gain table（Q7） | 兩點校正或 Toolkit 上傳後成對載入。Liveview 啟動或手動 reload 時也會載入 |
+| `/mnt/userdata/thermal_op/B_x8.bin` | 固定 NUC signed additive offset，每格 1/8 DN | 與 K_q7.bin 成對載入 |
 | `/mnt/userdata/thermal_op/ffc_shading.bin` | FFC Shading 表 | 校正或 Toolkit 上傳後載入。可用 Toolkit 下載備份 |
 | FFC DDR buffer | FFC offset table | shutter frame 更新；不寫檔 |
 

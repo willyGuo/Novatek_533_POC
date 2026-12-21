@@ -160,7 +160,7 @@ SET 接受 `0x0000` 到 `0x03FF`，寫入後回讀驗證，並將 `sensor_gsk` �
 
 NUC 的 START／CANCEL 無參數，CAPTURE／FINISH 的唯一參數為大寫 LOW 或 HIGH。指令不帶溫度值或平均張數；PC 對同一溫點逐次送出 CAPTURE，每次收到完整 RAW、驗證 CRC、回 `@0 ACK <transfer_id> OK` 並確認裝置成功回覆，才送下一條。Toolkit 每點預設 4 張，可設 1～64 張。
 
-執行順序為 START → CAPTURE LOW（重複所需張數）→ FINISH LOW → CAPTURE HIGH（重複所需張數）→ FINISH HIGH。完成高溫取樣後，PC 計算 Q7 K／signed additive B，再使用 FILE 上傳 nuc_kb；收到 `completed:"nuc_kb_upload"`、`apply:"loaded"` 才代表整次校正完成。開始前須有運行中的 Liveview 及有效 DPC 表；否則分別回覆 `NUC_LIVEVIEW_REQUIRED`、`NUC_DPC_REQUIRED`。狀態可由 `GET nuc status` 查詢，nuc_phase 為 0（閒置）、1（低溫）、2（高溫）、3（等候 K/B）。
+執行順序為 START → CAPTURE LOW（重複所需張數）→ FINISH LOW → CAPTURE HIGH（重複所需張數）→ FINISH HIGH。完成高溫取樣後，PC 計算分散取整的 Q7 K 與 1/8 DN 有號 B，再使用 FILE 上傳 nuc_kb_x8；收到 `completed:"nuc_kb_upload"`、`apply:"loaded"` 才代表整次校正完成。開始前須有運行中的 Liveview 及有效 DPC 表；否則分別回覆 `NUC_LIVEVIEW_REQUIRED`、`NUC_DPC_REQUIRED`。狀態可由 `GET nuc status` 查詢，nuc_phase 為 0（閒置）、1（低溫）、2（高溫）、3（等候 K/B）。
 
 TDC 透過 HELLO 的 `tdc_raw_calibration:true` 宣告支援。`tdc_capture_component:true` 表示可傳入
 `SENSOR` 或 `LENS`，只讀取該路溫度。回傳 `kind:"tdc"`、`stage:"original"` 的 640×480 RAW16。
@@ -207,7 +207,7 @@ FILE DONE <download_id>
 FILE ABORT <transfer_id>
 ```
 
-FILE 指令仍需一般的非零 request ID。type 為 app_cfg／isp_cfg／dpc／nuc_kb／ffc_shading／tdc_sensor／tdc_lens。ACK 維持 RX handler 快速處理，不排入控制指令佇列；RETRY 依 HELLO 能力與目前 RAW 傳輸類型決定是否允許。
+FILE 指令仍需一般的非零 request ID。type 為 app_cfg／isp_cfg／dpc／nuc_kb_x8／ffc_shading／tdc_sensor／tdc_lens。ACK 維持 RX handler 快速處理，不排入控制指令佇列；RETRY 依 HELLO 能力與目前 RAW 傳輸類型決定是否允許。
 
 ## 實作與驗證
 

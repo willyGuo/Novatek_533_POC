@@ -153,9 +153,9 @@ int virtual_com_raw(uint32_t id,uint32_t session,uint32_t expected_epoch,const c
     snprintf(json,sizeof(json),
         "{\"kind\":\"%s\",\"stage\":\"%s\",\"filename\":\"%s\",\"session_id\":%u,\"link_session\":%u,"
         "\"frame_index\":%llu,\"timestamp_us\":%llu,\"width\":%u,\"height\":%u,"
-        "\"bytes\":%llu,\"format\":\"u16le\",\"container_bits\":16,\"sensor_bits\":12}",
+        "\"bytes\":%llu,\"format\":\"u16le\",\"container_bits\":16,\"sensor_bits\":12,\"counts_per_dn\":%u}",
         kind,stage,filename,session,epoch,(unsigned long long)index,(unsigned long long)timestamp,
-        width,height,(unsigned long long)size);
+        width,height,(unsigned long long)size,strstr(filename, "_x8_") ? 8U : 1U);
     if (send_frame(VCOM_RAW_BEGIN,id,transfer,sequence++,json,strlen(json))) goto write_failed;
     for (size_t offset=0;offset<size;) {
         size_t chunk=size-offset;
@@ -241,7 +241,7 @@ static void execute_file(uint32_t id,char *arguments)
                                     number(strtok_r(NULL," \t",&save),&crc))) ||
             strtok_r(NULL," \t",&save)) { error_response(id,"BAD_FILE_REQUEST");return; }
         liveview_control_lock();
-        int nuc_pair = !download && !strcmp(kind, "nuc_kb");
+        int nuc_pair = !download && !strcmp(kind, "nuc_kb_x8");
         if (nuc_epoch && !nuc_pair)
             error = "NUC_BUSY";
         else if (nuc_epoch && nuc_calibration_phase() != NUC_WAIT_PAIR)
@@ -295,7 +295,7 @@ static void execute_file(uint32_t id,char *arguments)
         if (number(text_id,&token) || strtok_r(NULL," \t",&save)) { error_response(id,"BAD_FILE_REQUEST");return; }
         CFG_UPLOAD_INFO info=*cfg_upload_info();
         int dpc = info.kind && !strcmp(info.kind, "dpc");
-        int nuc_kb = info.kind && !strcmp(info.kind, "nuc_kb");
+        int nuc_kb = info.kind && !strcmp(info.kind, "nuc_kb_x8");
         int shading = info.kind && !strcmp(info.kind, "ffc_shading");
         int tdc = info.kind && (!strcmp(info.kind, "tdc_sensor") || !strcmp(info.kind, "tdc_lens"));
         int activate_nuc = nuc_kb && nuc_epoch;
@@ -516,7 +516,8 @@ static void execute_ffc_raw(uint32_t id)
         const char *stage = stages[saved % 2U];
         char filename[96];
         snprintf(filename,sizeof(filename),"snapshot_%04u_%s_%02u_raw16_%ux%u.raw",
-            session,stage,sample+1U,capture.width,capture.height);
+            session,(saved % 2U && capture.input_q3) ? "ffc_input_x8" : stage,
+            sample+1U,capture.width,capture.height);
         if (virtual_com_raw(id,session,epoch,"snapshot",stage,filename,sample+1U,
                 capture.timestamp_us[sample],capture.frames+saved*capture.frame_bytes,
                 capture.frame_bytes,capture.width,capture.height,0))
@@ -554,7 +555,7 @@ static void execute_hello(uint32_t id)
         "\"sensor_temperature\":true,\"lens_temperature\":true,"
         "\"cfg_upload\":true,\"file_download\":true,\"cfg_chunk\":%u,\"cfg_max_bytes\":%u,"
         "\"cfg_targets\":{\"app_cfg\":\"%s\",\"isp_cfg\":\"%s\"},"
-        "\"table_targets\":{\"dpc\":\"%s\",\"nuc_kb\":\"%s\",\"ffc_shading\":\"%s\","
+        "\"table_targets\":{\"dpc\":\"%s\",\"nuc_kb_x8\":\"%s\",\"ffc_shading\":\"%s\","
         "\"tdc_sensor\":\"%s\",\"tdc_lens\":\"%s\"}}",
         app_get_version(),epoch,VCOM_RAW_CHUNK,dfu_update_available()?"true":"false",
         CFG_UPLOAD_CHUNK,CFG_UPLOAD_MAX,

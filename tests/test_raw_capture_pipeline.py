@@ -62,6 +62,7 @@ typedef struct {
     struct { int held; } cap_lease;
     UINTPTR raw_read_map_va;
     UINT32 raw_read_map_size;
+    int corrected_q3;
     AGC_WEIGHTED_WORKER *agc_weighted_worker;
 } VIDEO_LIVEVIEW;
 static int maps, unmaps, from_device, fail_map, fail_unmap, fail_cache_direction;
@@ -332,9 +333,12 @@ int main(void) {
     assert(strstr(saved_paths[2], "agc_output_raw16"));
     assert(saved_buffers[0] == a && saved_buffers[1] == b && saved_buffers[2] == c);
     saves=0; g_snapshot_writer.pending=0; g_snapshot_writer.busy=1;
+    stream.corrected_q3 = 1;
     assert(queue_pipeline_snapshot(&stream, &src, &corr, NULL) == 0);
     assert(g_snapshot_writer.stage_mask == 3U);
+    stream.corrected_q3 = 0; /* Snapshot metadata must stay bound to the captured frame. */
     assert(snapshot_write_job(43) == 0 && saves == 2);
+    assert(strstr(saved_paths[1], "corrected_x8_raw16"));
     g_snapshot_writer.pending=0; g_snapshot_writer.busy=1;
     g_snapshot_writer.stage_mask=4U;
     assert(queue_pipeline_snapshot(&stream, &src, &corr, NULL) < 0);
@@ -344,7 +348,8 @@ int main(void) {
     assert(queue_pipeline_snapshot(&stream, &src, &corr, &agc) < 0);
     assert(!g_snapshot_writer.pending && !g_snapshot_writer.busy && maps==2);
     agc.phy_addr[0]-=2;
-    const char *record_tags[]={"original_raw16", "corrected_raw16", "agc_output_raw16"};
+    stream.corrected_q3 = 1;
+    const char *record_tags[]={"original_raw16", "corrected_x8_raw16", "agc_output_raw16"};
     const void *expected[]={packed, corrected, mapped};
     for (int type=0; type<3; ++type) {
         g_raw_recording.active=1; g_raw_recording.type=type;
@@ -356,6 +361,7 @@ int main(void) {
         assert(strstr(g_raw_recording.path, record_tags[type]));
     }
     g_snapshot_writer.busy=0; g_snapshot_writer.pending=0;
+    stream.corrected_q3 = 0;
     assert(raw_recording_reserve(0)==4U);
     raw_recording_cancel_reservation();
     assert(g_raw_recording.active && !g_snapshot_writer.busy);

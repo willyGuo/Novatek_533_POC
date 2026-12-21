@@ -580,6 +580,7 @@ typedef struct _VIDEO_LIVEVIEW {
     UINT32 raw_read_map_size;
     unsigned raw_history_generation, raw_correction_tag, raw_ffc_generation, raw_nuc_generation, raw_tdc_generation;
 	AGC_WEIGHTED_WORKER *agc_weighted_worker;
+	int corrected_q3; /* Current RAW worker frame, not the requested NUC switch. */
 	UINT64 weighted_tone_revision;
 	AGC_WEIGHTED_TONE weighted_tone;
 
@@ -615,6 +616,7 @@ typedef struct {
 	pthread_cond_t cond;
 	unsigned char *input_buffer;
 	unsigned char *corrected_buffer;
+	int corrected_q3;
 	unsigned char *agc_output_buffer;
 	UINT32 snapshot_id;
     uint32_t request_id, capture_id, link_session, stage_mask;
@@ -1156,7 +1158,8 @@ static int snapshot_write_job(UINT32 id)
     for (int stage = 0; stage < RAW_STAGE_COUNT; ++stage) {
         if (!(g_snapshot_writer.stage_mask & (1U<<stage))) continue;
         char filename[128];
-        snprintf(filename,sizeof(filename),"snapshot_%04u_%s_raw16_%ux%u.raw",id,tags[stage],RAW_ACTIVE_W,RAW_ACTIVE_H);
+        snprintf(filename,sizeof(filename),"snapshot_%04u_%s_raw16_%ux%u.raw",id,
+            stage == 1 && g_snapshot_writer.corrected_q3 ? "corrected_x8" : tags[stage],RAW_ACTIVE_W,RAW_ACTIVE_H);
         int allow_retry = g_snapshot_writer.request_id != 0;
         for (;;) {
             int result = virtual_com_raw(g_snapshot_writer.request_id,g_snapshot_writer.capture_id,
@@ -1262,7 +1265,7 @@ static void raw_recording_queue(VIDEO_LIVEVIEW *stream, HD_VIDEO_FRAME *input,
 		g_raw_recording.sequence++,
 		(unsigned long long)(liveview_get_time_ms() - g_raw_recording.started_ms),
 		g_raw_recording.type == 0 ? "original" :
-			(g_raw_recording.type == 1 ? "corrected" : "agc_output"),
+			(g_raw_recording.type == 1 ? (stream->corrected_q3 ? "corrected_x8" : "corrected") : "agc_output"),
 		RAW_ACTIVE_W, RAW_ACTIVE_H);
 	g_raw_recording.timestamp_us=selected->timestamp;
 	g_raw_recording.job = 1;
@@ -1499,6 +1502,7 @@ static int queue_pipeline_snapshot(VIDEO_LIVEVIEW *stream, HD_VIDEO_FRAME *p_inp
 		return -1;
 	}
 	g_snapshot_writer.snapshot_id = snapshot_id;
+    g_snapshot_writer.corrected_q3 = stream->corrected_q3;
     g_snapshot_writer.timestamp_us=p_input_frame->timestamp;
 	g_snapshot_writer.stage_mask = stages;
 	g_snapshot_writer.pending = 1;
@@ -1940,6 +1944,7 @@ static int liveview_capture_ffc_average(VIDEO_LIVEVIEW *stream,
                 for (UINT32 x = 0; x < RAW_ACTIVE_W; ++x) dst[x] += row[x];
             }
             if (capture) {
+                capture->input_q3 = current == &nuc_frame;
                 size_t bytes = capture->frame_bytes;
                 unsigned char *original = capture->frames + 2U * frame * bytes;
                 copy_active_rows(&read, original + bytes);
@@ -2166,6 +2171,7 @@ static int liveview_prepare_agc_lut(
 	 * Temporary VCAP mappings must never escape raw_cpu_read_close(). */
 	AGC_ISP_PREVIEW preview = {
 		.pixels = (uint16_t *)slot->va,
+		.input_q3 = stream->corrected_q3,
 		.lend_input = !capture_raw && read.correction && !stream->cap_lease.held
 	};
 	int status = agc_lut_worker_update_frame(stream->agc_weighted_worker, read.data, read.stride,
@@ -2185,7 +2191,8 @@ static int liveview_prepare_agc_lut(
 		    !stream->thermal_agc_histogram_p1_p99_out_blk) {
 			status = AGC_HISTOGRAM_P1_P99_STATUS_INVALID_ARGUMENT;
 		} else {
-			status = agc_weighted_apply_lut_u12(read.data, read.stride, capture, output_stride,
+			status = (stream->corrected_q3 ? agc_weighted_apply_lut_q3 : agc_weighted_apply_lut_u12)(
+				read.data, read.stride, capture, output_stride,
 				RAW_SIZE_W, RAW_SIZE_H, (*lut)->points);
 		}
 	}
@@ -2588,6 +2595,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 	}
 
     /* Corrected RAW is also the input to AGC or the display scale pass. */
+    p_stream0->corrected_q3 = !manual_calibration && nuc_enabled;
     snapshot_final_frame = current_frame;
     AGC_MODE agc_mode = agc_mode_get();
     const int agc_enabled = agc_mode != AGC_MODE_OFF;
@@ -2606,7 +2614,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
             /* A new FFC table changes the RAW domain. Skip preview until
              * the first matching curve arrives, just as at startup. */
             if (ffc_state.table_generation != p_stream0->raw_ffc_generation ||
-                ((tag ^ p_stream0->raw_correction_tag) & 4U))
+                ((tag ^ p_stream0->raw_correction_tag) & (2U | 4U | 16U)))
                 agc_lut_worker_clear(p_stream0->agc_weighted_worker);
             else
                 agc_weighted_worker_reset(p_stream0->agc_weighted_worker);
@@ -2662,7 +2670,9 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 		param_mul.format = VENDOR_GFX_GRPH_FORMAT_16BITS;
 		param_mul.property[0].en = 1;
 		param_mul.property[0].id = VENDOR_GFX_GRPH_PROPERTY_ID_NORMAL;
-		param_mul.property[0].data.property = VENDOR_GFX_GRPH_MULT_PROPTY(FALSE, 0, 0, 0);
+		/* RAWALL is Q4. With AGC off scale Q3 by 2, or native RAW by 16. */
+		param_mul.property[0].data.property = VENDOR_GFX_GRPH_MULT_PROPTY(FALSE, 0, 0,
+			p_stream0->corrected_q3 ? NUC_OUTPUT_FRAC_BITS : 0);
 
 		param_mul.images[0].img_id = VENDOR_GFX_GRPH_IMG_ID_A;
 		param_mul.images[0].dram_addr = current_frame->phy_addr[0];
@@ -2681,6 +2691,16 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 		param_mul.images[2].dram_addr = raw_slot->pa;
 		param_mul.images[2].lineoffset = RAW_SIZE_W * 2;
 
+		/* The 16-bit command reuses the last shift. Program it explicitly,
+		 * including when NUC was just disabled. Overwrite the setup row. */
+		param_mul.format = VENDOR_GFX_GRPH_FORMAT_8BITS;
+		param_mul.images[0].width = RAW_SIZE_W;
+		param_mul.images[0].height = 1;
+		ret = vendor_gfx_grph_trigger(0, &param_mul);
+		if (ret != HD_OK) goto release_vcap_frame;
+		param_mul.format = VENDOR_GFX_GRPH_FORMAT_16BITS;
+		param_mul.images[0].width = RAW_SIZE_W * 2;
+		param_mul.images[0].height = RAW_SIZE_H;
 		ret = vendor_gfx_grph_trigger(0, &param_mul);
 		if (ret != HD_OK) {
 			printf("AGC display scale failed=%d\n", ret);

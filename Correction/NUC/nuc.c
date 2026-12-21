@@ -192,7 +192,7 @@ static int nuc_validate_table_file(const char *path)
 static UINT32 nuc_prepare_table_transaction(NUC_TABLE_TRANSACTION_FILE *files,
                                              const char *dir)
 {
-    static const char *types[] = {"K", "B"};
+    static const char *types[] = {"K_q7", "B_x8"};
     UINT32 i;
 
     memset(files, 0, NUC_TABLE_FILE_COUNT * sizeof(*files));
@@ -401,8 +401,8 @@ static int nuc_validate_image_layout(void)
 static int nuc_stage_tables(const UINT16 *k_table, const UINT16 *b_table)
 {
     if (nuc_make_output_dir() != 0 ||
-        nuc_write_mem_to_file(NUC_DIR "/K.bin.new", k_table, g_nuc.table_size) != 0 ||
-        nuc_write_mem_to_file(NUC_DIR "/B.bin.new", b_table, g_nuc.table_size) != 0) {
+        nuc_write_mem_to_file(NUC_DIR "/K_q7.bin.new", k_table, g_nuc.table_size) != 0 ||
+        nuc_write_mem_to_file(NUC_DIR "/B_x8.bin.new", b_table, g_nuc.table_size) != 0) {
         return -1;
     }
     nuc_sync_table_dir(NUC_DIR);
@@ -568,7 +568,7 @@ static void nuc_publish_pair(void)
 {
     __atomic_store_n(&g_nuc.table_loaded, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_nuc_generation, 1U, __ATOMIC_RELAXED);
-    printf("Fixed two-point NUC loaded: " NUC_DIR "/K.bin, B.bin\n");
+    printf("Fixed two-point NUC loaded: " NUC_DIR "/K_q7.bin, B_x8.bin\n");
 }
 
 int nuc_reload_table(void)
@@ -583,14 +583,14 @@ int nuc_reload_table(void)
         return -1;
     }
     if (nuc_recover_tables(NUC_DIR, "fixed two-point NUC") != 0 ||
-        nuc_validate_table_file(NUC_DIR "/K.bin") != 0 ||
-        nuc_validate_table_file(NUC_DIR "/B.bin") != 0) goto exit;
+        nuc_validate_table_file(NUC_DIR "/K_q7.bin") != 0 ||
+        nuc_validate_table_file(NUC_DIR "/B_x8.bin") != 0) goto exit;
 
     k_table = (UINT16 *)malloc(g_nuc.table_size);
     b_table = (UINT16 *)malloc(g_nuc.table_size);
     if (!k_table || !b_table) goto exit;
-    if (nuc_read_file_to_mem(NUC_DIR "/K.bin", k_table, g_nuc.table_size) != 0 ||
-        nuc_read_file_to_mem(NUC_DIR "/B.bin", b_table, g_nuc.table_size) != 0) goto exit;
+    if (nuc_read_file_to_mem(NUC_DIR "/K_q7.bin", k_table, g_nuc.table_size) != 0 ||
+        nuc_read_file_to_mem(NUC_DIR "/B_x8.bin", b_table, g_nuc.table_size) != 0) goto exit;
     if (nuc_validate_gain_table(k_table) != 0) goto exit;
     if (nuc_write_pair(k_table, b_table) != 0) goto exit;
     nuc_publish_pair();
@@ -785,10 +785,10 @@ int nuc_menu_run(void)
         printf("Calculate two-point K/B in Toolkit -> Serial Terminal -> Calibrate NUC\n");
         printf("2. Reload fixed K/B table\n");
         printf("0. Back\n");
-        printf("runtime: NUC=%s, table=%s, Q7 gain\n",
+        printf("runtime: NUC=%s, table=%s, Q7 gain, B and output in 1/8 DN\n",
                nuc_is_enabled() ? "on" : "off",
                nuc_table_is_loaded() ? "loaded" : "not loaded");
-        printf("Tables: " NUC_DIR "/K.bin, B.bin\n");
+        printf("Tables: " NUC_DIR "/K_q7.bin, B_x8.bin\n");
         printf("Settings: CFG Setting -> NUC setting\n");
         option = menu_read_option();
         switch (option) {
@@ -823,14 +823,14 @@ HD_RESULT nuc_apply(HD_VIDEO_FRAME *in_frame,
 	const int subtract_offset = b_minus_pa && nuc_has_negative_offset();
 	HD_RESULT ret;
 
-	/* The NT533 driver's 8-bit multiply programs the Q7 shift register.
+	/* The NT533 driver's 8-bit multiply programs the product shift register.
 	 * The following 16-bit multiply reuses it and overwrites the scratch
 	 * output, so programming the shift only needs one row. */
 	param_mul.command = VENDOR_GFX_GRPH_CMD_MULTIPLY_DIV;
 	param_mul.format = VENDOR_GFX_GRPH_FORMAT_8BITS;
 	param_mul.property[0].en = 1;
 	param_mul.property[0].id = VENDOR_GFX_GRPH_PROPERTY_ID_NORMAL;
-	param_mul.property[0].data.property = VENDOR_GFX_GRPH_MULT_PROPTY(FALSE, 0, 0, NUC_GAIN_SHIFT);
+	param_mul.property[0].data.property = VENDOR_GFX_GRPH_MULT_PROPTY(FALSE, 0, 0, NUC_PRODUCT_SHIFT);
 
 	param_mul.images[0].img_id = VENDOR_GFX_GRPH_IMG_ID_A;
 	param_mul.images[0].dram_addr = in_frame->phy_addr[0];
@@ -852,7 +852,7 @@ HD_RESULT nuc_apply(HD_VIDEO_FRAME *in_frame,
 		return ret;
 	}
 
-	/* Apply the Q7 gain across the full RAW frame. */
+	/* Q7 gain with a 4-bit shift leaves the output and signed B in 1/8 DN. */
 	param_mul.format = VENDOR_GFX_GRPH_FORMAT_16BITS;
 	param_mul.images[0].width = raw_width * 2;
 	param_mul.images[0].height = raw_height;

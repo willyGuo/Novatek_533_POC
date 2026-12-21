@@ -65,6 +65,7 @@ typedef struct {
     size_t frame_bytes;
     unsigned width, height, count;
     int shutter_reopened;
+    int input_q3;
 } LIVEVIEW_FFC_RAW_CAPTURE;
 int liveview_remote_ffc_raw(LIVEVIEW_FFC_RAW_CAPTURE *capture);
 void liveview_release_ffc_raw(LIVEVIEW_FFC_RAW_CAPTURE *capture);

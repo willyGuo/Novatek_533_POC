@@ -34,6 +34,7 @@ typedef int HD_RESULT;
 typedef struct { unsigned char *data; UINT64 timestamp; } HD_VIDEO_FRAME;
 typedef struct {
     int stop_requested;
+    int corrected_q3;
     unsigned cap_snap;
     struct { int held; } cap_lease;
 } VIDEO_LIVEVIEW;

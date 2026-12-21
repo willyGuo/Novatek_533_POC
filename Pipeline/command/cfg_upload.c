@@ -63,9 +63,9 @@ static int select_target(const char *kind, const char **type, const char **targe
         *exact_size = BPR_DPC_TABLE_BYTES;
         *type = "dpc";
         *target = BPR_DPC_PATH;
-    } else if (!strcmp(kind, "nuc_kb")) {
+    } else if (!strcmp(kind, "nuc_kb_x8")) {
         *exact_size = 2U * NUC_TABLE_BYTES;
-        *type = "nuc_kb";
+        *type = "nuc_kb_x8";
         *target = NUC_DIR;
     } else if (!strcmp(kind, "ffc_shading")) {
         *exact_size = FFC_SHADING_FILE_BYTES;
@@ -88,7 +88,7 @@ const char *cfg_upload_begin(const char *kind,uint32_t size,uint32_t crc,uint32_
     if (select_target(kind, &type, &target, &exact_size)) return "UNSUPPORTED_FILE_TYPE";
     if (!size || size > CFG_UPLOAD_MAX || (exact_size && size != exact_size) || !id || !epoch)
         return "UPLOAD_SIZE_REJECTED";
-    const char *stage_target = !strcmp(type, "nuc_kb") ? NUC_DIR "/K.bin" : target;
+    const char *stage_target = !strcmp(type, "nuc_kb_x8") ? NUC_DIR "/K_q7.bin" : target;
     memset(&upload,0,sizeof(upload));
     upload.file=config_file_stage(stage_target,upload.temporary,sizeof(upload.temporary));
     if (!upload.file) {
@@ -147,7 +147,7 @@ const char *cfg_upload_end(uint32_t id,uint32_t epoch,int activate_nuc)
     if (config_file_sync(upload.file)) { cfg_upload_abort();return "UPLOAD_SYNC_FAILED"; }
     int closed=fclose(upload.file);upload.file=NULL;
     if (closed) { cfg_upload_abort();return "UPLOAD_CLOSE_FAILED"; }
-    if (!strcmp(upload.info.kind, "nuc_kb")) {
+    if (!strcmp(upload.info.kind, "nuc_kb_x8")) {
         const char *error = nuc_install_table_pair(upload.temporary, activate_nuc);
         cfg_upload_abort();
         return error;
@@ -198,11 +198,11 @@ const char *file_download_begin(const char *kind, uint32_t epoch, uint32_t id)
     uint32_t exact_size;
     if (select_target(kind, &type, &target, &exact_size))
         return "UNSUPPORTED_FILE_TYPE";
-    int pair = !strcmp(type, "nuc_kb");
-    const char *first = pair ? NUC_DIR "/K.bin" : target;
+    int pair = !strcmp(type, "nuc_kb_x8");
+    const char *first = pair ? NUC_DIR "/K_q7.bin" : target;
     upload.file = fopen(first, "rb");
     if (pair)
-        upload.second = fopen(NUC_DIR "/B.bin", "rb");
+        upload.second = fopen(NUC_DIR "/B_x8.bin", "rb");
     if (!upload.file || (pair && !upload.second)) {
         cfg_upload_abort();
         return "DOWNLOAD_FILE_MISSING_OR_UNREADABLE";
