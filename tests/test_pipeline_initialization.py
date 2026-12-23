@@ -16,7 +16,7 @@ PREFIX = r'''
 #include "Pipeline/liveview.h"
 typedef unsigned UINT32;
 typedef uint64_t UINT64;
-typedef struct { int id; } HD_VIDEO_FRAME;
+typedef struct { int id; UINT64 timestamp; } HD_VIDEO_FRAME;
 typedef int HD_RESULT;
 typedef unsigned HD_PATH_ID;
 typedef unsigned HD_OUT_ID;
@@ -132,8 +132,8 @@ static HD_RESULT hd_videocap_set(HD_PATH_ID path, unsigned key, void *data)
     assert(path && data);
     if (key == HD_VIDEOCAP_PARAM_IN) {
         const HD_VIDEOCAP_IN *in = data;
-        assert(in->frc == HD_VIDEO_FRC_RATIO(g_fps, 1));
-        assert(in->sen_mode == (g_fps == 30 ? 0U : 1U));
+        assert(in->frc == HD_VIDEO_FRC_RATIO(60, 1));
+        assert(in->sen_mode == 1U);
         assert(in->out_frame_num == HD_VIDEOCAP_SEN_FRAME_NUM_1);
     }
     if (key == HD_VIDEOCAP_PARAM_OUT) {
@@ -184,7 +184,7 @@ static int snapshot_writer_start(void) { return call(CALL_SNAPSHOT_START); }
 static HD_RESULT uvc_output_open(UVC_OUTPUT *output,
     unsigned width, unsigned height, unsigned fps, unsigned isp_id)
 {
-    assert(width == 640 && height == 480 && fps == 30 && isp_id == g_thermal_pipeline_id);
+    assert(width == 640 && height == 480 && fps == g_fps && isp_id == g_thermal_pipeline_id);
     HD_RESULT ret = call(CALL_OUTPUT_OPEN);
     if (ret == HD_OK) output->opened = 1;
     return ret;
@@ -217,6 +217,50 @@ static HD_RESULT liveview_cap_release(VIDEO_LIVEVIEW *s)
 '''
 
 MAIN = r'''
+static void test_preview_pacing(void)
+{
+    VIDEO_LIVEVIEW stream = {0};
+    for (unsigned fps=30; fps<=60; fps+=30) {
+        VCAP_RATE_LIMIT rate = liveview_vcap_rate_init(fps);
+        unsigned kept = 0;
+        for (unsigned i=0; i<120; ++i) {
+            UINT64 timestamp = 1000000ULL + i * 1000000ULL / 60U;
+            int result = preview_gate(&stream, &rate, timestamp);
+            assert(result == ((fps == 60 || i % 2 == 0) ? KEEP : SKIP));
+            kept += result == KEEP;
+        }
+        assert(kept == fps * 2 && releases == 60 && !faults);
+    }
+    VCAP_RATE_LIMIT rate = liveview_vcap_rate_init(30);
+    for (unsigned i=0; i<120; ++i)
+        assert(preview_gate(&stream, &rate, 1000000ULL + i * 50000ULL) == KEEP);
+    /* After a gap, allow up to 1 ms jitter without moving later deadlines. */
+    assert(preview_gate(&stream, &rate, 8000000) == KEEP);
+    assert(preview_gate(&stream, &rate, 8032333) == KEEP);
+    assert(rate.next_us == 8066666);
+    assert(preview_gate(&stream, &rate, 8050000) == SKIP);
+    assert(preview_gate(&stream, &rate, 1000000) == KEEP);
+    clock_ms = 0;
+    assert(preview_gate(&stream, &rate, 0) == KEEP && !rate.next_us);
+    clock_ms = 2000;
+    assert(preview_gate(&stream, &rate, 0) == KEEP);
+    clock_ms = 2016;
+    assert(preview_gate(&stream, &rate, 0) == SKIP);
+    assert(preview_gate(&stream, &rate, 2020000) == KEEP);
+    int *protected[] = {&g_raw_copy_pending, &g_manual_calibration_active, &bpr_capture};
+    for (unsigned i=0; i<3; ++i) {
+        *protected[i] = 1;
+        assert(preview_gate(&stream, &rate, 2021000+i*2000) == KEEP && !rate.next_us);
+        *protected[i] = 0;
+        assert(preview_gate(&stream, &rate, 2022000+i*2000) == KEEP);
+    }
+    fail_release = releases + 1;
+    assert(preview_gate(&stream, &rate, 2027000) == FAILED);
+    assert(releases == fail_release && faults == 1 && stream.stop_requested);
+    releases = faults = fail_release = 0;
+    puts("PASS: APP pacing, slow input, timestamp jitter/reset, calibration bypass and skipped buffer release");
+}
+
 static void test_startup_skip(void)
 {
     VIDEO_LIVEVIEW stream = {0};
@@ -264,6 +308,7 @@ static void expect_calls(const unsigned *expected, unsigned count)
 
 int main(void)
 {
+    test_preview_pacing();
     test_startup_skip();
     HD_DIM dim = {640, 480}; HD_PATH_ID path;
     const unsigned cap_cfg[] = {CALL_CAP_OPEN, HD_VIDEOCAP_PARAM_DRV_CONFIG,
@@ -292,6 +337,9 @@ int main(void)
     reset(0);
     assert(set_cap_param(10) == HD_OK);
     expect_calls(cap_param, 4);
+    VIDEO_LIVEVIEW stream60 = {0};
+    reset(0);
+    assert(open_module(&stream60, &dim) == HD_OK && stream60.uvc_output.opened);
     for (unsigned fps = 0; fps <= 61; ++fps) {
         if (fps != 30 && fps != 60) assert(liveview_set_fps(fps) < 0 && g_fps == 60);
     }
@@ -299,7 +347,7 @@ int main(void)
     assert(liveview_set_fps(30) == 0 && g_fps == 30);
     assert(set_cap_param(10) == HD_OK);
     expect_calls(cap_param, 4);
-    puts("PASS: 30/60/30 selects matching ATTO640 mode and input FPS without output frame conversion");
+    puts("PASS: 30/60/30 keeps ATTO640 mode 2 at 60 FPS, UVC follows output FPS");
     for (unsigned fail = 0; fail <= 6; ++fail) {
         reset(fail); path = 0;
         assert(set_proc_cfg(&path, &dim, 11) == (fail ? injected_error : HD_OK));
@@ -394,11 +442,29 @@ def main():
     names = ("set_cap_cfg", "set_cap_param", "set_proc_cfg",
              "set_proc_param", "open_module")
     modes = re.findall(r"^#define ATTO640_MODE_\d+_FPS .+$", source, re.MULTILINE)
-    assert len(modes) == 2
+    assert len(modes) == 1
     selected = "\n".join(modes) + "\n" + "".join(extract_function(source, name) for name in names)
     selected += re.search(r"^#define STARTUP_VCAP_STALL_MS .+$", source, re.M)[0] + "\n"
     selected += extract_function(source, "liveview_is_stopping", "inline int")
     selected += extract_function(source, "skip_vcap_frame", "void")
+    selected += source[source.index("typedef struct {\n\tUINT64 next_us;"):source.index("/* Sample one in seven RAW")]
+    # Run the production gate. A skip returns directly after unlocking and releasing VCAP.
+    gate = source.index("const int bpr_bypassed =", source.index("static int liveview_process_live_frame("))
+    selected += """
+enum { FAILED=0, SKIP=1, KEEP=2 };
+static int g_raw_copy_pending, g_manual_calibration_active, bpr_capture, g_manual_calibration_lock;
+static int liveview_bpr_capture_active(void) { return bpr_capture; }
+static void pthread_mutex_unlock(int *lock) { assert(*lock == 1); *lock=0; }
+static int preview_gate(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMIT *rate, UINT64 timestamp)
+{
+    HD_VIDEO_FRAME vcap_video_frame = {.timestamp=timestamp};
+    assert(!g_manual_calibration_lock);
+    g_manual_calibration_lock=1;
+""" + source[gate:source.index("const int bpr_active =", gate)] + """
+    pthread_mutex_unlock(&g_manual_calibration_lock);
+    return KEEP;
+}
+"""
     selected += source[source.index("/* Start acquires a prefix"):source.index("static HD_RESULT open_module(")]
     selected += extract_function(source, "liveview_set_fps", "int", "")
     start = source.index("\tcgain.id = g_thermal_pipeline_id;")

@@ -168,9 +168,9 @@ int main(int argc,char **argv)
     rx("@6202 SET sensor gfid 0x17\r\n");wait_reply(6202,"INVALID_GFID_VALUE");
     rx("@6203 SET sensor gfid 0xDE\r\n");wait_reply(6203,"INVALID_GFID_VALUE");
     rx("@6204 GET sensor tint\r\n");wait_reply(6204,"0x0273");
-    rx("@6205 SET sensor tint 0x02D6\r\n");wait_reply(6205,"0x02D6");
+    rx("@6205 SET sensor tint 0x05D6\r\n");wait_reply(6205,"0x05D6");
     rx("@6206 SET sensor tint 0x0009\r\n");wait_reply(6206,"INVALID_TINT_VALUE");
-    rx("@6207 SET sensor tint 0x02D7\r\n");wait_reply(6207,"INVALID_TINT_VALUE");
+    rx("@6207 SET sensor tint 0x05D7\r\n");wait_reply(6207,"INVALID_TINT_VALUE");
     rx("@6208 GET sensor cint\r\n");wait_reply(6208,"0x0005");
     rx("@6209 SET sensor cint 0x0\r\n");wait_reply(6209,"0x0000");
     rx("@6210 SET sensor cint 0x6\r\n");wait_reply(6210,"INVALID_CINT_VALUE");
@@ -178,7 +178,7 @@ int main(int argc,char **argv)
     rx("@6212 SET sensor tint 0273\r\n");wait_reply(6212,"INVALID_TINT_VALUE");
     rx("@6213 SET sensor gfid 0xffeeff\r\n");wait_reply(6213,"INVALID_GFID_VALUE");
     rx("@6214 GET sensor gain\r\n");wait_reply(6214,"UNKNOWN_PARAMETER");
-    assert(sensor_values[ATTO_GFID]==0xB1 && sensor_values[ATTO_TINT]==0x2D6 && sensor_values[ATTO_CINT]==0);
+    assert(sensor_values[ATTO_GFID]==0xB1 && sensor_values[ATTO_TINT]==0x5D6 && sensor_values[ATTO_CINT]==0);
     active_fps=60;
     rx("@6215 LIST sensor commands\r\n");wait_reply(6215,"SET sensor tint <0x000A-0x05D6>");
     rx("@6216 SET sensor tint 0x05d6\r\n");wait_reply(6216,"0x05D6");
@@ -493,7 +493,7 @@ def main():
                                 "value": "0x016D", "apply": "immediate", "persistent": True}
         assert replies[165]["apply"] == "runtime_only" and replies[165]["persistent"] is False
         assert replies[186]["ok"] is False
-        for name, limits, request in (("gfid", "0x0018-0x00DD", 6200), ("tint", "0x000A-0x02D6", 6204),
+        for name, limits, request in (("gfid", "0x0018-0x00DD", 6200), ("tint", "0x000A-0x05D6", 6204),
                                       ("cint", "0x0000-0x0005", 6208)):
             for listing in (102, 104):
                 assert f"GET sensor {name}" in replies[listing]["commands"]

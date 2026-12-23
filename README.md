@@ -176,18 +176,20 @@ Shutter control
 0. Back
 ```
 
-在 `CFG Setting -> Liveview setting` 設定 `fps` 和 `startup_skip_frames`。開機或重啟 Liveview 時，SoC 依 `fps` 選擇 ATTO640 模式，VCAP 輸入和 UVC 宣告使用同一幀率。一般預覽逐張處理收到的影格。實際 USB 預覽速度仍取決於影像處理和傳輸。
+在 `CFG Setting -> Liveview setting` 設定 `fps` 和 `startup_skip_frames`，開機或重啟 Liveview 後生效。ATTO640 和 VCAP 固定使用 60 FPS 的 `CTL_SEN_MODE_2`（HDAL 索引 1，MCLK 76,767,676 Hz、PCLK 19,191,919 Hz）。
 
-| CFG | HDAL 模式索引 | Driver 模式 | MCLK (Hz) | PCLK (Hz) |
-|---|---|---|---:|---:|
-| `fps=30` | 0 | `CTL_SEN_MODE_1` | 38,383,838 | 9,595,960 |
-| `fps=60` | 1 | `CTL_SEN_MODE_2` | 76,767,676 | 19,191,919 |
+| CFG | APP 一般預覽 | UVC 宣告 |
+|---|---|---|
+| `fps=30` | 依 VCAP 時間戳每約 33.33 ms 取一張，穩定 60 FPS 輸入時約每兩張取一張 | 30 FPS |
+| `fps=60` | 逐張處理 | 60 FPS |
 
-部署時請同步更新 SDK 的 `code/hdal/ext_devices/sensor/sen_atto640/sen_atto640.c`，重建並載入 `nvt_sen_atto640.ko` 與對應的 APP。舊版單模式驅動不支援這組索引。兩種模式都使用 `0x0040=0x57` 和 GSK `0x167` 初始化。VCAP 啟動後、啟動 FFC 前，韌體依 CFG 套用 GSK、GFID、TINT、CINT。設定為 `off` 或未列出的欄位會保留初始化值。
+APP 在 CPU BPR 和後續校正前釋放略過的影格。當來源低於目標幀率時，APP 保留收到的影格。手動校正、BPR 校正擷取與校正用 RAW 複製可直接取得影格，FFC 也獨立取像。實際 USB 預覽速度仍取決於感測器、影像處理和傳輸。
+
+`Driver/sen_atto640.c` 保留 30 FPS 的 `CTL_SEN_MODE_1` 和 60 FPS 的 `CTL_SEN_MODE_2`。板端需使用支援索引 1 的雙模式 `nvt_sen_atto640.ko`。兩種模式都使用 `0x0040=0x57` 和 GSK `0x167` 初始化。VCAP 啟動後、啟動 FFC 前，韌體依 CFG 套用 GSK、GFID、TINT、CINT。設定為 `off` 或未列出的欄位會保留初始化值。
 
 Toolkit 的 **Serial Terminal → Sensor & Lens** 提供各欄位的 **Read** 與 **Write**。Write 會回讀驗證並儲存 CFG。UART 主選單 `9` 可用 `1–4` 切換欄位，`r` 讀取、`w` 試寫、`s` 寫入並儲存。詳細位址與範例見[感測器指令說明](docs/application_command_api.md#atto640-感測器暫存器)。
 
-舊 CFG 的 `runtime_skip_frames` 會被忽略，重新儲存設定時會移除。`startup_skip_frames` 只在啟動時略過不穩定的影格，預設 30 張，在 30／60 FPS 下約為 1／0.5 秒。
+舊 CFG 的 `runtime_skip_frames` 會被忽略，重新儲存設定時會移除。`startup_skip_frames` 只在啟動時略過不穩定的影格，預設 30 張。兩種輸出設定在 60 FPS 輸入下都約需 0.5 秒。
 
 Liveview 先等待感測器穩定 2 秒，再確認 JPEG 緩衝區可用。取不到緩衝區資訊或映射失敗時，啟動會失敗。啟動略幀期間，VCAP 首次取幀失敗後若連續約 2 秒仍取不到影格，系統會停止 Liveview。成功取得並釋放一張後會重新計時，整段略幀時間可以超過 2 秒。
 
@@ -239,7 +241,7 @@ CFG Setting
 
 所有手動調整的持久化參數都集中在這裡。目前應用 CFG 路徑為 `/mnt/userdata/tiffany_thermal.cfg`。各項設定依選單提示即時套用或在 Liveview Restart 後生效。舊版 CFG 中未識別的欄位會略過，下次儲存時只寫入目前支援的項目。所有 on/off 項目都會再要求明確輸入 `0: off` 或 `1: on`，不會直接反轉目前設定。
 
-- `Liveview setting` 提供感測器幀率（30 或 60 FPS）與 startup skip frames。
+- `Liveview setting` 提供輸出幀率（30 或 60 FPS）與 startup skip frames。
 - `BPR setting` 提供 BPR 開關與 Bright/Dark 校正門檻。
 - `Shutter / FFC setting` 提供 FFC 開關、週期性 FFC 間隔與關快門等待時間。
 - `NUC setting`：固定兩點 NUC enable；開關會立即套用。
@@ -292,11 +294,11 @@ agc_histogram_p1_p99_enable=0
 
 | Key | 說明 |
 |---|---|
-| `fps` | ATTO640 及 UVC 幀率，可設 `30` 或 `60`，預設 `30`，開機或重啟 Liveview 時生效。若裝置上的 CFG 寫入無效幀率，會提示並採用 30 FPS |
+| `fps` | APP 抽幀目標及 UVC 幀率，可設 `30` 或 `60`，預設 `30`，開機或重啟 Liveview 時生效。若裝置上的 CFG 寫入無效幀率，會提示並採用 30 FPS |
 | `startup_skip_frames` | 每次 Liveview Start／Restart 後先跳過的 frame 數，預設 `30` |
 | `sensor_gsk` | `off` 或 `0x0000–0x03FF` |
 | `sensor_gfid` | `off` 或 `0x0018–0x00DD` |
-| `sensor_tint` | `off` 或 `0x000A–0x02D6`（30 FPS）、`0x000A–0x05D6`（60 FPS）。超過 `0x0273` 可能降低實際幀率 |
+| `sensor_tint` | `off` 或 `0x000A–0x05D6`（兩種輸出幀率相同）。超過 `0x0273` 可能降低實際幀率 |
 | `sensor_cint` | `off` 或 `0x0000–0x0005`，對應 1–6 pF |
 | `nuc_correction` | NUC runtime on/off |
 | `bpr_correction` | CPU BPR 即時開關 |

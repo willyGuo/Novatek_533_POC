@@ -134,7 +134,7 @@ def main():
             < startup.index("bpr_load_table()") < startup.index("app_config_load(")
             < startup.index("hd_videocap_start(") < startup.index("hd_videoproc_start(")
             < startup.rindex("bpr_disable_isp()") < startup.index("uvc_output_start("))
-    preview = live[live.index("/* Returns whether this frame was submitted"):]
+    preview = live[live.index("static int liveview_process_live_frame("):]
     assert (preview.index("liveview_apply_bpr(") < preview.index("liveview_service_raw_copy(")
             < preview.index("tdc_apply(") < preview.index("nuc_apply("))
     ffc = live[live.index("/* Caller holds correction lock so both sets"):]

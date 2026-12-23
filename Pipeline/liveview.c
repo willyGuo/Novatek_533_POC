@@ -76,8 +76,7 @@
 ///////////////////////////////////////////////////////////////////////////////
 
 #define CAP_OUT_FMT     (HD_VIDEO_PXLFMT_RAW16 | HD_VIDEO_PIX_PACK_LSB)
-/* HDAL uses zero-based indices for CTL_SEN_MODE_1 and CTL_SEN_MODE_2. */
-#define ATTO640_MODE_30_FPS 0U
+/* HDAL uses zero-based indices. Both output rates use CTL_SEN_MODE_2. */
 #define ATTO640_MODE_60_FPS 1U
 #define CA_WIN_NUM_W    32
 #define CA_WIN_NUM_H    32
@@ -280,8 +279,8 @@ static HD_RESULT set_cap_param(HD_PATH_ID video_cap_path)
 	{
 		HD_VIDEOCAP_IN video_in_param = {0};
 
-		video_in_param.sen_mode = g_fps == LIVEVIEW_MAX_UVC_FPS ? ATTO640_MODE_60_FPS : ATTO640_MODE_30_FPS;
-		video_in_param.frc = HD_VIDEO_FRC_RATIO(g_fps, 1);
+		video_in_param.sen_mode = ATTO640_MODE_60_FPS;
+		video_in_param.frc = HD_VIDEO_FRC_RATIO(LIVEVIEW_CAPTURE_FPS, 1);
 		video_in_param.out_frame_num = HD_VIDEOCAP_SEN_FRAME_NUM_1;
 		ret = hd_videocap_set(video_cap_path, HD_VIDEOCAP_PARAM_IN, &video_in_param);
 		if (ret != HD_OK) {
@@ -2406,6 +2405,52 @@ static void liveview_service_raw_copy(VIDEO_LIVEVIEW *stream, HD_VIDEO_FRAME *fr
 	pthread_mutex_unlock(&g_raw_copy_lock);
 }
 
+typedef struct {
+	UINT64 next_us;
+	UINT64 previous_us;
+	UINT32 period_us;
+	int capture_clock;
+} VCAP_RATE_LIMIT;
+
+static VCAP_RATE_LIMIT liveview_vcap_rate_init(unsigned fps)
+{
+	VCAP_RATE_LIMIT rate = {0};
+	if (fps < LIVEVIEW_CAPTURE_FPS)
+		rate.period_us = 1000000U / fps;
+	return rate;
+}
+
+static int liveview_vcap_rate_skip(VCAP_RATE_LIMIT *limit,
+	const HD_VIDEO_FRAME *frame, int bypass_skip)
+{
+	if (!limit->period_us) return 0;
+	if (bypass_skip) {
+		limit->next_us = 0;
+		return 0;
+	}
+
+	int capture_clock = frame->timestamp != 0;
+	UINT64 now_us = capture_clock ? frame->timestamp : liveview_get_time_ms() * 1000U;
+	if (capture_clock != limit->capture_clock || now_us < limit->previous_us)
+		limit->next_us = 0;
+	limit->capture_clock = capture_clock;
+	limit->previous_us = now_us;
+	if (!now_us) {
+		limit->next_us = 0;
+		return 0;
+	}
+
+	/* Allow capture timestamp jitter without letting it shift future deadlines. */
+	if (limit->next_us > now_us && limit->next_us - now_us > 1000U)
+		return 1;
+	if (!limit->next_us || (now_us >= limit->next_us &&
+	    now_us - limit->next_us >= limit->period_us))
+		limit->next_us = now_us + limit->period_us;
+	else
+		limit->next_us += limit->period_us;
+	return 0;
+}
+
 /* Sample one in seven RAW attempts to cover both detail-filter phases.
  * Record successful submissions only. No printing or blocking on the RAW
  * thread; the menu copies the latest eight samples before formatting. */
@@ -2459,8 +2504,9 @@ static void raw_profile_print(void)
     printf("\n");
 }
 
-/* Returns whether this frame was submitted to VideoProc. */
-static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_frame)
+/* A submitted frame or an intentional skip succeeds. Only failures need backoff. */
+static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMIT *rate,
+	int record_frame)
 {
 	HD_VIDEO_FRAME vcap_video_frame = {0};
 	HD_VIDEO_FRAME tdc_video_frame;
@@ -2508,6 +2554,15 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 	correction_epoch = __atomic_load_n(&g_correction_calibration_generation, __ATOMIC_RELAXED);
 
 	const int bpr_bypassed = liveview_bpr_capture_active();
+	const int manual_calibration = g_manual_calibration_active;
+	/* Calibration and requested RAW copies need the next capture. Drop early
+	 * preview frames before CPU BPR, recording reservations or ISP submission. */
+	if (liveview_vcap_rate_skip(rate, &vcap_video_frame, bpr_bypassed || manual_calibration ||
+	    __atomic_load_n(&g_raw_copy_pending, __ATOMIC_ACQUIRE))) {
+		pthread_mutex_unlock(&g_manual_calibration_lock);
+		return liveview_cap_release(p_stream0) == HD_OK;
+	}
+
 	const int bpr_active = !bpr_bypassed && bpr_cpu_active();
 	if (bpr_active && liveview_apply_bpr(p_stream0, &vcap_video_frame) != HD_OK) {
 		printf("CPU BPR could not map or release the VCAP frame\n");
@@ -2516,7 +2571,6 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, int record_fra
 	}
 	/* NUC and normal Original RAW consume the same patched input. */
 	liveview_service_raw_copy(p_stream0, &vcap_video_frame);
-	const int manual_calibration = g_manual_calibration_active;
 	const int tdc_active = tdc_is_active();
 	const int nuc_enabled = nuc_is_enabled();
 	const int ffc_enabled = ffc_is_enabled();
@@ -2785,6 +2839,7 @@ static void *raw_pipeline_thread(void *arg)
 	VIDEO_LIVEVIEW* p_stream0 = (VIDEO_LIVEVIEW *)arg;
 	UINT64 tdc_next_update_ms = 0;
 	UINT64 next_shutter_ms = 0;
+	VCAP_RATE_LIMIT rate = liveview_vcap_rate_init(g_fps);
 	int startup_ffc_pending;
 
 	// Skip unstable frames once when the liveview pipeline starts.
@@ -2818,7 +2873,7 @@ static void *raw_pipeline_thread(void *arg)
 				(next_shutter_ms && liveview_get_time_ms() >= next_shutter_ms));
 			if (!due) {
 				/* VCAP paces successful frames. Back off only on failure. */
-				if (!liveview_process_live_frame(p_stream0, 1))
+				if (!liveview_process_live_frame(p_stream0, &rate, 1))
 					usleep(100);
 				continue;
 			}
@@ -2827,7 +2882,7 @@ static void *raw_pipeline_thread(void *arg)
 		/* Finish the current PC file without starting another transfer.
 		 * Leave explicit requests queued until we can service them. */
 		if (raw_recording_transfer_pending()) {
-			liveview_process_live_frame(p_stream0, 0);
+			liveview_process_live_frame(p_stream0, &rate, 0);
 			continue;
 		}
 		if (requested) {
@@ -2844,6 +2899,7 @@ static void *raw_pipeline_thread(void *arg)
 			liveview_run_shutter_calibration_cycle(p_stream0, &tdc_next_update_ms,
 				requested, force_ffc, capture);
 		__atomic_store_n(&g_shutter_calibrating, 0, __ATOMIC_RELEASE);
+		rate.next_us = 0;
 
 		if (requested) {
 			liveview_finish_ffc_test(result);
@@ -2985,14 +3041,14 @@ static void liveview_apply_startup_sensor(void)
 			printf("Startup %s 0x%04X skipped: read failed\n", label, (unsigned)requested);
 			continue;
 		}
-		int result = atto_sensor_write(i, (uint16_t)requested, g_fps);
+		int result = atto_sensor_write(i, (uint16_t)requested, LIVEVIEW_CAPTURE_FPS);
 		if (result == ATTO_RESTORE_FAILED) {
 			printf("Startup %s restore failed. Restart Liveview.\n", label);
 			break;
 		}
 		if (!result) {
 			printf("Startup %s applied: 0x%04X\n", label, (unsigned)requested);
-		} else if (!atto_sensor_write(i, previous, g_fps)) {
+		} else if (!atto_sensor_write(i, previous, LIVEVIEW_CAPTURE_FPS)) {
 			printf("Startup %s 0x%04X failed; restored 0x%04X\n",
 			       label, (unsigned)requested, (unsigned)previous);
 		} else if (!atto_sensor_read(i, &actual)) {
@@ -4164,7 +4220,7 @@ int liveview_write_sensor(ATTO_SENSOR_FIELD field, uint16_t value)
 
     liveview_control_lock();
     if (!liveview_manual_calibration_busy())
-        result = atto_sensor_write(field, value, g_fps);
+        result = atto_sensor_write(field, value, LIVEVIEW_CAPTURE_FPS);
     liveview_control_unlock();
     return result;
 }

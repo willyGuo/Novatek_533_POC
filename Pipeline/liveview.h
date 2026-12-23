@@ -5,6 +5,8 @@
 #include "../Driver/I2C/atto_sensor.h"
 #include "../Correction/TDC/tdc_diagnostic.h"
 
+/* Sensor timing is fixed. The configured FPS controls APP sampling and UVC. */
+#define LIVEVIEW_CAPTURE_FPS 60U
 #define LIVEVIEW_MIN_UVC_FPS 30U
 #define LIVEVIEW_MAX_UVC_FPS 60U
 

@@ -750,13 +750,12 @@ static int app_list_commands(const char *module,char *out,size_t capacity)
             app_list_item(out,capacity,&used,&first,text)) return -1;
     }
     if (all || !strcmp(module, "sensor")) {
-        unsigned fps = liveview_get_fps();
         for (unsigned i = 0; i < ATTO_SENSOR_COUNT; ++i) {
             const ATTO_SENSOR_SPEC *spec = &atto_sensor_specs[i];
             snprintf(text, sizeof(text), "GET sensor %s", spec->name);
             if (app_list_item(out, capacity, &used, &first, text)) return -1;
             snprintf(text, sizeof(text), "SET sensor %s <0x%04X-0x%04X>",
-                     spec->name, (unsigned)spec->minimum, atto_sensor_max(i, fps));
+                     spec->name, (unsigned)spec->minimum, atto_sensor_max(i, LIVEVIEW_CAPTURE_FPS));
             if (app_list_item(out, capacity, &used, &first, text)) return -1;
         }
     }
@@ -912,7 +911,7 @@ runtime_reply:
         const char *error = NULL;
         if (writing) {
             if ((strncmp(cmd.value, "0x", 2) && strncmp(cmd.value, "0X", 2)) ||
-                parse_sensor_hex(cmd.value, cmd.sensor, liveview_get_fps(), &current))
+                parse_sensor_hex(cmd.value, cmd.sensor, LIVEVIEW_CAPTURE_FPS, &current))
                 error = "INVALID_VALUE";
             else
                 error = app_config_set_sensor(cmd.sensor, current, 1);

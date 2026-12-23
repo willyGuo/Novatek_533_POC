@@ -18,6 +18,7 @@ TEST = r'''
 #include <linux/i2c-dev.h>
 #include "Device/SensorTemp/sensor_temp.h"
 #include "Driver/I2C/i2c.h"
+#include "Pipeline/liveview.h"
 
 static const char *adc = "1500\n";
 static int i2c_completed = 2;
@@ -26,7 +27,6 @@ static uint8_t regs[256] = {[0x40]=0x57, [0x4B]=0xAE, [0x4C]=2, [0x4F]=2, [0x50]
 static unsigned gsk_reads, gsk_writes, fail_gsk_write, sensor_writes;
 static int fail_gsk_read, fail_once = -1, drop_once = -1, fail_release;
 static int overrides[ATTO_SENSOR_COUNT] = {-1, -1, -1, -1};
-static unsigned g_fps = 30;
 static int app_config_startup_sensor(ATTO_SENSOR_FIELD field) { return overrides[field]; }
 
 /* Startup sensor implementation */
@@ -152,6 +152,9 @@ int main(void)
     overrides[ATTO_CINT]=0;
     liveview_apply_startup_sensor();
     assert(regs[0x4F]==1 && regs[0x50]==0x23 && regs[0x5C]==5 && regs[0x40]==0x83);
+    overrides[ATTO_TINT]=0x05D6;
+    liveview_apply_startup_sensor();
+    assert(regs[0x4F]==5 && regs[0x50]==0xD6 && regs[0x5C]==5);
     assert(!atto_sensor_write(ATTO_TINT,0x2D6,30));
     assert(!atto_sensor_write(ATTO_TINT,0x5D6,60));
     assert(!atto_sensor_write(ATTO_TINT,10,60));

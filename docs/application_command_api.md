@@ -106,12 +106,12 @@ SET sensor cint 0x0005
 |---|---|---|---|
 | `gsk` | `sensor_gsk` | `0x004C[1:0]`、`0x004D[7:0]` | 沿用 `0x0000–0x03FF` |
 | `gfid` | `sensor_gfid` | `0x004B[7:0]` | `0x0018–0x00DD`，原廠建議用預設 `0x00AE` |
-| `tint` | `sensor_tint` | `0x004F[5:0]`、`0x0050[7:0]` | 30 FPS 為 `0x000A–0x02D6`，60 FPS 為 `0x000A–0x05D6`，單位為 PSYNC 週期 |
+| `tint` | `sensor_tint` | `0x004F[5:0]`、`0x0050[7:0]` | `0x000A–0x05D6`（兩種輸出幀率相同），單位為 PSYNC 週期 |
 | `cint` | `sensor_cint` | `0x0040[6:4]` | `0x0000–0x0005` 依序對應 1–6 pF |
 
 依據 Lynred UG038 Issue 06 第 23、31、37–39、41、43–44 頁。TINT 依表 15 的位元配置與表 22 的 `TINT[13:8]` 使用高位元組的低 6 bits。寫入時暫停 `0x005C` 的 `I2C_DIFF_EN`，驗證兩個位元組後恢復，保留 START_SEQ 和 WINDOW。CINT 輸入未移位的 GAIN 欄位碼。例如 `0x0040` 原值 `0x57`，設定 `cint=0x0002` 後得到 `0x27`，即 3 pF。
 
-**TINT 與幀率**　依表 4，640 欄且 `USER_INTERLINE=0` 時，TINT 小於 628 時每列使用 665 個時脈，從 628 起則為 `TINT + 41`。超過預設 `0x0273` 可能降低實際幀率。上限以 `floor(PCLK × 80 µs) − 41` 計算，採用本專案兩個模式的 PCLK 9,595,960 和 19,191,919 Hz。寫入前會再讀取 `0x0062` 加入額外行間隔。實際板端時脈需與設定相符。若已儲存的 TINT 超過 `0x02D6`，請先調低再切換到 30 FPS。待重啟期間，儲存的 TINT 需同時符合目前模式與 CFG 內的 FPS。
+**TINT 與幀率**　依表 4，640 欄且 `USER_INTERLINE=0` 時，TINT 小於 628 時每列使用 665 個時脈，從 628 起則為 `TINT + 41`。超過預設 `0x0273` 可能降低實際幀率。兩種輸出設定的感測器都固定在 `CTL_SEN_MODE_2`，PCLK 為 19,191,919 Hz。TINT 上限為 `floor(PCLK × 80 µs) − 41 = 1494`（`0x05D6`）。寫入前會再讀取 `0x0062` 加入額外行間隔。切換輸出幀率時可保留原 TINT。
 
 **讀寫與儲存**　GET 讀取感測器目前值，回覆 `apply:"runtime_only"`、`persistent:false`。SET 接受帶 `0x` 的十六進位值，寫入後回讀驗證，並儲存至 `/mnt/userdata/tiffany_thermal.cfg`。兩者成功後才回覆以下結果。
 
@@ -151,9 +151,9 @@ SET sensor cint 0x0005
 `tdc_active` 表示至少一個元件正在套用補償，`sensor_active` 與 `lens_active` 顯示各自的套用狀態。`SET tdc sensor_enable 0` 或 `SET tdc lens_enable 0` 各自關閉該元件，存檔後排程背景更新。後續溫度讀取失敗時沿用最近一次有效補償表。
 `SET tdc sensor_reference_temperature_c 26.5` 和 `SET tdc lens_reference_temperature_c 30.0` 分別保存兩個元件的參考溫度。在 TDC 啟用時，存檔成功後就要求背景重算，完成後於影格間切換。兩者的範圍皆為 −40.0 至 125.0°C，步進 0.1°C，預設 25.0°C。`GET tdc status` 回傳目前補償表使用的值，有有效表且已保存的值仍待套用時，`reference_update_pending` 為 `true`。
 
-`SET liveview fps 30` 或 `SET liveview fps 60` 儲存感測器和 UVC 共用的幀率。`GET liveview fps` 讀取保存值，`GET liveview status` 回報目前套用的設定。舊 CFG 的 `runtime_skip_frames` 會被忽略，GET 和 SET 均不再支援此參數。
+`SET liveview fps 30` 或 `SET liveview fps 60` 儲存 APP 抽幀目標與 UVC 宣告幀率。`GET liveview fps` 讀取保存值，`GET liveview status` 回報目前套用的設定。舊 CFG 的 `runtime_skip_frames` 會被忽略，GET 和 SET 均不再支援此參數。
 
-執行 `EXEC liveview RESTART` 或重新開機後，VCAP 依設定選擇 ATTO640 的 30 或 60 FPS 模式。USB 重新列舉後，使用對應幀率開啟 640×480 MJPEG 預覽。
+執行 `EXEC liveview RESTART` 或重新開機後，VCAP 固定以 ATTO640 的 60 FPS 模式取像。選擇 30 FPS 時由 APP 依時間戳抽幀，60 FPS 時逐張處理。USB 重新列舉後，使用對應幀率開啟 640×480 MJPEG 預覽。
 
 `SET ffc startup_enable 0` 或 `SET ffc startup_enable 1` 只儲存下次 Liveview 啟動時的校正設定。即使在啟動略幀期間修改，本次啟動仍使用先前載入的值。
 

@@ -60,13 +60,12 @@ static void sensor_menu_run(void)
 			}
 		} else if (!strcmp(line, "w") || !strcmp(line, "W") || !strcmp(line, "s") || !strcmp(line, "S")) {
 			int persist = line[0] == 's' || line[0] == 'S';
-			unsigned fps = liveview_get_fps();
 			snprintf(prompt, sizeof(prompt), "%s (%04X-%04X%s) = 0x", spec->label,
-			         (unsigned)spec->minimum, atto_sensor_max(field, fps),
+			         (unsigned)spec->minimum, atto_sensor_max(field, LIVEVIEW_CAPTURE_FPS),
 			         field == ATTO_CINT ? ", 0..5 = 1..6 pF" : "");
 			if (sensor_read_line(prompt, line, sizeof(line)))
 				return;
-			if (parse_sensor_hex(line, field, fps, &value)) {
+			if (parse_sensor_hex(line, field, LIVEVIEW_CAPTURE_FPS, &value)) {
 				printf("Invalid %s value\n", spec->label);
 				continue;
 			}

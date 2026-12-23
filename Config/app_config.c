@@ -330,9 +330,8 @@ static int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char
 			config->sensor[i] = SENSOR_OVERRIDE_OFF;
 			if (!strcmp(value, "off"))
 				return 0;
-			/* fps can appear later. Check the selected mode after parsing. */
 			if (value[0] != '0' || (value[1] != 'x' && value[1] != 'X') ||
-			    cfg_parse_long(value, &int_value) || !atto_sensor_valid(i, int_value, LIVEVIEW_MAX_UVC_FPS))
+			    cfg_parse_long(value, &int_value) || !atto_sensor_valid(i, int_value, LIVEVIEW_CAPTURE_FPS))
 				return -1;
 			config->sensor[i] = (int)int_value;
 			return 0;
@@ -452,12 +451,6 @@ static int cfg_apply_runtime(const APP_CONFIG_VALUES *config)
 	return apply_result;
 }
 
-static int cfg_tint_valid(const APP_CONFIG_VALUES *config)
-{
-	return config->sensor[ATTO_TINT] == SENSOR_OVERRIDE_OFF ||
-	       atto_sensor_valid(ATTO_TINT, config->sensor[ATTO_TINT], config->fps);
-}
-
 static int app_config_load_impl(void)
 {
 	FILE *fp;
@@ -548,11 +541,6 @@ static int app_config_load_impl(void)
         printf("Invalid Histogram percentile combination; keeping previous Histogram parameters\n");
         loaded_config.histogram_p1_p99 = g_app_config.histogram_p1_p99;
     }
-	if (!cfg_tint_valid(&loaded_config)) {
-		printf("Ignoring sensor_tint=0x%04X for %u FPS\n",
-		       (unsigned)loaded_config.sensor[ATTO_TINT], loaded_config.fps);
-		loaded_config.sensor[ATTO_TINT] = SENSOR_OVERRIDE_OFF;
-	}
 	loaded_config.initialized = 1;
 	g_app_config = loaded_config;
 
@@ -652,12 +640,6 @@ static int app_config_update_text_impl(const char *key, const char *value_text)
 	ret = cfg_store_pair(&g_app_config, key, value_text);
 	if (ret != 0) {
 		printf("invalid CFG setting %s=%s\n", key, value_text);
-		g_app_config = old_config;
-		return -1;
-	}
-	if (!cfg_tint_valid(&g_app_config)) {
-		printf("Set TINT to at most 0x%04X before selecting %u FPS\n",
-		       atto_sensor_max(ATTO_TINT, g_app_config.fps), g_app_config.fps);
 		g_app_config = old_config;
 		return -1;
 	}
@@ -904,7 +886,7 @@ static int app_config_liveview_menu_run(void)
         APP_CONFIG_VALUES view=cfg_snapshot();
 		printf("----------------------------------------\n");
 		printf("Liveview setting\n");
-		printf("1. Sensor FPS (30 or 60)\n");
+		printf("1. Output FPS (30 or 60)\n");
 		printf("2. Startup skip frames\n");
 		printf("0. Back\n");
 		printf("----------------------------------------\n");
@@ -915,7 +897,7 @@ static int app_config_liveview_menu_run(void)
 		option = menu_read_option();
 		switch (option) {
 		case 1:
-			printf("Sensor FPS (30 or 60, pending CFG %u)\n", view.fps);
+			printf("Output FPS (30 or 60, pending CFG %u)\n", view.fps);
 			option = menu_read_option();
 			if (option != -1 && option != MENU_OPTION_REFRESH)
 				ret = app_config_update_int("fps", option);
@@ -1557,9 +1539,7 @@ const char *app_config_set_sensor(ATTO_SENSOR_FIELD field, uint16_t value, int p
 		error = "CFG_RESTART_REQUIRED";
 		goto done;
 	}
-	/* A saved FPS change can differ from the mode running right now. */
-	if (!atto_sensor_valid(field, value, liveview_get_fps()) ||
-	    (persist && !atto_sensor_valid(field, value, g_app_config.fps))) {
+	if (!atto_sensor_valid(field, value, LIVEVIEW_CAPTURE_FPS)) {
 		error = "INVALID_VALUE";
 		goto done;
 	}
@@ -1705,7 +1685,7 @@ static int cfg_validate_upload(const char *path)
 	int read_error = ferror(fp);
 	if (fclose(fp) || read_error || agc_weighted_validate_params(&candidate.weighted))
 		return -1;
-	return cfg_tint_valid(&candidate) ? 0 : APP_CONFIG_INVALID_SENSOR;
+	return 0;
 }
 
 int app_config_install_file(const char *temporary)

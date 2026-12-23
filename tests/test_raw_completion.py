@@ -613,7 +613,7 @@ typedef struct { UINT64 timestamp, count; HD_COMMON_MEM_VB_BLK blk; UINTPTR phy_
         request_end = source.index('\n}', request_start) + 2
         copy_start = d
         copy_end = source.index('\n}', copy_start) + 2
-        profile = source[source.index("enum { RAW_PROFILE_SAMPLES"):source.index("/* Returns whether this frame was submitted")]
+        profile = source[source.index("enum { RAW_PROFILE_SAMPLES"):source.index("static int liveview_process_live_frame(")]
         unit.write_text(PREFIX +
                         "\n#define clock_gettime raw_deadline_clock\n" + source[a:b] +
                         "#undef clock_gettime\n" + RAW_COPY_PREFIX +

@@ -158,12 +158,14 @@ int main(void) {
     load_profile("sensor_gfid=0x0018\nsensor_tint=0x05d6\nsensor_cint=0x0000\nfps=60\nsensor_gsk=0x0167\n");
     assert(app_config_startup_sensor(ATTO_GFID)==0x18 && app_config_startup_sensor(ATTO_TINT)==0x5d6);
     assert(app_config_startup_sensor(ATTO_CINT)==0 && app_config_startup_sensor(ATTO_GSK)==0x0167);
-    assert(app_config_set_remote("fps","30")<0);
+    assert(app_config_set_remote("fps","30")==0 && host_fps==60);
+    assert(app_config_set_sensor(ATTO_TINT,0x05D6,1)==NULL);
+    assert(app_config_load()==0 && host_fps==30 && app_config_startup_sensor(ATTO_TINT)==0x05D6);
+    assert(app_config_set_sensor(ATTO_TINT,0x02D7,0)==NULL);
     assert(app_config_set_sensor(ATTO_GFID,0xDD,1)==NULL);
     assert(app_config_set_sensor(ATTO_TINT,10,1)==NULL);
     assert(app_config_set_sensor(ATTO_CINT,5,1)==NULL);
-    assert(app_config_set_remote("fps","30")==0 && host_fps==60);
-    assert(!strcmp(app_config_set_sensor(ATTO_TINT,0x02D7,1),"INVALID_VALUE"));
+    assert(!strcmp(app_config_set_sensor(ATTO_TINT,0x05D7,1),"INVALID_VALUE"));
     assert(app_config_load()==0 && host_fps==30);
     assert(app_config_startup_sensor(ATTO_GFID)==0xDD && app_config_startup_sensor(ATTO_TINT)==10);
     assert(app_config_startup_sensor(ATTO_CINT)==5 && app_config_startup_sensor(ATTO_GSK)==0x0167);
@@ -180,7 +182,7 @@ int main(void) {
         assert(host_sensor[i]==previous && app_config_startup_sensor(i)==saved);
         assert(app_config_load()==0 && app_config_startup_sensor(i)==saved);
     }
-    load_profile("sensor_gfid=0x00DE\nsensor_tint=0x02d7\nfps=30\nsensor_cint=0x06\n");
+    load_profile("sensor_gfid=0x00DE\nsensor_tint=0x05d7\nfps=30\nsensor_cint=0x06\n");
     for (unsigned i=0;i<ATTO_SENSOR_COUNT;++i) assert(app_config_startup_sensor(i)==-1);
     load_profile("sensor_gfid=0xAE\nsensor_tint=0x273\nsensor_cint=0x3\n");
     load_profile("sensor_gfid=off\nsensor_tint=off\n");
@@ -277,7 +279,7 @@ int main(void) {
     assert(g_app_config.fps==30 && host_fps==30);
     load_profile("fps=30\nruntime_skip_frames=3\n");
     assert(g_app_config.fps==30 && host_fps==30);
-    puts("PASS: CFG, direct update and UART menu enforce the two sensor rates and restart semantics");
+    puts("PASS: CFG, direct update and UART menu enforce the two output rates and restart semantics");
     assert(app_config_set_remote("runtime_skip_frames","2")<0);
     assert(app_config_get_int("runtime_skip_frames",&value)<0);
     assert(app_config_set_remote("sensor_fps","60")<0);
@@ -466,7 +468,7 @@ int main(void) {
     char staged[512];snprintf(staged,sizeof(staged),"%s/import.cfg",APP_CONFIG_DIR);
     int before_apply=host_apply_calls;
     assert(app_config_install_file(staged)==-1);
-    const char *bad_sensor[]={"sensor_cint=0x06", "sensor_tint=0x2d7\nfps=30", "sensor_gfid=AE"};
+    const char *bad_sensor[]={"sensor_cint=0x06", "sensor_tint=0x5d7\nfps=30", "sensor_gfid=AE"};
     for (unsigned i=0;i<3;++i) {
         FILE *invalid=fopen(staged,"wb");assert(invalid);
         assert(fputs(bad_sensor[i],invalid)!=EOF && !fclose(invalid));
@@ -514,10 +516,11 @@ int main(void) {
     assert(app_config_set_remote("tdc_sensor_enable","1")==0);
     assert(app_config_set_remote("tdc_lens_enable","1")==0);
     incoming=fopen(staged,"wb");assert(incoming);
-    assert(fputs("# fps=45\nunknown=1\nruntime_skip_frames=5\n",incoming)!=EOF && !fclose(incoming));
+    assert(fputs("# fps=45\nunknown=1\nruntime_skip_frames=5\nsensor_tint=0x05D6\nfps=30\n",incoming)!=EOF && !fclose(incoming));
     assert(app_config_install_file(staged)==0);
     assert(host_tdc_sensor_enable && host_tdc_lens_enable);
     assert(app_config_load()==0 && host_fps==30);
+    assert(app_config_startup_sensor(ATTO_TINT)==0x05D6);
     assert(!host_tdc_sensor_enable && !host_tdc_lens_enable);
     puts("PASS: restart defaults omitted TDC switches to off after whole-file upload");
     /* A cold start and a restart from 60 FPS must agree on a hand-edited invalid file. */

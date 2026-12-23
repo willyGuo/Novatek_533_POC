@@ -102,7 +102,7 @@ uint32_t virtual_com_session(void) { return 5; }
 void liveview_control_lock(void) {}
 void liveview_control_unlock(void) {}
 AGC_MODE agc_mode_get(void) { return active_agc; }
-static unsigned g_startup_skip_frames;
+static unsigned g_startup_skip_frames, g_fps=30;
 static int g_shutter_calibrating;
 static int preview_only, calibrated, resumed, mock_transfer_pending;
 static int raw_submit_failure, sleep_calls;
@@ -168,8 +168,9 @@ static int liveview_run_shutter_calibration_cycle(VIDEO_LIVEVIEW *s,UINT64 *next
     ++calibrated;
     return fail_cycle ? -1 : 0;
 }
-static int liveview_process_live_frame(VIDEO_LIVEVIEW *s,int record_frame)
+static int liveview_process_live_frame(VIDEO_LIVEVIEW *s,VCAP_RATE_LIMIT *rate,int record_frame)
 {
+    assert(rate->period_us==33333 && !rate->next_us);
     if (record_frame) {
         assert(calibrated==1 && !g_shutter_calibrating);
         if (raw_submit_failure) {
@@ -181,6 +182,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *s,int record_frame)
     } else {
         assert(!calibrated && raw_recording_transfer_pending() && mock_transfer_pending);
         ++preview_only;
+        rate->next_us = 123456; /* FFC must restart the cadence. */
         /* Model the USB worker finishing its current file during preview. */
         pthread_mutex_lock(&g_snapshot_writer.lock);
         g_raw_recording.job=0;
@@ -523,6 +525,7 @@ def main():
     writer += "static SNAPSHOT_WRITER g_snapshot_writer={.lock=PTHREAD_MUTEX_INITIALIZER,.cond=PTHREAD_COND_INITIALIZER};\n"
     writer += "static LIVEVIEW_FFC_RAW_CAPTURE *g_ffc_raw_owner;\n"
     selected = section(source, "static const char *raw_stage_name(", "static int liveview_run_ffc_gfx_test(")
+    selected += section(source, "typedef struct {\n\tUINT64 next_us;", "static int liveview_vcap_rate_skip(")
     worker = section(source, "static void *raw_pipeline_thread(void *arg)\n{", "static void liveview_jpeg_failure(")
     capture_gate = section(source, "/* A request arriving after the source return",
                            "/* A processed frame no longer depends")
