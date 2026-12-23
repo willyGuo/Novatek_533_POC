@@ -241,8 +241,11 @@ static void execute_file(uint32_t id,char *arguments)
                                     number(strtok_r(NULL," \t",&save),&crc))) ||
             strtok_r(NULL," \t",&save)) { error_response(id,"BAD_FILE_REQUEST");return; }
         liveview_control_lock();
+        int joint = !download && !strcmp(kind, "nuc_kb_bpr");
         int nuc_pair = !download && !strcmp(kind, "nuc_kb_x8");
-        if (nuc_epoch && !nuc_pair)
+        if (joint && !nuc_epoch)
+            error = "NUC_WRONG_PHASE";
+        else if (nuc_epoch && !nuc_pair && !joint)
             error = "NUC_BUSY";
         else if (nuc_epoch && nuc_calibration_phase() != NUC_WAIT_PAIR)
             error = "NUC_WRONG_PHASE";
@@ -295,10 +298,11 @@ static void execute_file(uint32_t id,char *arguments)
         if (number(text_id,&token) || strtok_r(NULL," \t",&save)) { error_response(id,"BAD_FILE_REQUEST");return; }
         CFG_UPLOAD_INFO info=*cfg_upload_info();
         int dpc = info.kind && !strcmp(info.kind, "dpc");
+        int joint = info.kind && !strcmp(info.kind, "nuc_kb_bpr");
         int nuc_kb = info.kind && !strcmp(info.kind, "nuc_kb_x8");
         int shading = info.kind && !strcmp(info.kind, "ffc_shading");
         int tdc = info.kind && (!strcmp(info.kind, "tdc_sensor") || !strcmp(info.kind, "tdc_lens"));
-        int activate_nuc = nuc_kb && nuc_epoch;
+        int activate_nuc = (nuc_kb || joint) && nuc_epoch;
         const char *apply = "restart";
         liveview_control_lock();
         error = download ? file_download_end(token, virtual_com_session()) :
@@ -328,7 +332,8 @@ static void execute_file(uint32_t id,char *arguments)
             response(id,json);
             return;
         }
-        const char *completed = dpc ? "dpc_upload" : nuc_kb ? "nuc_kb_upload" :
+        const char *completed = joint ? "nuc_kb_bpr_upload" :
+            dpc ? "dpc_upload" : nuc_kb ? "nuc_kb_upload" :
             shading ? "ffc_shading_upload" : tdc ? "tdc_table_upload" : "cfg_upload";
         snprintf(json,sizeof(json),"{\"ok\":true,\"completed\":\"%s\",\"upload_id\":%u,\"path\":\"%s\",\"bytes\":%u,\"crc32\":%u,\"apply\":\"%s\"}",
             completed,info.id,info.target,info.received,info.crc,apply);
@@ -549,7 +554,8 @@ static void execute_hello(uint32_t id)
     snprintf(json,sizeof(json),"{\"ok\":true,\"protocol\":1,\"device\":\"NT533\",\"firmware\":\"%s\","
         "\"link_session\":%u,\"width\":640,\"height\":480,\"container_bits\":16,\"sensor_bits\":12,"
         "\"raw_chunk\":%u,\"raw_ack\":true,\"record_crc_retry\":true,\"snapshot_crc_retry\":true,"
-        "\"firmware_dfu\":%s,\"nuc_raw_calibration\":true,\"ffc_raw_capture\":true,"
+        "\"firmware_dfu\":%s,\"nuc_raw_calibration\":true,\"nuc_unpatched_raw\":true,"
+        "\"nuc_bpr_calibration\":true,\"ffc_raw_capture\":true,"
         "\"bpr_capture\":true,\"tdc_raw_calibration\":true,\"tdc_capture_component\":true,\"table_upload\":true,"
         "\"bpr_crc_retry\":true,\"nuc_crc_retry\":true,\"calibration_file_retry\":true,"
         "\"sensor_temperature\":true,\"lens_temperature\":true,"

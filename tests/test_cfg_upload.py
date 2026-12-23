@@ -64,6 +64,14 @@ static void check_download(const char *kind, const char *expected, uint32_t size
 }
 const char *ffc_install_shading_file(const char *path)
 { return config_file_commit(path, FFC_SHADING_PATH) ? "FFC_SHADING_SAVE_FAILED" : NULL; }
+static int phase;
+int nuc_calibration_phase(void) { return phase; }
+const char *nuc_install_calibration_bundle(const char *path)
+{
+    (void)path;
+    assert(0 && "corrupt or cancelled joint upload must not reach installation");
+    return NULL;
+}
 const char *nuc_install_table_pair(const char *path, int activate)
 {
     assert(!activate);
@@ -140,6 +148,24 @@ int main(int argc,char **argv)
     f=fopen(NUC_DIR "/K_q7.bin","wb");assert(f);fwrite(pair,1,NUC_TABLE_BYTES,f);fclose(f);
     f=fopen(NUC_DIR "/B_x8.bin","wb");assert(f);fwrite(pair+NUC_TABLE_BYTES,1,NUC_TABLE_BYTES,f);fclose(f);
     check_download("nuc_kb_x8",pair,sizeof(pair));
+    static char bundle[2U*NUC_TABLE_BYTES+BPR_DPC_TABLE_BYTES];
+    memcpy(bundle,pair,sizeof(pair));
+    memcpy(bundle+sizeof(pair),dpc,sizeof(dpc));
+    assert(!strcmp(file_download_begin("nuc_kb_bpr",7,51),"UNSUPPORTED_FILE_TYPE"));
+    assert(!strcmp(cfg_upload_begin("nuc_kb_bpr",sizeof(bundle),0,7,51),"NUC_WRONG_PHASE"));
+    phase=NUC_WAIT_PAIR;
+    assert(!strcmp(cfg_upload_begin("nuc_kb_bpr",sizeof(pair),0,7,51),"UPLOAD_SIZE_REJECTED"));
+    assert(!cfg_upload_begin("nuc_kb_bpr",sizeof(bundle),vcom_crc32(0,bundle,sizeof(bundle))^1U,7,51));
+    chunks(bundle,sizeof(bundle),51);
+    assert(!strcmp(cfg_upload_end(51,7,1),"UPLOAD_LENGTH_OR_CRC"));
+    assert(!cfg_upload_begin("nuc_kb_bpr",sizeof(bundle),0,7,52));
+    chunks(bundle,256,52);
+    cfg_upload_abort();
+    assert(!cfg_upload_active());
+    check_download("nuc_kb_x8",pair,sizeof(pair));
+    equals(BPR_DPC_PATH,dpc,sizeof(dpc));
+    phase=NUC_IDLE;
+    puts("PASS: joint calibration rejects wrong phase, short payload, CRC damage and abort");
     static char shading[FFC_SHADING_FILE_BYTES] = {'F','F','C','S'};
     assert(!strcmp(cfg_upload_begin("ffc_shading",sizeof(shading)-1,0,7,46),"UPLOAD_SIZE_REJECTED"));
     assert(!cfg_upload_begin("ffc_shading",sizeof(shading),vcom_crc32(0,shading,sizeof(shading)),7,46));

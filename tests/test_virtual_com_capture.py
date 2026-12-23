@@ -45,7 +45,7 @@ static UINT64 liveview_get_time_ms(void) { return clock_ms; }
 static pthread_mutex_t g_shutter_calibration_lock=PTHREAD_MUTEX_INITIALIZER;
 static GPIO_SHUTTER_STATE shutter_state=GPIO_SHUTTER_OPEN;
 GPIO_SHUTTER_STATE gpio_shutter_get_state(void) { return shutter_state; }
-static int copy_active_raw_frame(VIDEO_LIVEVIEW *stream,const HD_VIDEO_FRAME *f,unsigned char *out,size_t n) { (void)stream; assert(f && n==8);memcpy(out,f->data,n);return 0; }
+static int copy_active_raw_frame(VIDEO_LIVEVIEW *stream,const HD_VIDEO_FRAME *f,unsigned char *out,size_t n,int repair) { (void)stream; assert(f && n==8 && !repair);memcpy(out,f->data,n);return 0; }
 static int snapshot_get_next_id(UINT32 *out) { *out=1;return 0; }
 static pthread_mutex_t pc_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pc_cond=PTHREAD_COND_INITIALIZER;
@@ -195,7 +195,7 @@ MAIN = r'''
 static void submit_recording(HD_VIDEO_FRAME *input, HD_VIDEO_FRAME *corrected, HD_VIDEO_FRAME *agc)
 {
     if (raw_recording_reserve(g_raw_recording.bpr_capture))
-        raw_recording_queue(&g_liveview.stream[0], input, corrected, agc);
+        raw_recording_queue(&g_liveview.stream[0], input, corrected, agc, 0);
 }
 static void wait_pc(void)
 {
@@ -396,7 +396,7 @@ static void test_raw_capture_without_agc_output(HD_VIDEO_FRAME *input, HD_VIDEO_
     pthread_mutex_unlock(&g_snapshot_writer.lock);
     assert(liveview_remote_snapshot(0,308)==LIVEVIEW_RAW_START_BUSY);
     assert(liveview_remote_record_start(1,1,309)==LIVEVIEW_RAW_START_BUSY);
-    raw_recording_queue(stream,input,corrected,agc);
+    raw_recording_queue(stream,input,corrected,agc,0);
     assert(!g_snapshot_writer.busy && !g_raw_recording.job && !g_snapshot_writer.pending);
     active_agc=AGC_MODE_OFF;
     reset_pc();
@@ -450,7 +450,7 @@ int main(void)
     g_snapshot_writer.busy=1;g_snapshot_writer.request_id=20;g_snapshot_writer.capture_id=2;
     g_snapshot_writer.link_session=5;g_snapshot_writer.stage_mask=7U;
     pthread_mutex_unlock(&g_snapshot_writer.lock);
-    assert(!queue_pipeline_snapshot(&g_liveview.stream[0],&in,&cor,&mapped));wait_idle();
+    assert(!queue_pipeline_snapshot(&g_liveview.stream[0],&in,&cor,&mapped,0));wait_idle();
     pthread_mutex_lock(&pc_lock);assert(sends==6);pthread_mutex_unlock(&pc_lock);
     test_bpr_recording(&in);
     test_recording_retry(&in);
@@ -533,7 +533,7 @@ def main():
         "static void service_preview_capture(VIDEO_LIVEVIEW *p_stream0, HD_VIDEO_FRAME vcap_video_frame,\n"
         "    HD_VIDEO_FRAME *snapshot_final_frame, HD_VIDEO_FRAME *snapshot_agc_output_frame,\n"
         "    int agc_enabled, int record_frame)\n{\n"
-        "    const int bpr_bypassed = g_raw_recording.bpr_capture;\n"
+        "    const int bpr_bypassed = g_raw_recording.bpr_capture, repair_original = 0;\n"
         "    unsigned record_stages = record_frame ? raw_recording_reserve(bpr_bypassed) : 0;\n"
         + capture_gate + "\n}\n"
     )

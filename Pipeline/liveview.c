@@ -136,7 +136,8 @@ static UINT32 g_shutter_close_wait_ms = DEFAULT_SHUTTER_CLOSE_WAIT_MS;
 static pthread_mutex_t g_raw_copy_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_raw_copy_cond = PTHREAD_COND_INITIALIZER;
 static int g_raw_copy_pending, g_raw_copy_done, g_raw_copy_result;
-static int g_raw_copy_require_open;
+typedef enum { RAW_COPY_NUC, RAW_COPY_TDC } RAW_COPY_SOURCE;
+static RAW_COPY_SOURCE g_raw_copy_source;
 static UINTPTR g_raw_copy_dst_va = 0;
 static UINT32 g_raw_copy_size = 0;
 static int g_manual_calibration_active = 0;
@@ -149,7 +150,7 @@ static unsigned g_correction_calibration_generation;
 static int g_shutter_reschedule = 0;
 ///////////////////////////////////////////////////////////////////////////////
 
-static int liveview_request_raw_copy(UINTPTR dst_va, UINT32 size, int require_open)
+static int liveview_request_raw_copy(UINTPTR dst_va, UINT32 size, RAW_COPY_SOURCE source)
 {
 	struct timespec deadline;
 
@@ -166,7 +167,7 @@ static int liveview_request_raw_copy(UINTPTR dst_va, UINT32 size, int require_op
 
 	g_raw_copy_dst_va = dst_va;
 	g_raw_copy_size = size;
-	g_raw_copy_require_open = require_open;
+	g_raw_copy_source = source;
 	g_raw_copy_result = -1;
 	g_raw_copy_done = 0;
 	__atomic_store_n(&g_raw_copy_pending, 1, __ATOMIC_RELEASE);
@@ -185,7 +186,7 @@ static int liveview_request_raw_copy(UINTPTR dst_va, UINT32 size, int require_op
 
 static int liveview_copy_next_raw(UINTPTR dst_va, UINT32 size)
 {
-	return liveview_request_raw_copy(dst_va, size, 0);
+	return liveview_request_raw_copy(dst_va, size, RAW_COPY_NUC);
 }
 
 static UINT64 liveview_get_time_ms(void)
@@ -1029,7 +1030,7 @@ static HD_RESULT raw_cpu_read_fixed(const HD_VIDEO_FRAME *frame, RAW_CPU_READ *r
 }
 
 static HD_RESULT raw_cpu_open(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *frame,
-	RAW_CPU_READ *read, int patch_vcap)
+	RAW_CPU_READ *read, int patch)
 {
 	const UINT32 row_bytes = RAW_SIZE_W * sizeof(uint16_t);
 	if (!stream || !frame || !frame->phy_addr[0] ||
@@ -1046,10 +1047,14 @@ static HD_RESULT raw_cpu_open(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *fram
 	/* Read only the address pair for the matching buffer. AGC output
 	 * is still owned by the CPU; correction output was written by DMA. */
 	const HD_COMMON_MEM_VB_BLK block = frame->blk;
-	if (!patch_vcap && block) {
-		if (block == stream->thermal_agc_histogram_p1_p99_out_blk)
+	if (block) {
+		/* A correction slot on loan belongs to the LUT worker. */
+		if (patch && block == stream->thermal_lut_source.blk) return HD_ERR_NG;
+		if (block == stream->thermal_agc_histogram_p1_p99_out_blk) {
+			if (patch) return HD_ERR_NG;
 			return raw_cpu_read_fixed(frame, read, stream->thermal_agc_histogram_p1_p99_out_pa,
 				stream->thermal_agc_histogram_p1_p99_out_va, plane_height, 0);
+		}
 		if (block == stream->thermal_ffc_out.blk) read->correction = &stream->thermal_ffc_out;
 		else if (block == stream->thermal_nuc_out.blk) read->correction = &stream->thermal_nuc_out;
 		else if (block == stream->thermal_tdc_out.blk) read->correction = &stream->thermal_tdc_out;
@@ -1069,12 +1074,12 @@ static HD_RESULT raw_cpu_open(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *fram
 		return HD_ERR_NG;
 	UINT32 map_size = (UINT32)(plane_size + offset);
 	/* Sparse VCAP writes use a noncached map only for this lease. */
-	UINTPTR va = (UINTPTR)hd_common_mem_mmap(patch_vcap ?
+	UINTPTR va = (UINTPTR)hd_common_mem_mmap(patch ?
 		HD_COMMON_MEM_MEM_TYPE_NONCACHE : HD_COMMON_MEM_MEM_TYPE_CACHE, map_pa, map_size);
 	if (!va || va == (UINTPTR)-1) return HD_ERR_NG;
 	stream->raw_read_map_va = va;
 	stream->raw_read_map_size = map_size;
-	ret = patch_vcap ? HD_OK : hd_common_mem_cache_sync((void *)va, map_size, HD_COMMON_MEM_DMA_FROM_DEVICE);
+	ret = patch ? HD_OK : hd_common_mem_cache_sync((void *)va, map_size, HD_COMMON_MEM_DMA_FROM_DEVICE);
 	if (ret != HD_OK) {
 		raw_cpu_unmap(stream);
 		return ret;
@@ -1113,17 +1118,22 @@ static void copy_active_rows(const RAW_CPU_READ *read, unsigned char *dst)
 }
 
 static int copy_active_raw_frame(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *frame,
-	unsigned char *dst, size_t dst_size)
+	unsigned char *dst, size_t dst_size, int repair_copy)
 {
 	RAW_CPU_READ read;
-	if (!dst || dst_size < SNAPSHOT_FRAME_BYTES || raw_cpu_read_open(stream, frame, &read) != HD_OK)
+	if (!dst || dst_size < SNAPSHOT_FRAME_BYTES || (repair_copy && ((UINTPTR)dst & 1U)) ||
+	    raw_cpu_read_open(stream, frame, &read) != HD_OK)
 		return -1;
 	copy_active_rows(&read, dst);
-	return raw_cpu_read_close(stream, &read) == HD_OK ? 0 : -1;
+	if (raw_cpu_read_close(stream, &read) != HD_OK) return -1;
+	/* Preserve Original and calibration RAW without feeding repaired values
+	 * into the live correction pipeline. Only the packed copy is modified. */
+	if (repair_copy) bpr_apply((uint16_t *)dst, RAW_ACTIVE_W);
+	return 0;
 }
 
-/* VCAP is unbound. Only the RAW worker owns the frame until release.
- * Finish the CPU stores before any GFX read or cached snapshot mapping. */
+/* The RAW worker owns the selected plane until it is handed to AGC or GFX.
+ * Reuse the cached mapping for a DMA output, never create a noncached alias. */
 static HD_RESULT liveview_apply_bpr(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *frame)
 {
 	_Static_assert(RAW_SIZE_W == BPR_RAW_WIDTH && RAW_SIZE_H == BPR_RAW_HEIGHT,
@@ -1132,6 +1142,12 @@ static HD_RESULT liveview_apply_bpr(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME
 	if (raw_cpu_open(stream, frame, &map, 1) != HD_OK)
 		return HD_ERR_NG;
 	bpr_apply((volatile uint16_t *)map.data, map.stride / sizeof(uint16_t));
+	if (map.correction) {
+		/* raw_cpu_open synchronized FROM_DEVICE before the CPU read.
+		 * Publish edits before GFX scaling, cache invalidation or slot reuse. */
+		return hd_common_mem_cache_sync((void *)map.correction->va, SNAPSHOT_FRAME_BYTES,
+			HD_COMMON_MEM_DMA_TO_DEVICE);
+	}
 	__sync_synchronize();
 	return raw_cpu_read_close(stream, &map);
 }
@@ -1243,7 +1259,7 @@ static void raw_recording_cancel_reservation(void)
 
 /* VCAP owner only, before releasing any source buffer. No disk I/O here. */
 static void raw_recording_queue(VIDEO_LIVEVIEW *stream, HD_VIDEO_FRAME *input,
-	HD_VIDEO_FRAME *corrected, HD_VIDEO_FRAME *agc)
+	HD_VIDEO_FRAME *corrected, HD_VIDEO_FRAME *agc, int repair_original)
 {
 	pthread_mutex_lock(&g_snapshot_writer.lock);
 	if (!g_raw_recording.active) goto cancel; /* STOP during frame preparation. */
@@ -1255,7 +1271,7 @@ static void raw_recording_queue(VIDEO_LIVEVIEW *stream, HD_VIDEO_FRAME *input,
 		goto cancel;
 	}
 	if (copy_active_raw_frame(stream, selected, g_snapshot_writer.input_buffer,
-				SNAPSHOT_FRAME_BYTES) != 0) {
+				SNAPSHOT_FRAME_BYTES, g_raw_recording.type == 0 && repair_original) != 0) {
 		raw_recording_stop_locked("RAW copy failed");
 		goto cancel;
 	}
@@ -1456,7 +1472,7 @@ static void snapshot_writer_cancel_request(void)
 
 static int queue_pipeline_snapshot(VIDEO_LIVEVIEW *stream, HD_VIDEO_FRAME *p_input_frame,
 	HD_VIDEO_FRAME *p_final_frame,
-	HD_VIDEO_FRAME *p_agc_output_frame)
+	HD_VIDEO_FRAME *p_agc_output_frame, int repair_original)
 {
 	UINT32 snapshot_id;
 	const unsigned available = 3U | (p_agc_output_frame ? 4U : 0U);
@@ -1471,14 +1487,14 @@ static int queue_pipeline_snapshot(VIDEO_LIVEVIEW *stream, HD_VIDEO_FRAME *p_inp
 	}
 	if ((stages & 1U) && copy_active_raw_frame(stream, p_input_frame,
 				  g_snapshot_writer.input_buffer,
-				  SNAPSHOT_FRAME_BYTES) != 0) {
+				  SNAPSHOT_FRAME_BYTES, repair_original) != 0) {
 		printf("snapshot input frame copy fail\n");
 		snapshot_writer_cancel_request();
 		return -1;
 	}
 	if ((stages & 2U) && copy_active_raw_frame(stream, p_final_frame,
 				  g_snapshot_writer.corrected_buffer,
-				  SNAPSHOT_FRAME_BYTES) != 0) {
+				  SNAPSHOT_FRAME_BYTES, 0) != 0) {
 		printf("snapshot corrected frame copy fail\n");
 		snapshot_writer_cancel_request();
 		return -1;
@@ -1486,7 +1502,7 @@ static int queue_pipeline_snapshot(VIDEO_LIVEVIEW *stream, HD_VIDEO_FRAME *p_inp
 	if ((stages & 4U) &&
 	    copy_active_raw_frame(stream, p_agc_output_frame,
 				  g_snapshot_writer.agc_output_buffer,
-				  SNAPSHOT_FRAME_BYTES) != 0) {
+				  SNAPSHOT_FRAME_BYTES, 0) != 0) {
 		printf("snapshot AGC output frame copy fail\n");
 		snapshot_writer_cancel_request();
 		return -1;
@@ -1954,7 +1970,7 @@ static int liveview_capture_ffc_average(VIDEO_LIVEVIEW *stream,
         }
         if (status == HD_OK && capture && current != &captured &&
             copy_active_raw_frame(stream, &captured, capture->frames + 2U * frame * capture->frame_bytes,
-                                  capture->frame_bytes) != 0)
+                                  capture->frame_bytes, 0) != 0)
             status = HD_ERR_NG;
         HD_RESULT released = liveview_cap_release(stream);
         if (status != HD_OK || released != HD_OK) goto done;
@@ -2390,15 +2406,18 @@ static void liveview_recover_agc_failure(VIDEO_LIVEVIEW *stream)
     printf("AGC recovery: restored ISP tone, runtime AGC off; failed frame dropped (CFG unchanged)\n");
 }
 
-static void liveview_service_raw_copy(VIDEO_LIVEVIEW *stream, HD_VIDEO_FRAME *frame)
+static void liveview_service_raw_copy(VIDEO_LIVEVIEW *stream, HD_VIDEO_FRAME *frame, int repair_copy)
 {
 	if (!__atomic_load_n(&g_raw_copy_pending, __ATOMIC_ACQUIRE))
 		return;
 
 	pthread_mutex_lock(&g_raw_copy_lock);
 	if (__atomic_load_n(&g_raw_copy_pending, __ATOMIC_RELAXED) && !g_raw_copy_done) {
-		g_raw_copy_result = g_raw_copy_require_open && gpio_shutter_get_state() != GPIO_SHUTTER_OPEN
-			? -1 : copy_active_raw_frame(stream, frame, (unsigned char *)g_raw_copy_dst_va, g_raw_copy_size);
+		/* NUC detects defects from this capture. Only TDC uses the active BPR table. */
+		const int tdc = g_raw_copy_source == RAW_COPY_TDC;
+		g_raw_copy_result = tdc && gpio_shutter_get_state() != GPIO_SHUTTER_OPEN
+			? -1 : copy_active_raw_frame(stream, frame, (unsigned char *)g_raw_copy_dst_va,
+				g_raw_copy_size, tdc && repair_copy);
 		g_raw_copy_done = 1;
 		pthread_cond_signal(&g_raw_copy_cond);
 	}
@@ -2556,7 +2575,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 	const int bpr_bypassed = liveview_bpr_capture_active();
 	const int manual_calibration = g_manual_calibration_active;
 	/* Calibration and requested RAW copies need the next capture. Drop early
-	 * preview frames before CPU BPR, recording reservations or ISP submission. */
+	 * preview frames before correction, recording reservations or ISP submission. */
 	if (liveview_vcap_rate_skip(rate, &vcap_video_frame, bpr_bypassed || manual_calibration ||
 	    __atomic_load_n(&g_raw_copy_pending, __ATOMIC_ACQUIRE))) {
 		pthread_mutex_unlock(&g_manual_calibration_lock);
@@ -2564,17 +2583,12 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 	}
 
 	const int bpr_active = !bpr_bypassed && bpr_cpu_active();
-	if (bpr_active && liveview_apply_bpr(p_stream0, &vcap_video_frame) != HD_OK) {
-		printf("CPU BPR could not map or release the VCAP frame\n");
-		liveview_request_fault_stop(p_stream0, 0);
-		goto release_vcap_frame;
-	}
-	/* NUC and normal Original RAW consume the same patched input. */
-	liveview_service_raw_copy(p_stream0, &vcap_video_frame);
+	/* NUC and TDC calibration use a private copy of the capture. */
+	liveview_service_raw_copy(p_stream0, &vcap_video_frame, bpr_active);
 	const int tdc_active = tdc_is_active();
 	const int nuc_enabled = nuc_is_enabled();
 	const int ffc_enabled = ffc_is_enabled();
-	/* Corrections: VCAP -> optional CPU BPR -> optional TDC -> optional NUC -> optional FFC. */
+	/* Live path: VCAP -> TDC -> NUC -> FFC (including shading) -> CPU BPR. */
 	if (!manual_calibration && tdc_active) {
 		ret = tdc_apply(current_frame,
 				&tdc_video_frame,
@@ -2647,6 +2661,16 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 		if (ffc_video_frame.phy_addr[0] != current_frame->phy_addr[0])
 			current_frame = &ffc_video_frame;
 	}
+
+	/* A disabled or pass-through stage leaves current_frame at the last
+	 * available plane. Repair there, including Q3, before any AGC read. */
+	if (bpr_active && liveview_apply_bpr(p_stream0, current_frame) != HD_OK) {
+		printf("CPU BPR could not access or synchronize the live frame\n");
+		liveview_request_fault_stop(p_stream0, 0);
+		goto release_vcap_frame;
+	}
+	/* When every correction passed through, VCAP itself is already repaired. */
+	const int repair_original = bpr_active && current_frame != &vcap_video_frame;
 
     /* Corrected RAW is also the input to AGC or the display scale pass. */
     p_stream0->corrected_q3 = !manual_calibration && nuc_enabled;
@@ -2773,13 +2797,13 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 	if (snapshot_stages && (!(snapshot_stages & 4U) || !agc_enabled || snapshot_agc_output_frame) &&
 	    __atomic_exchange_n(&p_stream0->cap_snap, 0U, __ATOMIC_ACQ_REL) &&
 	    queue_pipeline_snapshot(p_stream0, &vcap_video_frame, snapshot_final_frame,
-				    snapshot_agc_output_frame) != 0) {
+				    snapshot_agc_output_frame, repair_original) != 0) {
 		printf("Snapshot frame queue failed\n");
 	}
 
 	if (record_stages)
 		raw_recording_queue(p_stream0, &vcap_video_frame, snapshot_final_frame,
-				snapshot_agc_output_frame);
+				snapshot_agc_output_frame, repair_original);
 
 	/* A processed frame no longer depends on the held VCAP buffer. */
 	if (raw_capture_ready && liveview_cap_release(p_stream0) != HD_OK)
@@ -4159,7 +4183,7 @@ const char *liveview_remote_tdc_capture(void *raw, float *sensor, float *lens)
 		error = "TDC_SHUTTER_CLOSED";
 	else if (tdc_read_temperatures(sensor, lens) != 0)
 		error = "TDC_TEMPERATURE_READ_FAILED";
-	else if (liveview_request_raw_copy((UINTPTR)raw, TDC_RAW_BYTES, 1) != 0)
+	else if (liveview_request_raw_copy((UINTPTR)raw, TDC_RAW_BYTES, RAW_COPY_TDC) != 0)
 		error = "TDC_RAW_CAPTURE_FAILED";
 	liveview_control_unlock();
 	return error;

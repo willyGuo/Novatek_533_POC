@@ -190,6 +190,18 @@ const char *liveview_remote_tdc_capture(void *destination, float *sensor, float 
 int ffc_shading_is_ready(void) { return 1; }
 const char *ffc_install_shading_file(const char *path)
 { return config_file_commit(path, FFC_SHADING_PATH) ? "FFC_SHADING_SAVE_FAILED" : NULL; }
+static unsigned joint_installs;
+const char *nuc_install_calibration_bundle(const char *path)
+{
+    FILE *file = fopen(path, "rb");
+    assert(nuc_phase == NUC_WAIT_PAIR && file && fgetc(file) == 128);
+    assert(!fseek(file, 2U * NUC_TABLE_BYTES, SEEK_SET) && fgetc(file) == 0xff);
+    assert(!fseek(file, 0, SEEK_END) && ftell(file) == 2U * NUC_TABLE_BYTES + BPR_DPC_TABLE_BYTES);
+    fclose(file);
+    nuc_phase = NUC_IDLE;
+    ++joint_installs;
+    return NULL;
+}
 const char *nuc_install_table_pair(const char *path, int activate)
 {
     FILE *file = fopen(path, "rb");
@@ -438,6 +450,18 @@ int main(int argc,char **argv)
     static const unsigned char pair[2U * NUC_TABLE_BYTES]={128};
     upload_table("nuc_kb_x8",pair,sizeof(pair),NUC_DIR,"nuc_kb_upload","loaded");
     assert(nuc_applies == 1 && nuc_reloads == 0);
+    rx("@701 FILE BEGIN nuc_kb_bpr 1245184 0\r\n");wait_reply(701,"NUC_WRONG_PHASE");
+    rx("@702 EXEC nuc START\r\n");wait_reply(702,"\"nuc_phase\":1");
+    rx("@703 FILE BEGIN nuc_kb_bpr 1245184 0\r\n");wait_reply(703,"NUC_WRONG_PHASE");
+    rx("@704 EXEC nuc CAPTURE LOW\r\n");wait_reply(704,"\"nuc_phase\":1");
+    rx("@705 EXEC nuc FINISH LOW\r\n");wait_reply(705,"\"nuc_phase\":2");
+    rx("@706 EXEC nuc CAPTURE HIGH\r\n");wait_reply(706,"\"nuc_phase\":2");
+    rx("@707 EXEC nuc FINISH HIGH\r\n");wait_reply(707,"\"nuc_phase\":3");
+    static const unsigned char bundle[2U * NUC_TABLE_BYTES + BPR_DPC_TABLE_BYTES] = {
+        128, [2U * NUC_TABLE_BYTES] = 0xff, [2U * NUC_TABLE_BYTES + 1] = 0xff
+    };
+    upload_table("nuc_kb_bpr",bundle,sizeof(bundle),NUC_DIR,"nuc_kb_bpr_upload","loaded");
+    assert(joint_installs == 1 && nuc_phase == NUC_IDLE && nuc_applies == 1 && nuc_reloads == 0);
     rx("@47 EXEC nuc START\r\n");wait_reply(47,"\"nuc_phase\":1");
     mode=2;
     rx("@63 EXEC nuc CAPTURE LOW\r\n");wait_reply(63,"NUC_RAW_TRANSFER_FAILED");
@@ -486,7 +510,7 @@ int main(int argc,char **argv)
     snprintf(command,sizeof(command),"@1106 FILE DONE %u\r\n",token);
     rx(command);wait_reply(1106,"\"completed\":\"file_download\"");
     assert(!virtual_com_upload_busy());
-    mode=0;assert(!send_raw(epoch));assert(ends==4 && chunks==38);
+    mode=0;assert(ends==5);assert(!send_raw(epoch));assert(ends==6 && chunks==38);
     /* Save the real C packets for independent Python struct/zlib validation. */
     assert(argc==2);FILE *out=fopen(argv[1],"wb");assert(out);assert(fwrite(wire,1,used,out)==used);fclose(out);
     mode=2;int before=ends;assert(send_raw(epoch)==VCOM_RAW_PC_REJECTED);assert(ends==before && !chunks);
@@ -517,6 +541,8 @@ int main(int argc,char **argv)
     virtual_com_stop();pthread_join(t,NULL);assert(!virtual_com_ready());
     assert(!virtual_com_start());virtual_com_link_up();
     rx("@92 HELLO\r\n");wait_reply(92,"firmware_dfu");
+    assert(strstr(reply,"\"nuc_unpatched_raw\":true"));
+    assert(strstr(reply,"\"nuc_bpr_calibration\":true"));
     assert(strstr(reply,"\"ffc_raw_capture\":true"));
     rx("@95 EXEC ffc RUN RAW extra\r\n");wait_reply(95,"BAD_REQUEST");
     before=ends;
@@ -592,6 +618,7 @@ def main():
                 completed_raw.append((begin["kind"], begin["stage"]))
             stream = stream[32 + size:]
         assert completed_raw == [("nuc", "nuc_low"), ("nuc", "nuc_low"), ("nuc", "nuc_high"),
+                             ("nuc", "nuc_low"), ("nuc", "nuc_high"),
                                  ("snapshot", "corrected")]
         print("PASS: independent Python little-endian/header/payload CRC and 614400-byte round trip")
 

@@ -199,8 +199,8 @@ Liveview 先等待感測器穩定 2 秒，再確認 JPEG 緩衝區可用。取�
 
 有效影像區為 `640x480`，little-endian UINT16，每檔 `614400 bytes`，保留 16-bit container，沒有額外 shift 或壓成 8-bit：
 
-- Original：`snapshot_NNNN_input_raw16_640x480.raw`，依 BPR 開關補點後、TDC 前的 VCAP RAW。
-- Corrected 保留 AGC 前的 UINT16 數值。實際套用 NUC 時為 `snapshot_NNNN_corrected_x8_raw16_640x480.raw`，每 8 格代表 1 DN。略過 NUC 時為 `snapshot_NNNN_corrected_raw16_640x480.raw`，每格 1 DN。
+- Original：`snapshot_NNNN_input_raw16_640x480.raw`，保留 TDC 前的 VCAP 數值，依 BPR 開關在 Original 副本補點。
+- Corrected 保留各項校正與 BPR 完成後、AGC 前的 UINT16 數值。實際套用 NUC 時為 `snapshot_NNNN_corrected_x8_raw16_640x480.raw`，每 8 格代表 1 DN。略過 NUC 時為 `snapshot_NNNN_corrected_raw16_640x480.raw`，每格 1 DN。
 - AGC：`snapshot_NNNN_agc_output_raw16_640x480.raw`，需要 Histogram 或 Weighted Mapping，由 CPU 產生 RAW12。
 
 快照可選單一階段或所有可用階段；錄影選一個階段與目標張數。PC 每個 session 會在 `Thermal_RAW_Results/virtual_com/<timestamp>/` 建立資料夾，包含 RAW、`manifest.json` 與 `frames.jsonl`。Toolkit 會更新 **Open Last Result Folder**。
@@ -210,10 +210,11 @@ RAW worker 只在釋放來源 frame 前複製到固定 RAM buffer；USB 傳輸�
 即時 RAW pipeline：
 
 ```text
-VCAP RAW -> optional CPU BPR (Original)
-  -> optional TDC -> optional NUC -> optional FFC
-  -> Corrected RAW
-  -> AGC Off (GFX x16) / AGC On (ISP Tone Curve)
+VCAP RAW
+  |-> Original export (optional CPU BPR on the copy)
+  -> optional TDC -> optional NUC -> optional FFC (including Shading)
+  -> optional CPU BPR -> Corrected RAW
+  -> AGC Off (GFX x16 or Q3 x2) / AGC On (ISP Tone Curve)
   -> VideoProc RAWCAP
      -> UVC inactive: release YUV
      -> UVC active: optional VPE Mirror -> optional Pseudo Color -> JPEG -> UVC
@@ -330,7 +331,11 @@ DPC bin : /mnt/userdata/thermal_op/dpc_table.bin
 
 載表時先排除所有列在表內的壞點。每個壞點優先選左右兩個有效像素，其次選上下或對角。邊界與密集壞點找不到對稱像素時，依曼哈頓距離選最近兩個有效像素。每幀只更新表內座標，取兩個值的平均並四捨五入。缺表、啟動載表失敗、空表或開關關閉時略過補點。
 
-CPU 在取得 VCAP 影格後、TDC 前，以非快取映射直接修補 RAW16，不另複製整幀。一般 Original RAW、NUC 校正與 FFC 取樣使用補點後的輸入。BPR 校正擷取保留未補點影像。可用一般 Snapshot 的 Original RAW 比較開關前後的壞點數值。
+Liveview 在 TDC、NUC、FFC 與 Shading 完成後，使用已校正的鄰點補值，再交給 AGC 或顯示縮放。NUC 啟用時直接使用 1/8 DN 的數值取平均。FFC 關閉、尚未建表或直接沿用輸入時，BPR 仍在最後一個有效輸出上執行。若所有校正都沿用 VCAP，CPU 以非快取映射直接修補該影格。一般預覽無須為 BPR 另複製整幀。
+
+一般 Original 與 TDC 校正擷取在輸出副本上依開關補點，避免改動即時校正的輸入。若 VCAP 已直接補點，匯出 Original 時不再重複修補。NUC 和 BPR 校正擷取都保留未補點的 VCAP。FFC 與 Shading 建表維持先補點、再套用 TDC／NUC 並平均的取樣流程。
+
+驗證即時補點時，請比較 Snapshot 的 **Corrected**。在已知壞點座標檢查輸出值是否等於該點兩個有效鄰點的平均值四捨五入。以同一張 RAW 和同一組校正表比對開關 BPR 的結果時，表外像素應保持不變。
 
 BPR 選單：
 
@@ -356,7 +361,13 @@ ATTO640 使用 RAW16 容器存放 12 位元資料。UART 校正會取 bit 11..4 
 
 ## NUC
 
-NUC 使用一組固定的兩點校正表。從 Toolkit 的 **Serial Terminal → Calibration → Calibrate NUC** 開啟子視窗，在 **NUC Parameters** 設定每個溫點的平均張數（1～64，預設 4），按 **Start Calibration** 保存並套用，再依序擷取低溫與高溫黑體。533 逐張回傳原始 RAW。Toolkit 對每個溫點分別做逐像素平均，算出 K/B，再傳回 533 保存及載入。
+NUC 使用一組固定的兩點校正表。從 Toolkit 的 **Serial Terminal → Calibration** 選擇 **Calibrate NUC** 或 **Calibrate NUC + BPR**，在 **NUC Parameters** 設定每個溫點的平均張數（預設 32，單獨 NUC 可設 1～64，聯合校正可設 2～64），按 **Start Calibration** 保存並套用，再依序擷取低溫與高溫黑體。533 在 Liveview 運行時暫停週期 FFC，逐張回傳未補點、未經 TDC／NUC／FFC 的 RAW。即使沒有 `dpc_table.bin` 也可校正。
+
+Toolkit 使用本次 Low／High 的逐像素浮點平均值與 **Calibrate BPR** 已保存的門檻。預設遮罩包含 Low ≤ 25 DN、High ≥ 4070 DN、Low 時間標準差超過全圖中位數 4.5 倍，以及 High − Low 低於全圖有效平均反應的 70% 或高於 140% 的像素。零反應和反向反應一律遮罩。單獨 NUC 每點只取 1 張時略過時間雜訊判定。
+
+單獨校正 NUC 時遮罩只留在 PC 記憶體中，聯合校正則將同一份遮罩編成 DPC 表。首次從舊判定方式切換時，建議執行 **Calibrate NUC + BPR**，讓 K/B 和補點座標使用同一份新遮罩。
+
+以下製表公式的 `mean` 僅統計未遮罩的像素。被遮罩的像素直接寫入 `K_q7=128`、`B_x8=0`。全部像素都被遮罩或兩點中位反應為零時，Toolkit 取消校正並保留原表。
 
 ```text
 NUC menu (fixed two-point)
@@ -384,15 +395,17 @@ B_x8[i] = round(8 * mean(M)) - floor(M[i] * K[i] / 16)
 out_x8[i] = sat_u16(sat_u16((RAW[i] * K[i]) >> 4) + B_x8[i])
 ```
 
-Toolkit 使用 Float64 保留完整平均差，以 PCG64 固定種子 533 依列產生每個像素的 u，僅製表一次。當像素溫差為零時使用 K=128、B=0。正負溫差方向不一致、K 超過 255、B 超過 INT16 或乘積位移後超過 UINT16 時拒絕製表。上述截斷模型需以板端 GFX 實測確認。
+Toolkit 使用 Float64 保留完整平均差，以 PCG64 固定種子 533 依列產生每個像素的 u，僅製表一次。未遮罩像素若有反應方向不一致、K 超過 255、B 超過 INT16 或乘積位移後超過 UINT16 時拒絕製表。上述截斷模型需以板端 GFX 實測確認。
 
-新表使用 `FILE BEGIN nuc_kb_x8`。原本的 `K.bin` 和 `B.bin` 不會自動載入或刪除。升級兩端後請重新執行兩點校正，或上傳由相同感測器的低高溫 RAW 重新計算的表。請重做 FFC，使用 FFC Shading 時也需重做黑體及快門校正。新 shading profile 是 `0x05330003`，拒絕先前的整數 DN 表。
+單獨上傳 K/B 使用 `FILE BEGIN nuc_kb_x8`，聯合校正使用 `FILE BEGIN nuc_kb_bpr`。原本的 `K.bin` 和 `B.bin` 不會自動載入或刪除。升級兩端後請重新執行兩點校正，或上傳由相同感測器的低高溫 RAW 重新計算的表。請重做 FFC，使用 FFC Shading 時也需重做黑體及快門校正。新 shading profile 是 `0x05330003`，拒絕先前的整數 DN 表。
 
 FFC 在當下上游輸入的數值尺度下平均及相減。套用 NUC 時快門參考、FFC 偏移和 shading 都使用 1/8 DN，關閉 NUC 時使用原生 DN。模式變更會更新 FFC 參考並清除 AGC 歷史。Weighted Mapping / Histogram 使用 4096 個 RAW12 統計區間，顯示另將 Q3 轉為 Q4，保留小數供時域濾波和 ISP 映射。AGC 關閉時將 Q3 放大 2 倍或將原生 RAW 放大 16 倍，皆輸出 Q4。
 
-開始時 533 驗證並載入 `dpc_table.bin`，無有效表時請先做 **Calibrate BPR**。擷取時開啟 BPR、暫停週期 FFC，並略過 TDC／NUC／FFC。K/B 成對保存及載入後，533 開啟 NUC 並恢復 FFC 排程。
+**Calibrate NUC** 只上傳 K/B。533 成對保存及載入後開啟 NUC 並恢復 FFC 排程。整個流程保留 BPR 開關、現有補點座標和 `dpc_table.bin`。若只需更新補點座標，可獨立執行 **Calibrate BPR**。
 
-K/B 先寫入 .new，驗證後搭配 .bak 替換正式檔；替換失敗會嘗試回復原檔，啟動與重新載入時也會處理中斷的更新。載入時先將兩份檔案完整讀入並驗證，才更新 runtime table；手動 reload 失敗保留既有 runtime table。初次啟動沒有有效 K/B 時保持 NUC off。
+**Calibrate NUC + BPR** 只擷取一組 Low／High，將 K/B 與同一份遮罩編成的 `dpc_table.bin` 一次上傳。韌體檢查 CRC、長度、K 範圍、DPC 格式和每個壞點的 K/B 值。補點座標上限 4,095 點，0 點會取代原表為空表。通過檢查才存檔及切換新表。完成時開啟 NUC 並保留原本的 BPR 開關。
+
+K/B 與聯合校正使用暫存檔、備份和 `.nuc.pending` 記錄更新進度。若中斷，程式啟動時先復原前一組檔案，再啟動 Virtual COM 和 Liveview。初次啟動沒有有效 K/B 時保持 NUC off。
 
 舊 sensor_temp/point1..point5 與 blackbody_temp 檔案不再使用，也不會自動刪除或轉換。更新後請重新執行兩點校正，或準備與此 Q7／additive-B 格式相符的 K_q7.bin/B_x8.bin。NUC CFG 只保留 nuc_correction，已移除溫度點與切表週期；舊 CFG 的這些 key 會被略過，重新儲存時不再輸出。
 
@@ -508,7 +521,7 @@ PC 沒有開啟 UVC 預覽時，顯示執行緒仍會核對 VideoProc 完成訊�
 
 開啟水平鏡像後，SoC 交替使用兩個 VPE 輸出緩衝區。VPE 可以在上一張 JPEG 編碼時準備下一張，同時最多一張 YUV 已送 JPEG。每個緩衝區在對應 JPEG 完成後才重用。Liveview Stop 先停編碼器，再關閉 VPE 並歸還緩衝區。
 
-AGC、快照與錄影共用固定 RAW block 的既有映射。CPU 讀取硬體寫入的校正結果前執行 FROM_DEVICE cache 同步。CPU 寫好 VideoProc 輸入後執行 TO_DEVICE 同步。VCAP RAW 由持有該影格的 RAW worker 暫時映射。偽彩模式下，連續或共用頁面的 Y 與 UV 平面合併映射及快取同步，分離的平面分別處理。
+AGC、快照與錄影共用固定 RAW block 的既有映射。CPU 讀取硬體寫入的校正結果前執行 FROM_DEVICE cache 同步。CPU 完成 BPR 後先對校正輸出執行 TO_DEVICE 同步，再交給後續處理。寫好 VideoProc 輸入後也會執行 TO_DEVICE 同步。VCAP RAW 由持有該影格的 RAW worker 暫時映射。偽彩模式下，連續或共用頁面的 Y 與 UV 平面合併映射及快取同步，分離的平面分別處理。
 
 NUC 成功載入 K/B 後增加校正版本。TDC 在第一次建出有效補償表、或後續補償 DN 改變時增加版本。補償值相同時沿用原表。上傳停用元件的 TDC 表只更新係數。上游的有效補償狀態或版本改變後，舊的一般 FFC reference 失效。FFC 開啟時由 RAW worker 重新取得 shutter reference，Histogram／Weighted 的歷史也同步重設。Shading C 與一般 FFC reference 是不同的表，更換 NUC／TDC 校正資料後仍應重新做黑體／快門 shading 校正。
 
@@ -731,7 +744,7 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 |---|---|---|
 | `/mnt/userdata/tiffany_thermal.cfg` | 使用者設定 | 設定時立即保存；Liveview Start／Restart 或開機時載入 |
 | `/mnt/userdata/isp_atto640_0.cfg` | ISP cfg，包含 Gamma 完整參數與預設 enable | Liveview 啟動時載入；Gamma menu 只暫時修改目前 runtime enable |
-| `/mnt/userdata/thermal_op/dpc_table.bin` | BPR/DPC table | Toolkit 上傳完成後更新 CPU 補點座標。Liveview 啟動、NUC 校正開始或手動 Reload BPR table 時也會載入 |
+| `/mnt/userdata/thermal_op/dpc_table.bin` | BPR/DPC table | Toolkit 上傳完成後更新 CPU 補點座標。聯合校正、Liveview 啟動或手動 Reload BPR table 時也會載入 |
 | `/mnt/userdata/thermal_op/K_q7.bin` | 固定 NUC gain table（Q7） | 兩點校正或 Toolkit 上傳後成對載入。Liveview 啟動或手動 reload 時也會載入 |
 | `/mnt/userdata/thermal_op/B_x8.bin` | 固定 NUC signed additive offset，每格 1/8 DN | 與 K_q7.bin 成對載入 |
 | `/mnt/userdata/thermal_op/ffc_shading.bin` | FFC Shading 表 | 校正或 Toolkit 上傳後載入。可用 Toolkit 下載備份 |

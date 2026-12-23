@@ -59,6 +59,7 @@ typedef struct {
     UINTPTR thermal_agc_histogram_p1_p99_out_blk, thermal_agc_histogram_p1_p99_out_pa,
         thermal_agc_histogram_p1_p99_out_va;
     RAW_INPUT_SLOT thermal_ffc_out, thermal_nuc_out, thermal_tdc_out, thermal_lut_source;
+    UINTPTR thermal_b_minus_pa;
     struct { int held; } cap_lease;
     UINTPTR raw_read_map_va;
     UINT32 raw_read_map_size;
@@ -134,27 +135,27 @@ int main(void) {
     src.dim.w = RAW_SIZE_W; src.dim.h = RAW_SIZE_H;
     src.blk = (UINTPTR)input; src.phy_addr[0] = (UINTPTR)&input[1][0];
     src.loff[0] = sizeof(input[0]); src.ph[0] = RAW_SIZE_H; src.timestamp = 33000;
-    assert(copy_active_raw_frame(&stream, &src, (unsigned char *)packed, sizeof(packed)) == 0);
+    assert(copy_active_raw_frame(&stream, &src, (unsigned char *)packed, sizeof(packed), 0) == 0);
     assert(maps == 1 && unmaps == 1 && from_device == 1);
     assert(!memcmp(original, input, sizeof(input)));
     for (UINT32 y = 0; y < RAW_SIZE_H; ++y)
         assert(!memcmp(packed[y], input[y+1], sizeof(packed[y])));
     fail_map = 1;
-    assert(copy_active_raw_frame(&stream, &src, (unsigned char *)packed, sizeof(packed)) < 0);
+    assert(copy_active_raw_frame(&stream, &src, (unsigned char *)packed, sizeof(packed), 0) < 0);
     assert(!stream.raw_read_map_va && maps == 2 && unmaps == 1 && from_device == 1);
     fail_map = 0; fail_cache_direction = HD_COMMON_MEM_DMA_FROM_DEVICE;
-    assert(copy_active_raw_frame(&stream, &src, (unsigned char *)packed, sizeof(packed)) < 0);
+    assert(copy_active_raw_frame(&stream, &src, (unsigned char *)packed, sizeof(packed), 0) < 0);
     assert(!stream.raw_read_map_va && maps == 3 && unmaps == 2 && from_device == 2);
     fail_cache_direction = 0; fail_unmap = 1;
-    assert(copy_active_raw_frame(&stream, &src, (unsigned char *)packed, sizeof(packed)) < 0);
+    assert(copy_active_raw_frame(&stream, &src, (unsigned char *)packed, sizeof(packed), 0) < 0);
     assert(stream.raw_read_map_va==(UINTPTR)input);
-    assert(copy_active_raw_frame(&stream, &src, (unsigned char *)packed, sizeof(packed)) < 0);
+    assert(copy_active_raw_frame(&stream, &src, (unsigned char *)packed, sizeof(packed), 0) < 0);
     assert(maps == 4 && unmaps == 4 && from_device == 3);
     fail_unmap = 0;
-    assert(copy_active_raw_frame(&stream, &src, (unsigned char *)packed, sizeof(packed)) == 0);
+    assert(copy_active_raw_frame(&stream, &src, (unsigned char *)packed, sizeof(packed), 0) == 0);
     assert(!stream.raw_read_map_va && maps == 5 && unmaps == 6 && from_device == 4);
 
-    unsigned char a[SNAPSHOT_FRAME_BYTES], b[SNAPSHOT_FRAME_BYTES];
+    _Alignas(uint16_t) unsigned char a[SNAPSHOT_FRAME_BYTES], b[SNAPSHOT_FRAME_BYTES];
     unsigned char c[SNAPSHOT_FRAME_BYTES];
     g_snapshot_writer.input_buffer=a; g_snapshot_writer.corrected_buffer=b;
     g_snapshot_writer.agc_output_buffer=c;
@@ -175,7 +176,7 @@ int main(void) {
     for (unsigned i=0; i<3; ++i) {
         HD_VIDEO_FRAME frame=corr;
         frame.blk=frame.phy_addr[0]=hardware_outputs[i];
-        assert(copy_active_raw_frame(&stream, &frame, b, sizeof(b)) == 0);
+        assert(copy_active_raw_frame(&stream, &frame, b, sizeof(b), 0) == 0);
         assert(!memcmp(b, (const void *)hardware_outputs[i], sizeof(b)));
         assert(!maps && !unmaps && from_device==(int)i+1);
     }
@@ -322,7 +323,7 @@ int main(void) {
     agc_weighted_worker_stop(stream.agc_weighted_worker);
     assert(!maps && !unmaps && from_device > 0);
     from_device=0;
-    assert(queue_pipeline_snapshot(&stream, &src, &corr, &agc) == 0);
+    assert(queue_pipeline_snapshot(&stream, &src, &corr, &agc, 0) == 0);
     assert(maps==1 && unmaps==1 && from_device==2); /* Only VCAP maps; VCAP/FFC are invalidated. */
     assert(g_snapshot_writer.stage_mask == 7U);
     assert(!memcmp(a, packed, sizeof(a)));
@@ -334,18 +335,18 @@ int main(void) {
     assert(saved_buffers[0] == a && saved_buffers[1] == b && saved_buffers[2] == c);
     saves=0; g_snapshot_writer.pending=0; g_snapshot_writer.busy=1;
     stream.corrected_q3 = 1;
-    assert(queue_pipeline_snapshot(&stream, &src, &corr, NULL) == 0);
+    assert(queue_pipeline_snapshot(&stream, &src, &corr, NULL, 0) == 0);
     assert(g_snapshot_writer.stage_mask == 3U);
     stream.corrected_q3 = 0; /* Snapshot metadata must stay bound to the captured frame. */
     assert(snapshot_write_job(43) == 0 && saves == 2);
     assert(strstr(saved_paths[1], "corrected_x8_raw16"));
     g_snapshot_writer.pending=0; g_snapshot_writer.busy=1;
     g_snapshot_writer.stage_mask=4U;
-    assert(queue_pipeline_snapshot(&stream, &src, &corr, NULL) < 0);
+    assert(queue_pipeline_snapshot(&stream, &src, &corr, NULL, 0) < 0);
     assert(!g_snapshot_writer.pending && !g_snapshot_writer.busy);
     g_snapshot_writer.busy=1;
     agc.phy_addr[0]+=2; /* Bad metadata for a fixed CPU buffer cannot create another alias. */
-    assert(queue_pipeline_snapshot(&stream, &src, &corr, &agc) < 0);
+    assert(queue_pipeline_snapshot(&stream, &src, &corr, &agc, 0) < 0);
     assert(!g_snapshot_writer.pending && !g_snapshot_writer.busy && maps==2);
     agc.phy_addr[0]-=2;
     stream.corrected_q3 = 1;
@@ -355,7 +356,7 @@ int main(void) {
         g_raw_recording.active=1; g_raw_recording.type=type;
         g_snapshot_writer.pending=0; g_snapshot_writer.busy=0;
         assert(raw_recording_reserve(0) == (1U << type));
-        raw_recording_queue(&stream, &src, &corr, &agc);
+        raw_recording_queue(&stream, &src, &corr, &agc, 0);
         assert(g_snapshot_writer.pending && g_snapshot_writer.busy);
         assert(!memcmp(a, expected[type], sizeof(a)));
         assert(strstr(g_raw_recording.path, record_tags[type]));
@@ -366,8 +367,26 @@ int main(void) {
     raw_recording_cancel_reservation();
     assert(g_raw_recording.active && !g_snapshot_writer.busy);
     assert(raw_recording_reserve(0)==4U);
-    raw_recording_queue(&stream, &src, &corr, NULL);
+    raw_recording_queue(&stream, &src, &corr, NULL, 0);
     assert(!g_raw_recording.active && !g_snapshot_writer.busy);
+    /* Original is repaired on the exported copy only. Corrected and AGC
+       already came from the final repaired plane. */
+    assert(!repairs);
+    g_snapshot_writer.busy=1;
+    g_snapshot_writer.stage_mask=7U;
+    assert(!queue_pipeline_snapshot(&stream, &src, &corr, &agc, 1));
+    assert(repairs==1 && *(uint16_t *)a==1234 && !memcmp(input,original,sizeof(input)));
+    assert(!memcmp(b,corrected,sizeof(b)) && !memcmp(c,mapped,sizeof(c)));
+    for (int type=0; type<3; ++type) {
+        g_raw_recording.active=1; g_raw_recording.type=type;
+        g_snapshot_writer.pending=0; g_snapshot_writer.busy=0;
+        assert(raw_recording_reserve(0)==(1U << type));
+        raw_recording_queue(&stream, &src, &corr, &agc, 1);
+        assert(repairs==2 && !memcmp(input,original,sizeof(input)));
+        if (!type) assert(*(uint16_t *)a==1234);
+        else assert(!memcmp(a,expected[type],sizeof(a)));
+    }
+    puts("PASS: snapshot and recording repair only the Original copy without changing the VCAP source");
     /* Exercise loan rotation with a real worker and all three correction sources.
      * Treat each returned plane as the next DMA destination immediately. */
     uint16_t spare[RAW_SIZE_H][RAW_SIZE_W];
@@ -440,6 +459,13 @@ GPIO_SHUTTER_STATE gpio_shutter_get_state(void) { return GPIO_SHUTTER_OPEN; }
 static void raw_recording_stop_locked(const char *reason) { (void)reason; g_raw_recording.active=0; }
 '''
     selected = (
+        """static int repairs;
+static void bpr_apply(uint16_t *dst, unsigned stride) {
+    assert(stride == RAW_ACTIVE_W);
+    dst[0] = 1234;
+    ++repairs;
+}
+""",
         section(source, "typedef struct {\n\tconst uint16_t *data;", "static HD_RESULT liveview_apply_bpr("),
         section(source, "static void raw_cpu_output_frame(", "/* Protected by g_raw_input_lock"),
         section(source, "static const char *raw_stage_name(", "static void raw_recording_stop_locked"),

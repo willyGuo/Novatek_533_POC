@@ -74,6 +74,8 @@ request_id 為非零 UINT32，由 PC 遞增；同時等待的要求最多 8 個�
 
 Snapshot 與 Recording 支援 `original`、`corrected`、`agc`。指定 `agc` 時需要 Histogram 或 Weighted Mapping 正在生效，否則回 `RAW_AGC_DISABLED`。Snapshot 的 `all` 會傳送 Original 和 Corrected，並在 AGC 生效時加上 AGC output。
 
+一般 `original` 保留 TDC 前的 RAW，依 BPR 開關補點。即時預覽使用未補點的感測器輸入，完成啟用的 TDC、NUC、FFC（含 Shading）後再補點。`corrected` 取自這個階段，適合檢查 AGC 前的補點結果。BPR 校正專用的 `EXEC raw RECORD original <count> BPR` 會略過補點。
+
 範例（Toolkit console 可直接輸入不含 `@id` 的已知指令，會自動補 ID）：
 
 ```text
@@ -105,21 +107,35 @@ UART 提供 Bright/Dark BPR，以及 TDC 校正指引、重載和讀溫。
 @7 GET nuc status
 ```
 
-START／CANCEL 不帶參數；CAPTURE／FINISH 只接受 LOW 或 HIGH，不帶溫度或張數。`EXEC nuc CANCEL` 可取消未完成的校正。FINISH HIGH 後仍需由 PC 計算 K/B，再執行 FILE BEGIN nuc_kb_x8／DATA／END，成功載入後才完成整次校正。
+START／CANCEL 不帶參數；CAPTURE／FINISH 只接受 LOW 或 HIGH，不帶溫度或張數。`EXEC nuc CANCEL` 可取消未完成的校正。FINISH HIGH 後仍需由 PC 計算 K/B，再執行 FILE BEGIN（單獨 `nuc_kb_x8` 或聯合 `nuc_kb_bpr`）、DATA、END，成功載入後才完成整次校正。
 
-韌體在 `HELLO` 回傳 `nuc_raw_calibration:true`。Toolkit 的 **Calibrate NUC** 子視窗提供 **Average Frames per Point**，範圍 1～64，預設 4。按 **Start Calibration** 後，Toolkit 保存畫面上的張數供本次低溫和高溫擷取使用，533 驗證並載入 DPC 表。無法載入時回覆 `NUC_DPC_REQUIRED`，請先執行 **Calibrate BPR** 或上傳有效 DPC 表。
+韌體在 `HELLO` 回傳 `nuc_raw_calibration:true` 與 `nuc_unpatched_raw:true`，後者保證 NUC 取得未補點的 VCAP RAW。新版 Toolkit 只對同時宣告這兩個能力且支援 `nuc_kb_x8` 的裝置開放 **Calibrate NUC**。不需預先載入 DPC 表，校正期間保留 `bpr_correction`、現有補點座標與 `dpc_table.bin`。**Average Frames per Point** 預設 32 張，單獨 NUC 可設 1～64 張，聯合校正可設 2～64 張。按 **Start Calibration** 後，Toolkit 固定本次張數及已保存的 **Calibrate BPR** 參數。
 
-待黑體穩定後依序按 **Capture Low**、**Capture High**。Toolkit 每次發一條 `EXEC nuc CAPTURE` 取得一張 640×480 little-endian UINT16 RAW。這些封包使用 `kind:"nuc"` 與 `stage:"nuc_low"` 或 `stage:"nuc_high"`。Toolkit 檢查長度與 CRC 後回 ACK OK，並確認 533 回覆成功。Toolkit 收齊該溫點的張數，於記憶體逐像素平均並四捨五入，再送出 `EXEC nuc FINISH`。兩組平均 RAW 用來計算 Q7 K 和有號加法 B，並以 `FILE BEGIN nuc_kb_x8` 傳回。533 驗證、成對保存及載入後開啟 NUC，回覆 `completed:"nuc_kb_upload"` 與 `apply:"loaded"`。
+待黑體穩定後依序按 **Capture Low**、**Capture High**。Toolkit 每次發一條 `EXEC nuc CAPTURE` 取得一張 640×480 little-endian UINT16 RAW。這些封包使用 `kind:"nuc"` 與 `stage:"nuc_low"` 或 `stage:"nuc_high"`。Toolkit 檢查長度與 CRC 後回 ACK OK，並確認 533 回覆成功。Toolkit 收齊該溫點的張數，於記憶體計算逐像素平均值並保留 Float64 精度，再送出 `EXEC nuc FINISH`。
+
+Toolkit 依兩組平均 RAW 偵測死點、飽和與反應度異常，再以全部 Low 影格的逐像素母體標準差偵測時間雜訊異常（單張時略過）。遮罩包含上述異常、零反應和反向反應的聯集。只用未遮罩像素計算全圖平均反應及中點，遮罩位置固定 `K_q7=128`、`B_x8=0`。**Calibrate NUC** 只以 `FILE BEGIN nuc_kb_x8` 傳回 K/B，無 DPC 交易。533 驗證、成對保存及載入後開啟 NUC，回覆 `completed:"nuc_kb_upload"` 與 `apply:"loaded"`。
 
 `GET system status` 的 `nuc_phase` 為 0（閒置）、1（低溫）、2（高溫）或 3（等候 K/B）。`nuc_table_loaded` 和 `nuc_active` 回報表格載入與 NUC 啟用狀態。校正期間允許讀取狀態、擷取當前溫點的 RAW，以及在等候 K/B 階段上傳。重新握手、連線中斷或閒置 15 分鐘會取消未完成的校正並恢復 FFC 排程。取樣、驗證或傳輸在提交前失敗時保留舊 K/B。
 
+### Calibrate NUC + BPR
+
+`HELLO` 額外宣告 `nuc_bpr_calibration:true` 時，Toolkit 提供聯合校正。沿用同一組 NUC 取樣、逐點平均和遮罩計算。`FINISH HIGH` 後僅在 `nuc_phase=3` 接受 `FILE BEGIN nuc_kb_bpr 1245184 <crc32>`。此類型限校正上傳，下載時分別使用 `nuc_kb_x8` 和 `dpc`。
+
+| 位元組偏移 | 長度 | 內容 |
+|---:|---:|---|
+| 0 | 614,400 | `K_q7.bin` |
+| 614,400 | 614,400 | `B_x8.bin` |
+| 1,228,800 | 16,384 | `dpc_table.bin`，由同一份遮罩編碼 |
+
+CRC32 涵蓋三張表。533 檢查整包長度、CRC、K 範圍、DPC 列與座標。DPC 指定位置必須是 `K=128`、`B=0`，否則回覆 `NUC_DPC_MISMATCH`。超過 4,095 點時 Toolkit 直接取消。裝置先建立補點計畫，再整組提交檔案，失敗時回復原表。收到 `completed:"nuc_kb_bpr_upload"`、`apply:"loaded"` 並核對傳輸識別碼、路徑、長度和 CRC 後才顯示成功。保留 BPR 開關，開啟 NUC。若回覆 `NUC_ENABLE_FAILED` 表示檔案已載入，但 NUC 啟用失敗。
+
 ## Toolkit BPR 校正
 
-韌體在 `HELLO` 回傳 `bpr_capture:true` 和 DPC 上傳路徑時，Toolkit 在 **Calibration** 提供 **Calibrate BPR**。可在子視窗調整 **BPR Parameters**。開啟 Liveview 和快門，再按 **Start Calibration** 保存並套用參數，依序對準充滿畫面的穩定黑體並按 **Capture Low**（25 °C）及 **Capture High**（50 °C）。兩組各用 `EXEC raw RECORD original 12 BPR` 擷取 12 張 PC 已確認保存的 RAW。
+韌體在 `HELLO` 回傳 `bpr_capture:true` 和 DPC 上傳路徑時，Toolkit 在 **Calibration** 提供 **Calibrate BPR**。可在子視窗調整 **BPR Parameters**。開啟 Liveview 和快門，再按 **Start Calibration** 保存並套用參數，依序對準充滿畫面的穩定黑體並按 **Capture Low**（25 °C）及 **Capture High**（50 °C）。兩組各用 `EXEC raw RECORD original <count> BPR` 擷取指定張數的 RAW，逐張由 PC 確認保存。每點預設 32 張，可設 2～64 張，與 NUC 張數分開保存。
 
 BPR 取樣直接使用未補點的 VCAP RAW。擷取期間暫緩 FFC，完成、取消或失敗後自動結束旁路，保留原本的 `bpr_correction` 設定。快門關閉時回覆 `BPR_SHUTTER_CLOSED`。
 
-Toolkit 取 Low 第一張作為 Temperature A、High 第一張作為 Temperature B、Low 全部 12 張供 NETD，執行現有 Bad pixel calibration。成功輸出的 `dpc_table.bin` 會由既有 File Transfer 上傳。存檔後會重新載入 DPC 並保留 BPR 開關狀態。
+Toolkit 以兩組平均 RAW 與全部 Low 的時間雜訊計算靜態遮罩，門檻與 NUC 共用。舊法使用兩組第一張及全部 Low 的時間雜訊，僅用於報告比較。成功輸出的 `dpc_table.bin` 會由既有 File Transfer 上傳。存檔後會重新載入 DPC 並保留 BPR 開關狀態。
 
 ### TDC 兩點校正
 
@@ -165,7 +181,7 @@ FFC Shading 檔共 614,432 bytes。Toolkit 與 533 會驗證 32-byte header、NT
 |---|---|
 | `FILE BEGIN type size crc32` | 指定表中的檔案類型、位元組數及十進位 IEEE CRC32。回傳 `upload_id`、`chunk` 與目的 `path`。K/B 的 `path` 為保存目錄。 |
 | `FILE DATA upload_id sequence hex` | 每段最多 256 原始位元組，以十六進位編碼。序號從 0 開始，逐段等待 `received`、`next_sequence`。 |
-| `FILE END upload_id` | 校驗並存檔後回傳 `completed`、路徑、`bytes`、`crc32` 與 `apply`。CFG 回傳 `cfg_upload` 與 `restart`。校正表回傳 `dpc_upload`、`nuc_kb_upload`、`ffc_shading_upload` 或 `tdc_table_upload`，`apply` 為 `loaded`（已載入）、`next_liveview`（下次啟動載入）或 `reload_failed`（已存檔，載入時發生錯誤）。 |
+| `FILE END upload_id` | 校驗並存檔後回傳 `completed`、路徑、`bytes`、`crc32` 與 `apply`。CFG 回傳 `cfg_upload` 與 `restart`。校正表回傳 `dpc_upload`、`nuc_kb_upload`、`nuc_kb_bpr_upload`、`ffc_shading_upload` 或 `tdc_table_upload`，`apply` 為 `loaded`（已載入）、`next_liveview`（下次啟動載入）或 `reload_failed`（已存檔，載入時發生錯誤）。 |
 | `FILE ABORT upload_id` | 放棄本次暫存檔。 |
 
 上傳與 RAW 擷取互斥。擷取中會拒絕 `FILE BEGIN`。上傳建立後，停止、連線世代變更或閒置 30 秒會清理暫存檔。若 `FILE END` 已送出但 PC 未收到確認，重連後先確認狀態再重送。

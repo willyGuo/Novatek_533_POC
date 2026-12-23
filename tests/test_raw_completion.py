@@ -51,17 +51,12 @@ static void liveview_request_fault_stop(VIDEO_LIVEVIEW *s, int shutter)
 '''
 RAW_COPY_PREFIX = r'''
 #define GPIO_SHUTTER_OPEN 1
-static pthread_mutex_t g_raw_copy_lock=PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_raw_copy_cond=PTHREAD_COND_INITIALIZER;
-static int g_raw_copy_pending, g_raw_copy_done, g_raw_copy_result, g_raw_copy_require_open;
-static UINTPTR g_raw_copy_dst_va;
-static UINT32 g_raw_copy_size;
 static int shutter_open, raw_copy_calls;
 static int gpio_shutter_get_state(void) { return shutter_open; }
-static int copy_active_raw_frame(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *frame, unsigned char *dest, size_t size)
+static int copy_active_raw_frame(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *frame, unsigned char *dest, size_t size, int repair_copy)
 {
     assert(stream && size == sizeof(UINT64));
-    *(UINT64 *)dest = frame->timestamp;
+    *(UINT64 *)dest = frame->timestamp + repair_copy;
     ++raw_copy_calls;
     return 0;
 }
@@ -213,11 +208,13 @@ static void reset_mirror_test(void) {
 '''
 
 MAIN = r'''
-typedef struct { UINT64 pixel; int result; } RAW_COPY_TEST;
+typedef struct { UINT64 pixel; int result, nuc; } RAW_COPY_TEST;
 static void *request_raw(void *arg)
 {
     RAW_COPY_TEST *capture = arg;
-    capture->result = liveview_request_raw_copy((UINTPTR)&capture->pixel, sizeof(capture->pixel), 1);
+    capture->result = capture->nuc
+        ? liveview_copy_next_raw((UINTPTR)&capture->pixel, sizeof(capture->pixel))
+        : liveview_request_raw_copy((UINTPTR)&capture->pixel, sizeof(capture->pixel), RAW_COPY_TDC);
     return NULL;
 }
 
@@ -226,25 +223,26 @@ static void test_raw_copy_fast_path(void)
     VIDEO_LIVEVIEW stream = {0};
     HD_VIDEO_FRAME frame = {.timestamp = 12345};
     pthread_mutex_lock(&g_raw_copy_lock);
-    liveview_service_raw_copy(&stream, &frame); /* Idle path does not acquire the held lock. */
+    liveview_service_raw_copy(&stream, &frame, 1); /* Idle path does not acquire the held lock. */
     pthread_mutex_unlock(&g_raw_copy_lock);
 
-    for (shutter_open = 0; shutter_open <= 1; ++shutter_open) {
-        RAW_COPY_TEST capture = {0};
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        shutter_open = scenario != 0;
+        RAW_COPY_TEST capture = {.nuc = scenario == 2};
         pthread_t worker;
         assert(pthread_create(&worker, NULL, request_raw, &capture) == 0);
         while (!__atomic_load_n(&g_raw_copy_pending, __ATOMIC_ACQUIRE)) {
             struct timespec pause = {.tv_nsec = 1000000L};
             nanosleep(&pause, NULL);
         }
-        liveview_service_raw_copy(&stream, &frame);
+        liveview_service_raw_copy(&stream, &frame, 1);
         pthread_join(worker, NULL);
         assert(capture.result == (shutter_open ? 0 : -1));
-        assert(capture.pixel == (shutter_open ? frame.timestamp : 0));
-        liveview_service_raw_copy(&stream, &frame);
+        assert(capture.pixel == (shutter_open ? frame.timestamp + !capture.nuc : 0));
+        liveview_service_raw_copy(&stream, &frame, 1);
     }
-    assert(raw_copy_calls == 1);
-    puts("PASS: idle RAW copy bypasses its mutex; queued requests keep the shutter check and completion");
+    assert(raw_copy_calls == 2);
+    puts("PASS: idle RAW copy bypasses its mutex; TDC keeps shutter/BPR checks, NUC receives unpatched RAW");
 }
 
 static void *complete_later(void *arg) {
@@ -610,13 +608,14 @@ typedef struct { UINT64 timestamp, count; HD_COMMON_MEM_VB_BLK blk; UINTPTR phy_
         display_start = source.index('static void liveview_jpeg_failure(')
         display_end = source.index('static void liveview_apply_startup_sensor(', display_start)
         request_start = source.index('static int liveview_request_raw_copy(')
-        request_end = source.index('\n}', request_start) + 2
+        request_end = source.index('static UINT64 liveview_get_time_ms(', request_start)
+        copy_state = source[source.index('static pthread_mutex_t g_raw_copy_lock'):source.index('static int g_manual_calibration_active')]
         copy_start = d
         copy_end = source.index('\n}', copy_start) + 2
         profile = source[source.index("enum { RAW_PROFILE_SAMPLES"):source.index("static int liveview_process_live_frame(")]
         unit.write_text(PREFIX +
                         "\n#define clock_gettime raw_deadline_clock\n" + source[a:b] +
-                        "#undef clock_gettime\n" + RAW_COPY_PREFIX +
+                        "#undef clock_gettime\n" + copy_state + RAW_COPY_PREFIX +
                         source[request_start:request_end] + "\n" + source[copy_start:copy_end] + "\n"
                         + BUFFER_PREFIX + source[e:f] + AGC_PREFIX + source[c:d]
                         + DISPLAY_PREFIX + source[release_start:release_end] + "\n"

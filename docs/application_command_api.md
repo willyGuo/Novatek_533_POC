@@ -179,9 +179,11 @@ SET sensor cint 0x0005
 | `EXEC liveview RESTART` | 重啟影像，USB 會重新列舉 |
 | `EXEC firmware ENTER DFU` | 重啟進入 USB DFU，後續燒錄沿用 DFU 工具 |
 
-NUC 的 START／CANCEL 無參數，CAPTURE／FINISH 的唯一參數為大寫 LOW 或 HIGH。指令不帶溫度值或平均張數；PC 對同一溫點逐次送出 CAPTURE，每次收到完整 RAW、驗證 CRC、回 `@0 ACK <transfer_id> OK` 並確認裝置成功回覆，才送下一條。Toolkit 每點預設 4 張，可設 1～64 張。
+NUC 的 START／CANCEL 無參數，CAPTURE／FINISH 的唯一參數為大寫 LOW 或 HIGH。指令不帶溫度值或平均張數；PC 對同一溫點逐次送出 CAPTURE，每次收到完整 RAW、驗證 CRC、回 `@0 ACK <transfer_id> OK` 並確認裝置成功回覆，才送下一條。Toolkit 每點預設 32 張，單獨 NUC 可設 1～64 張，NUC + BPR 可設 2～64 張。
 
-執行順序為 START → CAPTURE LOW（重複所需張數）→ FINISH LOW → CAPTURE HIGH（重複所需張數）→ FINISH HIGH。完成高溫取樣後，PC 計算分散取整的 Q7 K 與 1/8 DN 有號 B，再使用 FILE 上傳 nuc_kb_x8；收到 `completed:"nuc_kb_upload"`、`apply:"loaded"` 才代表整次校正完成。開始前須有運行中的 Liveview 及有效 DPC 表；否則分別回覆 `NUC_LIVEVIEW_REQUIRED`、`NUC_DPC_REQUIRED`。狀態可由 `GET nuc status` 查詢，nuc_phase 為 0（閒置）、1（低溫）、2（高溫）、3（等候 K/B）。
+執行順序為 START → CAPTURE LOW（重複所需張數）→ FINISH LOW → CAPTURE HIGH（重複所需張數）→ FINISH HIGH。完成高溫取樣後，PC 計算分散取整的 Q7 K 與 1/8 DN 有號 B，再使用 FILE 上傳 nuc_kb_x8；收到 `completed:"nuc_kb_upload"`、`apply:"loaded"` 才代表整次校正完成。開始前須有運行中的 Liveview，否則回覆 `NUC_LIVEVIEW_REQUIRED`。`HELLO` 的 `nuc_unpatched_raw:true` 表示 LOW／HIGH 都取未補點的 RAW。Toolkit 以本次取樣重建暫時遮罩，遮罩位置使用 `K_q7=128`、`B_x8=0`。單獨校正 NUC 不需 DPC 表，也不更新 DPC 表或 BPR 開關。狀態可由 `GET nuc status` 查詢，nuc_phase 為 0（閒置）、1（低溫）、2（高溫）、3（等候 K/B）。
+
+`HELLO` 宣告 `nuc_bpr_calibration:true` 時，**Calibrate NUC + BPR** 沿用上述指令至 FINISH HIGH，改以 `FILE BEGIN nuc_kb_bpr 1245184 <crc32>` 一次傳送 K、B 與相同遮罩產生的 DPC。僅在 `nuc_phase=3` 接受。裝置整組驗證並載入後回覆 `completed:"nuc_kb_bpr_upload"`、`apply:"loaded"`，開啟 NUC 並保留 BPR 開關。
 
 TDC 透過 HELLO 的 `tdc_raw_calibration:true` 宣告支援。`tdc_capture_component:true` 表示可傳入
 `SENSOR` 或 `LENS`，只讀取該路溫度。回傳 `kind:"tdc"`、`stage:"original"` 的 640×480 RAW16。
@@ -228,7 +230,7 @@ FILE DONE <download_id>
 FILE ABORT <transfer_id>
 ```
 
-FILE 指令仍需一般的非零 request ID。type 為 app_cfg／isp_cfg／dpc／nuc_kb_x8／ffc_shading／tdc_sensor／tdc_lens。ACK 維持 RX handler 快速處理，不排入控制指令佇列；RETRY 依 HELLO 能力與目前 RAW 傳輸類型決定是否允許。
+FILE 指令仍需一般的非零 request ID。type 為 app_cfg／isp_cfg／dpc／nuc_kb_x8／ffc_shading／tdc_sensor／tdc_lens，另有聯合校正專用的 nuc_kb_bpr 上傳。ACK 維持 RX handler 快速處理，不排入控制指令佇列；RETRY 依 HELLO 能力與目前 RAW 傳輸類型決定是否允許。
 
 ## 實作與驗證
 

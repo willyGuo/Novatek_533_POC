@@ -158,6 +158,11 @@ static int raw_cpu_read_close(VIDEO_LIVEVIEW *stream, const RAW_CPU_READ *read)
 }
 static int bpr_active, bpr_calls;
 static int bpr_cpu_active(void) { return bpr_active; }
+static void bpr_apply(volatile uint16_t *data, unsigned stride)
+{
+    (void)data; (void)stride;
+    assert(0 && "FFC copies must not repair a previously patched VCAP frame twice");
+}
 static int liveview_apply_bpr(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *frame)
 {
     (void)stream;

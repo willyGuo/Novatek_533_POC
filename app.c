@@ -1,11 +1,12 @@
 #include "app.h"
 
 #include "Driver/I2C/i2c.h"
+#include "Correction/NUC/nuc_files.h"
 #include "Pipeline/menu.h"
 #include "Pipeline/liveview.h"
 #include "Pipeline/command/virtual_com.h"
 
-static const char g_app_version[] = "v4.4.12";
+static const char g_app_version[] = "v4.4.13";
 
 const char *app_get_version(void)
 {
@@ -14,6 +15,8 @@ const char *app_get_version(void)
 
 int app_init(void)
 {
+	if (nuc_recover_pending_tables() != 0)
+		return -1;
 	if (I2C_0_Init() != 0) {
 		return -1;
 	}

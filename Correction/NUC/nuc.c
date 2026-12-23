@@ -1,6 +1,7 @@
 #include "nuc.h"
 #include "../../Pipeline/menu.h"
 #include "nuc_files.h"
+#include "../BPR/bpr_table.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -15,13 +16,13 @@
 #endif
 
 #include "../../Config/app_config.h"
-#include "../BPR/bpr.h"
 #include "vendor_gfx.h"
 
 
-#define NUC_TABLE_FILE_COUNT 2U
-#define NUC_TABLE_STAGE_SUFFIX ".new"
-#define NUC_TABLE_BACKUP_SUFFIX ".bak"
+#define NUC_PAIR_FILE_COUNT 2U
+#define NUC_PENDING NUC_DIR "/.nuc.pending"
+#define NUC_PENDING_PAIR 0xA0U
+#define NUC_PENDING_JOINT 0xA8U
 
 typedef struct {
 	UINTPTR k_va;
@@ -44,13 +45,16 @@ typedef struct {
 
 
 typedef struct {
-	char final_path[128];
-	char stage_path[128];
-	char backup_path[128];
-	int had_original;
-	int installed;
+    const char *final_path, *stage_path, *backup_path;
+    UINT32 size;
 } NUC_TABLE_TRANSACTION_FILE;
 
+/* Standalone DPC uploads own dpc_table.bin.bak. Keep the joint backup separate. */
+static const NUC_TABLE_TRANSACTION_FILE nuc_files[] = {
+    {NUC_DIR "/K_q7.bin", NUC_DIR "/K_q7.bin.new", NUC_DIR "/K_q7.bin.bak", NUC_TABLE_BYTES},
+    {NUC_DIR "/B_x8.bin", NUC_DIR "/B_x8.bin.new", NUC_DIR "/B_x8.bin.bak", NUC_TABLE_BYTES},
+    {BPR_DPC_PATH, BPR_DPC_PATH ".nuc.new", BPR_DPC_PATH ".nuc.bak", BPR_DPC_TABLE_BYTES},
+};
 
 static NUC_CONTEXT g_nuc;
 static UINT32 g_nuc_generation;
@@ -59,23 +63,21 @@ UINT32 nuc_correction_generation(void)
     return __atomic_load_n(&g_nuc_generation, __ATOMIC_RELAXED);
 }
 
-static void nuc_sync_table_dir(const char *dir)
+static int nuc_sync_table_dir(const char *dir)
 {
 #if defined(__LINUX)
-	int dir_fd = open(dir, O_RDONLY);
-
-	if (dir_fd < 0) {
-		printf("warning: open NUC table directory (%s) fail: %s\n",
-		       dir, strerror(errno));
-		return;
-	}
-	if (fsync(dir_fd) != 0) {
-		printf("warning: sync NUC table directory (%s) fail: %s\n",
-		       dir, strerror(errno));
-	}
-	close(dir_fd);
+    int fd = open(dir, O_RDONLY);
+    if (fd < 0) {
+        printf("Open calibration directory %s failed: %s\n", dir, strerror(errno));
+        return -1;
+    }
+    int ret = fsync(fd);
+    if (ret) printf("Sync calibration directory %s failed: %s\n", dir, strerror(errno));
+    close(fd);
+    return ret;
 #else
-	(void)dir;
+    (void)dir;
+    return 0;
 #endif
 }
 
@@ -189,47 +191,51 @@ static int nuc_validate_table_file(const char *path)
 	return nuc_validate_table_file_internal(path, 1);
 }
 
-static UINT32 nuc_prepare_table_transaction(NUC_TABLE_TRANSACTION_FILE *files,
-                                             const char *dir)
+static int nuc_remove_if_present(const char *path)
 {
-    static const char *types[] = {"K_q7", "B_x8"};
-    UINT32 i;
-
-    memset(files, 0, NUC_TABLE_FILE_COUNT * sizeof(*files));
-    for (i = 0; i < NUC_TABLE_FILE_COUNT; i++) {
-        snprintf(files[i].final_path, sizeof(files[i].final_path),
-                 "%s/%s.bin", dir, types[i]);
-        snprintf(files[i].stage_path, sizeof(files[i].stage_path),
-                 "%s/%s.bin%s", dir, types[i], NUC_TABLE_STAGE_SUFFIX);
-        snprintf(files[i].backup_path, sizeof(files[i].backup_path),
-                 "%s/%s.bin%s", dir, types[i], NUC_TABLE_BACKUP_SUFFIX);
-    }
-    return NUC_TABLE_FILE_COUNT;
+    return remove(path) == 0 || errno == ENOENT ? 0 : -1;
 }
 
-static int nuc_cleanup_staged_tables(const char *dir)
+static int nuc_cleanup_staged_tables(unsigned count)
 {
-	NUC_TABLE_TRANSACTION_FILE files[NUC_TABLE_FILE_COUNT];
-	UINT32 file_count;
-	UINT32 i;
-	int ret = 0;
-	int changed = 0;
+    int ret = 0;
+    for (unsigned i = 0; i < count; ++i)
+        if (nuc_remove_if_present(nuc_files[i].stage_path)) ret = -1;
+    return ret;
+}
 
-	file_count = nuc_prepare_table_transaction(files, dir);
-	for (i = 0; i < file_count; i++) {
-		if (remove(files[i].stage_path) == 0) {
-			changed = 1;
-		} else if (errno != ENOENT) {
-			printf("remove staged NUC table fail: %s\n",
-			       files[i].stage_path);
-			ret = -1;
-		}
-	}
-	if (changed) {
-		nuc_sync_table_dir(dir);
-	}
+/* The journal records which originals existed, including a first installation
+ * with no backups. It stays present until every rename is durable. Recovery
+ * can safely resume after a second interruption while restoring the old set. */
+int nuc_recover_pending_tables(void)
+{
+    FILE *fp = fopen(NUC_PENDING, "rb");
+    if (!fp) return errno == ENOENT ? 0 : -1;
+    int state = fgetc(fp);
+    int valid = state != EOF && fgetc(fp) == EOF && !ferror(fp);
+    if (fclose(fp) || !valid) return -1;
+    unsigned count;
+    if ((state & 0xFC) == NUC_PENDING_PAIR)
+        count = NUC_PAIR_FILE_COUNT;
+    else if ((state & 0xF8) == NUC_PENDING_JOINT)
+        count = NUC_PAIR_FILE_COUNT + 1;
+    else
+        return -1;
 
-	return ret;
+    for (unsigned i = 0; i < count; ++i) {
+        const NUC_TABLE_TRANSACTION_FILE *f = &nuc_files[i];
+        if (state & (1U << i)) {
+            if (rename(f->backup_path, f->final_path) != 0 &&
+                (errno != ENOENT || access(f->final_path, F_OK) != 0))
+                return -1;
+        } else if (nuc_remove_if_present(f->final_path)) {
+            return -1;
+        }
+    }
+    if (nuc_cleanup_staged_tables(count) || nuc_sync_table_dir(NUC_DIR)) return -1;
+    if (remove(NUC_PENDING) || nuc_sync_table_dir(NUC_DIR)) return -1;
+    printf("Recovered previous calibration tables (%u files)\n", count);
+    return 0;
 }
 
 static int nuc_restore_table_backup(
@@ -264,11 +270,12 @@ exit:
 	return ret;
 }
 
-static int nuc_recover_tables(const char *dir, const char *name)
+static int nuc_recover_tables(void)
 {
-	NUC_TABLE_TRANSACTION_FILE files[NUC_TABLE_FILE_COUNT];
-	int stage_exists[NUC_TABLE_FILE_COUNT] = {0};
-	int backup_exists[NUC_TABLE_FILE_COUNT] = {0};
+	const char *dir = NUC_DIR;
+	const char *name = "fixed two-point NUC";
+	int stage_exists[NUC_PAIR_FILE_COUNT] = {0};
+	int backup_exists[NUC_PAIR_FILE_COUNT] = {0};
 	UINT32 file_count;
 	UINT32 i;
 	int stage_found = 0;
@@ -286,22 +293,24 @@ static int nuc_recover_tables(const char *dir, const char *name)
 		return -1;
 	}
 
-	file_count = nuc_prepare_table_transaction(files, dir);
+	if (nuc_recover_pending_tables() != 0) return -1;
+	/* Legacy pair-only updates used .new/.bak without a journal. */
+	file_count = NUC_PAIR_FILE_COUNT;
 	for (i = 0; i < file_count; i++) {
-		if (access(files[i].stage_path, F_OK) == 0) {
+		if (access(nuc_files[i].stage_path, F_OK) == 0) {
 			stage_exists[i] = 1;
 			stage_found = 1;
 		} else if (errno != ENOENT) {
 			printf("check staged NUC table fail: %s\n",
-			       files[i].stage_path);
+			       nuc_files[i].stage_path);
 			return -1;
 		}
-		if (access(files[i].backup_path, F_OK) == 0) {
+		if (access(nuc_files[i].backup_path, F_OK) == 0) {
 			backup_exists[i] = 1;
 			backup_found = 1;
 		} else if (errno != ENOENT) {
 			printf("check NUC table backup fail: %s\n",
-			       files[i].backup_path);
+			       nuc_files[i].backup_path);
 			return -1;
 		}
 	}
@@ -312,17 +321,17 @@ static int nuc_recover_tables(const char *dir, const char *name)
 		       name);
 		for (i = 0; i < file_count; i++) {
 			if (backup_exists[i]) {
-				if (nuc_restore_table_backup(&files[i]) != 0) {
+				if (nuc_restore_table_backup(&nuc_files[i]) != 0) {
 					ret = -1;
 				}
 				changed = 1;
 			} else if (!stage_exists[i]) {
 				/* Installed during the interrupted update without an old file. */
-				if (remove(files[i].final_path) == 0) {
+				if (remove(nuc_files[i].final_path) == 0) {
 					changed = 1;
 				} else if (errno != ENOENT) {
 					printf("remove incomplete NUC table fail: %s\n",
-					       files[i].final_path);
+					       nuc_files[i].final_path);
 					ret = -1;
 				}
 			}
@@ -338,7 +347,7 @@ static int nuc_recover_tables(const char *dir, const char *name)
 		printf("Incomplete staged NUC tables found, discarding stages\n");
 	}
 
-	if (nuc_cleanup_staged_tables(dir) != 0) {
+	if (nuc_cleanup_staged_tables(file_count) != 0) {
 		ret = -1;
 	}
 	for (i = 0; i < file_count; i++) {
@@ -346,18 +355,18 @@ static int nuc_recover_tables(const char *dir, const char *name)
 			continue;
 		}
 
-		if (!interrupted && access(files[i].final_path, F_OK) != 0) {
+		if (!interrupted && access(nuc_files[i].final_path, F_OK) != 0) {
 			if (errno != ENOENT ||
-			    nuc_restore_table_backup(&files[i]) != 0) {
+			    nuc_restore_table_backup(&nuc_files[i]) != 0) {
 				ret = -1;
 				continue;
 			}
 		}
-		if (remove(files[i].backup_path) == 0) {
+		if (remove(nuc_files[i].backup_path) == 0) {
 			changed = 1;
 		} else if (errno != ENOENT) {
 			printf("remove stale NUC table backup fail: %s\n",
-			       files[i].backup_path);
+			       nuc_files[i].backup_path);
 			ret = -1;
 		}
 	}
@@ -398,93 +407,59 @@ static int nuc_validate_image_layout(void)
 	return 0;
 }
 
-static int nuc_stage_tables(const UINT16 *k_table, const UINT16 *b_table)
+static int nuc_stage_tables(const UINT16 *k_table, const UINT16 *b_table, const unsigned char *dpc)
 {
-    if (nuc_make_output_dir() != 0 ||
-        nuc_write_mem_to_file(NUC_DIR "/K_q7.bin.new", k_table, g_nuc.table_size) != 0 ||
-        nuc_write_mem_to_file(NUC_DIR "/B_x8.bin.new", b_table, g_nuc.table_size) != 0) {
-        return -1;
+    const void *tables[] = {k_table, b_table, dpc};
+    unsigned count = NUC_PAIR_FILE_COUNT + (dpc != NULL);
+    if (nuc_make_output_dir() != 0) return -1;
+    for (unsigned i = 0; i < count; i++) {
+        if (nuc_write_mem_to_file(nuc_files[i].stage_path, tables[i], nuc_files[i].size))
+            return -1;
     }
-    nuc_sync_table_dir(NUC_DIR);
     return 0;
 }
 
-static int nuc_commit_staged_tables(void)
+static int nuc_commit_staged_tables(int joint)
 {
-	NUC_TABLE_TRANSACTION_FILE files[NUC_TABLE_FILE_COUNT];
-	UINT32 file_count;
-	UINT32 i;
-	int ret = -1;
+    unsigned count = NUC_PAIR_FILE_COUNT + !!joint;
+    unsigned char state = joint ? NUC_PENDING_JOINT : NUC_PENDING_PAIR;
+    struct stat st;
 
-	file_count = nuc_prepare_table_transaction(
-		files, NUC_DIR);
-	for (i = 0; i < file_count; i++) {
-		if (nuc_validate_table_file(files[i].stage_path) != 0) {
-			printf("NUC staged table validation failed\n");
-			goto rollback;
-		}
-	}
-	nuc_sync_table_dir(NUC_DIR);
+    for (unsigned i = 0; i < count; ++i) {
+        const NUC_TABLE_TRANSACTION_FILE *f = &nuc_files[i];
+        if (stat(f->stage_path, &st) || (UINT64)st.st_size != f->size ||
+            nuc_remove_if_present(f->backup_path))
+            return -1;
+        if (stat(f->final_path, &st) == 0) {
+            if (!S_ISREG(st.st_mode)) return -1;
+            state |= 1U << i;
+        } else if (errno != ENOENT) {
+            return -1;
+        }
+    }
+    if (nuc_write_mem_to_file(NUC_PENDING ".tmp", &state, 1) ||
+        rename(NUC_PENDING ".tmp", NUC_PENDING))
+        return -1;
+    if (nuc_sync_table_dir(NUC_DIR)) goto rollback;
 
-	for (i = 0; i < file_count; i++) {
-		if (access(files[i].final_path, F_OK) == 0) {
-			if (rename(files[i].final_path,
-				   files[i].backup_path) != 0) {
-				printf("backup NUC table fail: %s\n",
-				       files[i].final_path);
-				goto rollback;
-			}
-			files[i].had_original = 1;
-			nuc_sync_table_dir(NUC_DIR);
-		} else if (errno != ENOENT) {
-			printf("check NUC table fail: %s\n",
-			       files[i].final_path);
-			goto rollback;
-		}
-
-	}
-
-	for (i = 0; i < file_count; i++) {
-		if (rename(files[i].stage_path, files[i].final_path) != 0) {
-			printf("install staged NUC table fail: %s\n",
-			       files[i].final_path);
-			goto rollback;
-		}
-		files[i].installed = 1;
-		nuc_sync_table_dir(NUC_DIR);
-	}
-
-	for (i = 0; i < file_count; i++) {
-		if (files[i].had_original &&
-		    remove(files[i].backup_path) != 0 && errno != ENOENT) {
-			printf("remove old NUC table backup fail: %s\n",
-			       files[i].backup_path);
-		}
-	}
-	nuc_sync_table_dir(NUC_DIR);
-
-	printf("Fixed two-point NUC K/B tables committed\n");
-	return 0;
+    for (unsigned i = 0; i < count; ++i)
+        if ((state & (1U << i)) && rename(nuc_files[i].final_path, nuc_files[i].backup_path))
+            goto rollback;
+    if (nuc_sync_table_dir(NUC_DIR)) goto rollback;
+    for (unsigned i = 0; i < count; ++i)
+        if (rename(nuc_files[i].stage_path, nuc_files[i].final_path)) goto rollback;
+    if (nuc_sync_table_dir(NUC_DIR) || remove(NUC_PENDING)) goto rollback;
+    /* After commit, keep backups if the journal deletion cannot be synced. */
+    if (nuc_sync_table_dir(NUC_DIR)) return 0;
+    for (unsigned i = 0; i < count; ++i)
+        if (nuc_remove_if_present(nuc_files[i].backup_path))
+            printf("Failed to remove obsolete calibration backup: %s\n", nuc_files[i].backup_path);
+    return 0;
 
 rollback:
-	for (i = file_count; i > 0; i--) {
-		NUC_TABLE_TRANSACTION_FILE *file = &files[i - 1U];
-
-		if (file->installed &&
-		    remove(file->final_path) != 0 && errno != ENOENT) {
-			printf("remove new NUC table during rollback fail: %s\n",
-			       file->final_path);
-		}
-		if (file->had_original &&
-		    rename(file->backup_path, file->final_path) != 0) {
-			printf("restore old NUC table fail: %s\n",
-			       file->final_path);
-		}
-		nuc_sync_table_dir(NUC_DIR);
-	}
-	nuc_cleanup_staged_tables(NUC_DIR);
-	nuc_sync_table_dir(NUC_DIR);
-	return ret;
+    if (nuc_recover_pending_tables() != 0)
+        printf("Calibration rollback pending: %s\n", NUC_PENDING);
+    return -1;
 }
 
 void nuc_bind_runtime(UINTPTR k_va, UINTPTR b_plus_va, UINTPTR b_minus_va, UINT32 table_size,
@@ -582,7 +557,7 @@ int nuc_reload_table(void)
         printf("NUC runtime buffer is not ready\n");
         return -1;
     }
-    if (nuc_recover_tables(NUC_DIR, "fixed two-point NUC") != 0 ||
+    if (nuc_recover_tables() != 0 ||
         nuc_validate_table_file(NUC_DIR "/K_q7.bin") != 0 ||
         nuc_validate_table_file(NUC_DIR "/B_x8.bin") != 0) goto exit;
 
@@ -607,37 +582,62 @@ exit:
 /* Remote callers serialize phase changes with Liveview Start/Stop. */
 static struct {
     int phase;
-    int previous_bpr;
     int frame_sent;
 } remote_nuc;
 
-static void nuc_finish_remote(int restore_bpr)
+static void nuc_finish_remote(void)
 {
-    if (restore_bpr && bpr_is_enabled() != remote_nuc.previous_bpr)
-        app_config_update_int("bpr_correction", remote_nuc.previous_bpr);
     memset(&remote_nuc, 0, sizeof(remote_nuc));
     g_nuc.calibration_state("NUC", 0);
 }
 
-const char *nuc_install_table_pair(const char *path, int activate)
+static int nuc_dpc_matches_pair(const unsigned char *dpc, const UINT16 *k, const UINT16 *b)
+{
+    unsigned row = 0;
+    /* Called only after the SIE row markers and coordinates have been validated. */
+    for (unsigned i = 0; i < BPR_DPC_TABLE_BYTES; i += 2) {
+        unsigned word = dpc[i] | (dpc[i + 1] << 8);
+        if (word == 0xffff) return 1;
+        if (word & 0x8000)
+            row = (word & 0x7fff) * BPR_RAW_WIDTH;
+        else if (k[row + word] != NUC_GAIN_ONE || b[row + word] != 0)
+            return 0;
+    }
+    return 0;
+}
+
+/* The active pair can differ from the saved files. Keep the exact running
+ * values for rollback while calibration owns the DMA planes. */
+static UINT16 *nuc_snapshot_pair(void)
+{
+    UINT16 *saved = malloc(2U * NUC_TABLE_BYTES);
+    if (!saved) return NULL;
+    UINT32 count = NUC_TABLE_BYTES / sizeof(*saved);
+    for (UINT32 i = 0; i < count; ++i) {
+        saved[i] = ((UINT8 *)g_nuc.k_va)[i];
+        saved[count + i] = (UINT16)(((UINT16 *)g_nuc.b_plus_va)[i] - ((UINT16 *)g_nuc.b_minus_va)[i]);
+    }
+    return saved;
+}
+
+static const char *nuc_install_tables(const char *path, int activate, int joint)
 {
     if (g_nuc.table_size != NUC_TABLE_BYTES || nuc_validate_image_layout() != 0)
         return "NUC_LAYOUT_UNAVAILABLE";
     if (activate && remote_nuc.phase != NUC_WAIT_PAIR)
         return "NUC_WRONG_PHASE";
-    if (activate && !bpr_is_enabled())
-        return "NUC_DPC_REQUIRED";
 
     FILE *file = fopen(path, "rb");
     if (!file)
         return "NUC_PAIR_READ_FAILED";
-    UINT16 *pair = malloc(2U * NUC_TABLE_BYTES);
+    const size_t size = 2U * NUC_TABLE_BYTES + (joint ? BPR_DPC_TABLE_BYTES : 0);
+    UINT16 *pair = malloc(size);
     if (!pair) {
         fclose(file);
         return "NUC_MEMORY_FAILED";
     }
     const char *error = NULL;
-    if (fread(pair, 1, 2U * NUC_TABLE_BYTES, file) != 2U * NUC_TABLE_BYTES ||
+    if (fread(pair, 1, size, file) != size ||
         fgetc(file) != EOF || ferror(file))
         error = "NUC_PAIR_READ_FAILED";
     if (fclose(file) && !error)
@@ -645,28 +645,65 @@ const char *nuc_install_table_pair(const char *path, int activate)
     if (!error && nuc_validate_gain_table(pair) != 0)
         error = "NUC_GAIN_OUT_OF_RANGE";
     UINT16 *offsets = pair + NUC_TABLE_BYTES / sizeof(*pair);
-    if (!error && nuc_recover_tables(NUC_DIR, "fixed two-point NUC") != 0)
-        error = "NUC_STORAGE_FAILED";
-    if (!error) {
-        /* The manual calibration gate keeps the DMA planes out of use until
-         * the write and the on-disk transaction both succeed. */
-        if (nuc_stage_tables(pair, offsets) != 0)
-            error = "NUC_SAVE_FAILED";
-        else if (activate && nuc_write_pair(pair, offsets) != 0)
-            error = "NUC_CACHE_SYNC_FAILED";
-        else if (nuc_commit_staged_tables() != 0)
-            error = "NUC_SAVE_FAILED";
-        if (error)
-            nuc_cleanup_staged_tables(NUC_DIR);
+    const unsigned char *dpc = joint ? (const unsigned char *)pair + 2U * NUC_TABLE_BYTES : NULL;
+    BPR_PLAN *plan = NULL;
+    UINT16 *saved = NULL;
+    if (!error && joint) {
+        if (!bpr_dpc_table_valid(dpc, BPR_DPC_TABLE_BYTES))
+            error = "DPC_FORMAT_REJECTED";
+        else if (!nuc_dpc_matches_pair(dpc, pair, offsets))
+            error = "NUC_DPC_MISMATCH";
+        else if (!(plan = bpr_prepare_table(dpc)))
+            error = "NUC_MEMORY_FAILED";
     }
+    if (!error && nuc_recover_tables() != 0)
+        error = "NUC_STORAGE_FAILED";
+    if (!error && activate && nuc_table_is_loaded() && !(saved = nuc_snapshot_pair()))
+        error = "NUC_MEMORY_FAILED";
+    if (!error) {
+        /* Complete all validation and allocations before touching either correction. */
+        int wrote_dma = 0;
+        if (nuc_stage_tables(pair, offsets, dpc) != 0) {
+            error = "NUC_SAVE_FAILED";
+        } else if (activate) {
+            wrote_dma = 1;
+            if (nuc_write_pair(pair, offsets) != 0)
+                error = "NUC_CACHE_SYNC_FAILED";
+        }
+        if (!error && nuc_commit_staged_tables(joint) != 0)
+            error = "NUC_SAVE_FAILED";
+        if (error) {
+            nuc_cleanup_staged_tables(NUC_PAIR_FILE_COUNT + joint);
+            if (wrote_dma && saved) {
+                if (nuc_write_pair(saved, saved + NUC_TABLE_BYTES / sizeof(*saved)) == 0)
+                    __atomic_store_n(&g_nuc.table_loaded, 1, __ATOMIC_RELEASE);
+                else
+                    error = "NUC_CACHE_SYNC_FAILED";
+            }
+        }
+    }
+    free(saved);
+    free(pair);
     if (!error && activate) {
+        if (plan) bpr_publish_table(plan);
         nuc_publish_pair();
         if (app_config_update_int("nuc_correction", 1) != 0 || !nuc_is_enabled())
             error = "NUC_ENABLE_FAILED";
-        nuc_finish_remote(0);
+        nuc_finish_remote();
+    } else {
+        bpr_discard_table(plan);
     }
-    free(pair);
     return error;
+}
+
+const char *nuc_install_table_pair(const char *path, int activate)
+{
+    return nuc_install_tables(path, activate, 0);
+}
+
+const char *nuc_install_calibration_bundle(const char *path)
+{
+    return nuc_install_tables(path, 1, 1);
 }
 
 const char *nuc_calibration_begin(void)
@@ -679,12 +716,6 @@ const char *nuc_calibration_begin(void)
         return "NUC_LAYOUT_UNAVAILABLE";
     if (remote_nuc.phase || g_nuc.calibration_state("NUC", 1) != 0)
         return "NUC_BUSY";
-    remote_nuc.previous_bpr = bpr_is_enabled();
-    if (bpr_load_table() != 0 || app_config_update_int("bpr_correction", 1) != 0 ||
-        !bpr_is_enabled()) {
-        nuc_finish_remote(1);
-        return "NUC_DPC_REQUIRED";
-    }
     remote_nuc.phase = NUC_WAIT_LOW;
     return NULL;
 }
@@ -693,12 +724,8 @@ const char *nuc_calibration_capture(int high, void *raw)
 {
     if (remote_nuc.phase != (high ? NUC_WAIT_HIGH : NUC_WAIT_LOW))
         return "NUC_WRONG_PHASE";
-    if (!bpr_is_enabled()) {
-        nuc_finish_remote(1);
-        return "NUC_DPC_REQUIRED";
-    }
     if (g_nuc.capture_raw((UINTPTR)raw, g_nuc.table_size) != 0) {
-        nuc_finish_remote(1);
+        nuc_finish_remote();
         return high ? "NUC_HIGH_CAPTURE_FAILED" : "NUC_LOW_CAPTURE_FAILED";
     }
     return NULL;
@@ -724,7 +751,7 @@ const char *nuc_calibration_finish_point(int high)
 void nuc_calibration_cancel(void)
 {
     if (remote_nuc.phase)
-        nuc_finish_remote(1);
+        nuc_finish_remote();
 }
 
 int nuc_calibration_phase(void) { return remote_nuc.phase; }

@@ -85,10 +85,19 @@ const char *cfg_upload_begin(const char *kind,uint32_t size,uint32_t crc,uint32_
     if (cfg_upload_active()) return "UPLOAD_BUSY";
     const char *target, *type;
     uint32_t exact_size;
-    if (select_target(kind, &type, &target, &exact_size)) return "UNSUPPORTED_FILE_TYPE";
+    /* Joint calibration is upload-only and is scoped to NUC_WAIT_PAIR. */
+    int joint = kind && !strcmp(kind, "nuc_kb_bpr");
+    if (joint) {
+        if (nuc_calibration_phase() != NUC_WAIT_PAIR) return "NUC_WRONG_PHASE";
+        type = "nuc_kb_bpr";
+        target = NUC_DIR;
+        exact_size = 2U * NUC_TABLE_BYTES + BPR_DPC_TABLE_BYTES;
+    } else if (select_target(kind, &type, &target, &exact_size)) {
+        return "UNSUPPORTED_FILE_TYPE";
+    }
     if (!size || size > CFG_UPLOAD_MAX || (exact_size && size != exact_size) || !id || !epoch)
         return "UPLOAD_SIZE_REJECTED";
-    const char *stage_target = !strcmp(type, "nuc_kb_x8") ? NUC_DIR "/K_q7.bin" : target;
+    const char *stage_target = joint || !strcmp(type, "nuc_kb_x8") ? NUC_DIR "/K_q7.bin" : target;
     memset(&upload,0,sizeof(upload));
     upload.file=config_file_stage(stage_target,upload.temporary,sizeof(upload.temporary));
     if (!upload.file) {
@@ -147,6 +156,11 @@ const char *cfg_upload_end(uint32_t id,uint32_t epoch,int activate_nuc)
     if (config_file_sync(upload.file)) { cfg_upload_abort();return "UPLOAD_SYNC_FAILED"; }
     int closed=fclose(upload.file);upload.file=NULL;
     if (closed) { cfg_upload_abort();return "UPLOAD_CLOSE_FAILED"; }
+    if (!strcmp(upload.info.kind, "nuc_kb_bpr")) {
+        const char *error = activate_nuc ? nuc_install_calibration_bundle(upload.temporary) : "NUC_WRONG_PHASE";
+        cfg_upload_abort();
+        return error;
+    }
     if (!strcmp(upload.info.kind, "nuc_kb_x8")) {
         const char *error = nuc_install_table_pair(upload.temporary, activate_nuc);
         cfg_upload_abort();

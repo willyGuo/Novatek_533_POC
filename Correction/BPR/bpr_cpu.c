@@ -7,6 +7,11 @@
 typedef struct { uint16_t x, y; } Pixel;
 typedef struct { Pixel dst, a, b; } Repair;
 
+struct BPR_PLAN {
+    Repair *repairs;
+    unsigned count;
+};
+
 /* UART and NUC can reload outside the RAW worker's correction lock. */
 static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 static Repair *repairs;
@@ -87,22 +92,12 @@ static void choose_sources(Repair *r, const unsigned char *mask)
     }
 }
 
-int bpr_load_table(void)
+BPR_PLAN *bpr_prepare_table(const unsigned char *table)
 {
-    FILE *fp = fopen(BPR_DPC_PATH, "rb");
-    if (!fp) return -1;
-    unsigned char *table = malloc(BPR_DPC_TABLE_BYTES);
-    int ok = table && fread(table, 1, BPR_DPC_TABLE_BYTES, fp) == BPR_DPC_TABLE_BYTES &&
-             fgetc(fp) == EOF && !ferror(fp);
-    if (fclose(fp) || !ok || !bpr_dpc_table_valid(table, BPR_DPC_TABLE_BYTES)) {
-        free(table);
-        return -1;
-    }
+    if (!bpr_dpc_table_valid(table, BPR_DPC_TABLE_BYTES))
+        return NULL;
     unsigned char *mask = calloc((BPR_RAW_WIDTH * BPR_RAW_HEIGHT + 7) / 8, 1);
-    if (!mask) {
-        free(table);
-        return -1;
-    }
+    if (!mask) return NULL;
     unsigned count = 0, y = 0;
     for (unsigned i = 0; i < BPR_DPC_TABLE_BYTES; i += 2) {
         unsigned word = table[i] | (table[i+1] << 8);
@@ -116,10 +111,12 @@ int bpr_load_table(void)
         }
     }
     Repair *next = count ? malloc(count * sizeof(*next)) : NULL;
-    if (count && !next) {
-        free(table);
+    BPR_PLAN *plan = malloc(sizeof(*plan));
+    if (!plan || (count && !next)) {
+        free(plan);
+        free(next);
         free(mask);
-        return -1;
+        return NULL;
     }
     for (unsigned i = 0, n = 0; n < count; i += 2) {
         unsigned word = table[i] | (table[i+1] << 8);
@@ -131,10 +128,37 @@ int bpr_load_table(void)
             ++n;
         }
     }
-    free(table);
     free(mask);
-    publish(next, count);
-    printf("CPU BPR table loaded: %u points\n", count);
+    plan->repairs = next;
+    plan->count = count;
+    return plan;
+}
+
+void bpr_discard_table(BPR_PLAN *plan)
+{
+    if (!plan) return;
+    free(plan->repairs);
+    free(plan);
+}
+
+void bpr_publish_table(BPR_PLAN *plan)
+{
+    publish(plan->repairs, plan->count);
+    printf("CPU BPR table loaded: %u points\n", plan->count);
+    free(plan);
+}
+
+int bpr_load_table(void)
+{
+    FILE *fp = fopen(BPR_DPC_PATH, "rb");
+    if (!fp) return -1;
+    unsigned char *table = malloc(BPR_DPC_TABLE_BYTES);
+    int ok = table && fread(table, 1, BPR_DPC_TABLE_BYTES, fp) == BPR_DPC_TABLE_BYTES &&
+             fgetc(fp) == EOF && !ferror(fp);
+    BPR_PLAN *plan = !fclose(fp) && ok ? bpr_prepare_table(table) : NULL;
+    free(table);
+    if (!plan) return -1;
+    bpr_publish_table(plan);
     return 0;
 }
 

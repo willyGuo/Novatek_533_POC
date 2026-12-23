@@ -15,11 +15,10 @@ HARNESS = r'''
 #include <direct.h>
 #define mkdir(p,m) _mkdir(p)
 #endif
+#include "Correction/BPR/bpr.h"
 #include "Correction/NUC/nuc.c"
 #include "Correction/FFC/ffc.c"
 
-int bpr_load_table(void) { return -1; }
-int bpr_is_enabled(void) { return 0; }
 int app_config_update_int(const char *key, int value) { (void)key; (void)value; return -1; }
 static UINT32 tdc_correction_generation(void) { return 0; }
 
@@ -91,19 +90,35 @@ int vendor_gfx_grph_trigger(int id, VENDOR_GFX_GRPH_TRIGGER_PARAM *p)
     return HD_OK;
 }
 
+/* The host GFX stub exposes its output as ordinary memory. The separate
+ * BPR mapping test exercises the device cache and release boundaries. */
+static HD_RESULT liveview_apply_bpr(VIDEO_LIVEVIEW *s, const HD_VIDEO_FRAME *f)
+{
+    assert(s == &stream && f->blk == 3);
+    bpr_apply((uint16_t *)f->phy_addr[0], RAW_SIZE_W);
+    return HD_OK;
+}
+static void liveview_request_fault_stop(VIDEO_LIVEVIEW *s, int shutter)
+{
+    (void)s; (void)shutter;
+    assert(0 && "unexpected repair failure");
+}
+
 static int frame(int nuc_enabled, int ffc_enabled, int manual_calibration)
 {
+    const int bpr_active = bpr_cpu_active();
     const int tdc_active = 0;
     const unsigned correction_epoch = 0;
-    HD_VIDEO_FRAME input = {.phy_addr = {PA(raw)}, .blk = 1,
+    HD_VIDEO_FRAME vcap_video_frame = {.phy_addr = {PA(raw)}, .blk = 1,
                             .loff = {RAW_SIZE_W * 2}, .ph = {RAW_SIZE_H}, .timestamp = 123};
-    HD_VIDEO_FRAME *current_frame = &input, nuc_video_frame, ffc_video_frame;
+    HD_VIDEO_FRAME *current_frame = &vcap_video_frame, nuc_video_frame, ffc_video_frame;
     VIDEO_LIVEVIEW *p_stream0 = &stream;
     HD_RESULT ret;
     calls = builds = 0;
 #include "live.inc"
     const UINT16 *pixels = (const UINT16 *)current_frame->phy_addr[0];
-    assert(current_frame->timestamp == input.timestamp);
+    assert(current_frame->timestamp == vcap_video_frame.timestamp);
+    assert(repair_original == bpr_active);
     assert(current_frame->blk == (pixels == raw ? 1 : pixels == nuc_out ? 2 : 3));
     for (unsigned i = 0; i < N; ++i) {
         int x = raw[i];
@@ -116,7 +131,10 @@ static int frame(int nuc_enabled, int ffc_enabled, int manual_calibration)
             x = clip(x - fp[i]);
             x = clip(x + fm[i]);
         }
-        assert(x == pixels[i]);
+        if (bpr_active && i == 1)
+            assert(pixels[i] == (pixels[0] + pixels[2] + 1U) / 2U);
+        else
+            assert(x == pixels[i]);
     }
     return HD_OK;
 release_vcap_frame:
@@ -128,6 +146,42 @@ static void publish_ffc(void)
     pthread_mutex_lock(&g_shading_lock);
     assert(ffc_write_shading_locked() == 0);
     pthread_mutex_unlock(&g_shading_lock);
+}
+
+static void compare_bpr_order(void)
+{
+    /* Both good neighbors represent 1100 DN after their own gain and
+     * shutter corrections. The bad pixel has its own unity gain. */
+    UINT16 table[BPR_DPC_TABLE_BYTES/2] = {0x8000, 1, 0xffff};
+    FILE *fp_table = fopen(BPR_DPC_PATH, "wb");
+    assert(fp_table && fwrite(table,1,sizeof(table),fp_table)==sizeof(table) && !fclose(fp_table));
+    assert(bpr_load_table()==0);
+    for (unsigned i=0; i<N; ++i) {
+        raw[i]=1100;
+        gains[i]=128;
+        offsets[i]=0;
+        g_shading_base[i]=0;
+    }
+    raw[1]=0;
+    raw[2]=1200;
+    gains[2]=64;
+    g_shading_base[2]=-500*8;
+    assert(nuc_write_pair(gains, offsets)==0);
+    nuc_publish_pair();
+    ffc_set_upstream_state(1, 0, nuc_correction_generation(), 0, 0);
+    publish_ffc();
+
+    /* Old order, then restore the sole defective sample for the new order. */
+    bpr_apply(raw,RAW_SIZE_W);
+    assert(raw[1]==1150 && !bpr_set_enabled(0));
+    assert(frame(1,1,0)==HD_OK && ffc_out[1]==1150*8);
+    assert(ffc_out[0]==1100*8 && ffc_out[2]==1100*8);
+    raw[1]=0;
+    assert(!bpr_set_enabled(1));
+    assert(frame(1,1,0)==HD_OK && !raw[1] && ffc_out[1]==1100*8);
+    for (unsigned i=0; i<N; ++i) assert(ffc_out[i]==1100*8);
+    bpr_clear_table();
+    puts("PASS: synthetic flat scene with unequal gains, BPR before vs after FFC: 1150 vs 1100 DN");
 }
 
 int main(void)
@@ -202,6 +256,7 @@ int main(void)
     ffc_set_upstream_state(0, 0, 0, 0, 0);
     publish_ffc();
     assert(frame(0, 1, 0) == HD_OK && calls == 2 && !builds);
+    compare_bpr_order();
     ffc_bind_runtime(0, 0, 0);
     puts("PASS: all six GFX failure positions, shading changes, cache failure and NUC reload");
 }
@@ -234,6 +289,7 @@ def main():
         exe = tmp / "test.exe"
         subprocess.run([cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-I", str(tmp), "-I", str(ROOT), '-DFFC_SHADING_DIR="."',
+                        '-DBPR_DPC_PATH="table.bin"', str(ROOT / "Correction/BPR/bpr_cpu.c"),
                         str(unit), str(ROOT / "Config/config_file.c"), str(ROOT / "Pipeline/menu_input.c"),
                         "-pthread", "-o", str(exe)], check=True, env=env)
         subprocess.run([str(exe)], cwd=tmp, check=True, env=env, timeout=20)

@@ -67,7 +67,8 @@ static int host_mkdir(const char *p, int mode) { (void)mode; return _mkdir(p); }
 #endif
 static int fail_install;
 static int host_rename(const char *a, const char *b) {
-    if (fail_install && strstr(a, "B_x8.bin.new")) {
+    if ((fail_install == 1 && strstr(a, "B_x8.bin.new")) ||
+        (fail_install == 2 && strstr(a, "dpc_table.bin.nuc.new"))) {
         fail_install = 0; errno = EIO; return -1;
     }
 #ifdef _WIN32
@@ -80,7 +81,7 @@ static int host_rename(const char *a, const char *b) {
 """
 HARNESS = r"""
 #include <assert.h>
-static int capture_count, fail_capture = -1, fail_dpc, bpr_on, state_balance;
+static int capture_count, fail_capture = -1, state_balance;
 static int capture(UINTPTR dst, UINT32 size) {
     UINT16 *p = (UINT16 *)dst;
     int frame = capture_count++;
@@ -96,11 +97,8 @@ static int state(const char *name, int active) {
     state_balance += active ? 1 : -1;
     return 0;
 }
-int bpr_load_table(void) { return fail_dpc ? -1 : 0; }
-int bpr_is_enabled(void) { return bpr_on; }
 int app_config_update_int(const char *key, int value) {
     if (!strcmp(key, "nuc_correction")) nuc_set_enabled(value);
-    else if (!strcmp(key, "bpr_correction")) bpr_on = value;
     else assert(0);
     return 0;
 }
@@ -200,11 +198,9 @@ int main(void) {
     nuc_bind_calibration_state_callback(state);
     assert(nuc_init_table() != 0 && !nuc_is_enabled());
 
-    fail_dpc = 1;
-    assert(!strcmp(nuc_calibration_begin(), "NUC_DPC_REQUIRED"));
-    assert(!state_balance && !nuc_is_enabled() && !capture_count);
-    fail_dpc = 0;
-    assert(nuc_calibration_begin() == NULL && bpr_on && state_balance == 1);
+    /* No BPR table or BPR configuration writes are available. */
+    assert(nuc_calibration_begin() == NULL && state_balance == 1);
+    assert(!nuc_is_enabled() && !capture_count);
     assert(nuc_calibration_phase() == NUC_WAIT_LOW);
     assert(!strcmp(nuc_calibration_capture(1, raw), "NUC_WRONG_PHASE"));
     for (int i = 0; i < 4; ++i) {
@@ -236,7 +232,7 @@ int main(void) {
     assert(access(NUC_DIR "/K_q7.bin", F_OK) != 0 && access(NUC_DIR "/B_x8.bin", F_OK) != 0);
     assert(nuc_calibration_phase() == NUC_WAIT_PAIR && state_balance == 1);
     assert(nuc_install_table_pair("pair.bin", 1) == NULL);
-    assert(!nuc_calibration_phase() && !state_balance && bpr_on && nuc_is_enabled());
+    assert(!nuc_calibration_phase() && !state_balance && nuc_is_enabled());
     assert(nuc_read_file_to_mem(NUC_DIR "/K_q7.bin", saved_k, bytes) == 0);
     assert(nuc_read_file_to_mem(NUC_DIR "/B_x8.bin", saved_b, bytes) == 0);
     for (UINT32 i = 0; i < count; i++) {
@@ -247,12 +243,11 @@ int main(void) {
         assert(minus[i] == (i & 1 ? 10 : 0));
     }
 
-    bpr_on = 0;
     capture_count = 0;
     assert(nuc_calibration_begin() == NULL);
     assert(nuc_calibration_capture(0, raw) == NULL && capture_count == 1);
     nuc_calibration_cancel();
-    assert(!nuc_calibration_phase() && !state_balance && !bpr_on && nuc_is_enabled());
+    assert(!nuc_calibration_phase() && !state_balance && nuc_is_enabled());
 
     capture_count = 0;
     assert(nuc_calibration_begin() == NULL);
@@ -261,16 +256,16 @@ int main(void) {
     assert(nuc_calibration_finish_point(0) == NULL);
     fail_capture = 1;
     assert(!strcmp(nuc_calibration_capture(1, raw), "NUC_HIGH_CAPTURE_FAILED"));
-    assert(!nuc_calibration_phase() && !state_balance && !bpr_on && nuc_is_enabled());
+    assert(!nuc_calibration_phase() && !state_balance && nuc_is_enabled());
     assert(nuc_read_file_to_mem(NUC_DIR "/K_q7.bin", k, bytes) == 0 && !memcmp(k, saved_k, bytes));
     assert(nuc_read_file_to_mem(NUC_DIR "/B_x8.bin", b, bytes) == 0 && !memcmp(b, saved_b, bytes));
-    puts("PASS: unchanged RAW per request, BPR prerequisite, acknowledged capture, and host pair application");
+    puts("PASS: unchanged RAW per request, no BPR dependency, acknowledged capture, and host pair application");
 
     /* A partial file-pair installation rolls back both original files. */
     for (UINT32 i = 0; i < count; i++) k[i] = 129;
-    assert(nuc_stage_tables(k, saved_b) == 0);
+    assert(nuc_stage_tables(k, saved_b, NULL) == 0);
     fail_install = 1;
-    assert(nuc_commit_staged_tables() != 0);
+    assert(nuc_commit_staged_tables(0) != 0);
     assert(nuc_read_file_to_mem(NUC_DIR "/K_q7.bin", k, bytes) == 0);
     assert(!memcmp(k, saved_k, bytes));
     assert(nuc_read_file_to_mem(NUC_DIR "/B_x8.bin", b, bytes) == 0);
@@ -323,6 +318,91 @@ int main(void) {
     assert(nuc_correction_generation() == generation);
     assert(nuc_reload_table() == 0 && nuc_table_is_loaded() && nuc_is_enabled());
     puts("PASS: partial cache sync blocks activation and save, then a retry restores correction");
+    /* Start with running K=129/B=-17 and an existing repair at (3,0). */
+    UINT16 old_dpc[BPR_DPC_TABLE_BYTES / 2] = {0x8000, 3, 0xffff};
+    UINT16 check_dpc[BPR_DPC_TABLE_BYTES / 2];
+    assert(!nuc_write_mem_to_file(BPR_DPC_PATH, old_dpc, sizeof(old_dpc)));
+    assert(!bpr_load_table() && bpr_cpu_active());
+    const unsigned size = 2U * bytes + BPR_DPC_TABLE_BYTES;
+    UINT16 *bundle = calloc(1, size);
+    assert(bundle);
+    UINT16 *dpc = bundle + 2 * count;
+    for (UINT32 i = 0; i < count; ++i) {
+        bundle[i] = 131;
+        bundle[i+count] = 29;
+    }
+    dpc[0] = 0x8000; dpc[1] = 640; dpc[2] = 0xffff;
+    assert(!strcmp(nuc_install_calibration_bundle("bundle.bin"), "NUC_WRONG_PHASE"));
+    assert(!nuc_calibration_begin());
+    fail_capture = -1;
+    for (int high = 0; high < 2; ++high) {
+        assert(!nuc_calibration_capture(high, raw));
+        assert(!nuc_calibration_frame_sent(high));
+        assert(!nuc_calibration_finish_point(high));
+    }
+    generation = nuc_correction_generation();
+    assert(!nuc_write_mem_to_file("bundle.bin", bundle, size));
+    assert(!strcmp(nuc_install_calibration_bundle("bundle.bin"), "DPC_FORMAT_REJECTED"));
+    dpc[1] = 1;
+    assert(!nuc_write_mem_to_file("bundle.bin", bundle, size));
+    assert(!strcmp(nuc_install_calibration_bundle("bundle.bin"), "NUC_DPC_MISMATCH"));
+    bundle[1] = 128;
+    assert(!nuc_write_mem_to_file("bundle.bin", bundle, size));
+    assert(!strcmp(nuc_install_calibration_bundle("bundle.bin"), "NUC_DPC_MISMATCH"));
+    bundle[1+count] = 0;
+    bundle[0] = 256;
+    assert(!nuc_write_mem_to_file("bundle.bin", bundle, size));
+    assert(!strcmp(nuc_install_calibration_bundle("bundle.bin"), "NUC_GAIN_OUT_OF_RANGE"));
+    bundle[0] = 131;
+    assert(!nuc_write_mem_to_file("bundle.bin", bundle, size));
+    for (int i = 0; i < 2; ++i) {
+        fail_install = i == 1 ? 2 : 0;
+        fail_cache_after = i == 0 ? 3 : 0;
+        assert(!strcmp(nuc_install_calibration_bundle("bundle.bin"),
+                       i == 0 ? "NUC_CACHE_SYNC_FAILED" : "NUC_SAVE_FAILED"));
+        assert(nuc_table_is_loaded() && nuc_is_enabled() && nuc_correction_generation() == generation);
+        assert(((UINT8 *)k)[0] == 129 && !plus[0] && minus[0] == 17);
+        assert(!nuc_read_file_to_mem(NUC_DIR "/K_q7.bin", saved_k, bytes) && !memcmp(saved_k,pair,bytes));
+        assert(!nuc_read_file_to_mem(NUC_DIR "/B_x8.bin", saved_b, bytes) && !memcmp(saved_b,pair+count,bytes));
+        assert(!nuc_read_file_to_mem(BPR_DPC_PATH, check_dpc, sizeof(check_dpc)));
+        assert(!memcmp(old_dpc,check_dpc,sizeof(check_dpc)) && access(NUC_PENDING,F_OK));
+        raw[0]=10; raw[1]=0; raw[2]=30; raw[3]=0; raw[4]=50;
+        bpr_apply(raw,640);
+        assert(!raw[1] && raw[3]==40);
+    }
+    bpr_set_enabled(0);
+    assert(!nuc_install_calibration_bundle("bundle.bin"));
+    assert(!bpr_is_enabled() && nuc_is_enabled() && !nuc_calibration_phase() && !state_balance);
+    assert(nuc_correction_generation()==generation+1);
+    assert(((UINT8 *)k)[0]==131 && plus[0]==29 && !minus[0]);
+    assert(((UINT8 *)k)[1]==128 && !plus[1] && !minus[1]);
+    assert(!nuc_read_file_to_mem(NUC_DIR "/K_q7.bin", saved_k, bytes) && !memcmp(saved_k,bundle,bytes));
+    assert(!nuc_read_file_to_mem(NUC_DIR "/B_x8.bin", saved_b, bytes) && !memcmp(saved_b,bundle+count,bytes));
+    assert(!nuc_read_file_to_mem(BPR_DPC_PATH, check_dpc, sizeof(check_dpc)) && !memcmp(dpc,check_dpc,sizeof(check_dpc)));
+    bpr_set_enabled(1);
+    raw[1] = raw[3] = 0;
+    bpr_apply(raw,640);
+    assert(raw[1]==20 && !raw[3]);
+    puts("PASS: joint K/B + DPC validation, runtime and on-disk rollback on cache and third-file failure");
+
+    /* Crash after replacing two files. Restore every previous file before Liveview. */
+    unsigned char journal = NUC_PENDING_JOINT | 7;
+    assert(!nuc_write_mem_to_file(NUC_PENDING, &journal, 1));
+    for (int i=0;i<3;++i) assert(!rename(nuc_files[i].final_path,nuc_files[i].backup_path));
+    assert(!nuc_write_mem_to_file(NUC_DIR "/K_q7.bin", pair, bytes));
+    assert(!nuc_write_mem_to_file(NUC_DIR "/B_x8.bin", pair+count, bytes));
+    assert(!nuc_write_mem_to_file(nuc_files[2].stage_path, old_dpc, sizeof(old_dpc)));
+    assert(!nuc_recover_pending_tables() && !nuc_recover_pending_tables());
+    assert(!nuc_read_file_to_mem(NUC_DIR "/K_q7.bin", saved_k, bytes) && !memcmp(saved_k,bundle,bytes));
+    assert(!nuc_read_file_to_mem(NUC_DIR "/B_x8.bin", saved_b, bytes) && !memcmp(saved_b,bundle+count,bytes));
+    assert(!nuc_read_file_to_mem(BPR_DPC_PATH, check_dpc, sizeof(check_dpc)) && !memcmp(dpc,check_dpc,sizeof(check_dpc)));
+    journal = NUC_PENDING_JOINT; /* First-ever install, no original tables. */
+    assert(!nuc_write_mem_to_file(NUC_PENDING, &journal, 1));
+    assert(!nuc_recover_pending_tables());
+    for (int i=0;i<3;++i) assert(access(nuc_files[i].final_path,F_OK));
+    puts("PASS: interrupted joint install with and without previous tables");
+    bpr_clear_table();
+    free(bundle);
     free(pair);
     free(raw);
     puts("PASS: uploaded pair validation, saved pair rollback, deferred application and reload");
@@ -355,7 +435,8 @@ def main():
         exe = tmp / ("test.exe" if os.name == "nt" else "test")
         subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(tmp),
                         f'-DNUC_DIR="{(tmp / "tables").as_posix()}"',
-                        str(unit), str(ROOT / "Pipeline/menu_input.c"), "-o", str(exe)], check=True, env=env)
+                        f'-DBPR_DPC_PATH="{(tmp / "tables" / "dpc_table.bin").as_posix()}"',
+                        str(unit), str(ROOT / "Correction/BPR/bpr_cpu.c"), str(ROOT / "Pipeline/menu_input.c"), "-o", str(exe)], check=True, env=env)
         subprocess.run([str(exe)], cwd=tmp, check=True, env=env)
         # Check the real CFG source with only the SDK types stubbed.
         prefix = tmp / "portability.h"

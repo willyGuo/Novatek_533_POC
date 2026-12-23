@@ -1,4 +1,4 @@
-"""Run the CPU repair plan and VCAP mapping with simulated ISP and DMA."""
+"""Run CPU repair on VCAP and the final live correction plane with simulated ISP and DMA."""
 import os
 from pathlib import Path
 import shutil
@@ -43,6 +43,109 @@ static uint16_t table[BPR_DPC_TABLE_BYTES/2+1] = {
 };
 static uint16_t image[480][644];
 static uint16_t packed[480][640];
+static uint16_t planes[4][480][640]; /* VCAP, TDC, NUC (Q3), FFC */
+static int stages, forwarded, ready, fault_stops, expected_repair;
+enum { TDC = 1, NUC = 2, FFC = 4 };
+typedef struct { int table_ready, has_b_plus; } FFC_FRAME_STATE;
+#define tdc_is_active() !!(stages & TDC)
+#define nuc_is_enabled() !!(stages & NUC)
+#define ffc_is_enabled() !!(stages & FFC)
+#define nuc_correction_generation() 1U
+#define tdc_correction_generation() 1U
+#define ffc_set_shading_input_mode(...) ((FFC_FRAME_STATE){0})
+#define ffc_prepare_live_frame(n,t,ng,tg,epoch) ((FFC_FRAME_STATE){ready && (ng) && (tg),0})
+#define nuc_has_negative_offset() 0
+#define tdc_apply(in,out,...) simulate_stage(in,out,TDC,1)
+#define nuc_apply(in,out,...) simulate_stage(in,out,NUC,2)
+#define ffc_apply(in,out,...) simulate_stage(in,out,FFC,3)
+static HD_RESULT simulate_stage(HD_VIDEO_FRAME *in, HD_VIDEO_FRAME *out, int bit, int index)
+{
+    *out=*in;
+    /* The uncorrected defect must reach every enabled stage. */
+    assert(((uint16_t *)in->phy_addr[0])[115*640+180]==0);
+    if (!(bit & forwarded)) out->blk=out->phy_addr[0]=(UINTPTR)planes[index];
+    return HD_OK;
+}
+static void liveview_request_fault_stop(VIDEO_LIVEVIEW *stream, int shutter)
+{
+    assert(stream && !shutter);
+    ++fault_stops;
+}
+static void liveview_service_raw_copy(VIDEO_LIVEVIEW *stream, HD_VIDEO_FRAME *frame, int repair)
+{
+    assert(stream && frame->phy_addr[0]==(UINTPTR)planes[0] && repair==expected_repair);
+}
+static int run_live(VIDEO_LIVEVIEW *p_stream0, int bpr_bypassed, int manual_calibration)
+{
+    HD_VIDEO_FRAME vcap_video_frame={.dim={640,480},.loff={1280},
+        .blk=(UINTPTR)planes[0],.phy_addr={(UINTPTR)planes[0]}};
+    HD_VIDEO_FRAME tdc_video_frame, nuc_video_frame, ffc_video_frame;
+    HD_VIDEO_FRAME *current_frame=&vcap_video_frame, *snapshot_final_frame;
+    HD_RESULT ret;
+    /* Live correction code */
+    (void)deferred_minus_pa;
+    assert(repair_original==(expected_repair && snapshot_final_frame!=&vcap_video_frame));
+    assert(p_stream0->corrected_q3==(!manual_calibration && !!(stages&NUC)));
+    for (int i=0;i<4;++i)
+        if (snapshot_final_frame->phy_addr[0]==(UINTPTR)planes[i]) return i;
+release_vcap_frame:
+    return -1;
+}
+
+static void check_live(VIDEO_LIVEVIEW *stream, int enabled, int pass, int table_ready,
+                       int bypass, int manual, int expected)
+{
+    stages=enabled; forwarded=pass; ready=table_ready;
+    expected_repair=!bypass && bpr_cpu_active();
+    for (int i=0;i<4;++i) {
+        uint16_t *row=planes[i][115];
+        row[179]=1000+i*18000; row[180]=0; row[181]=row[179]+3;
+    }
+    int before_map=maps, before_from=from_device, before_to=to_device;
+    assert(run_live(stream,bypass,manual)==expected);
+    for (int i=0;i<4;++i) {
+        unsigned target=i==expected && expected_repair ? 1002+i*18000 : 0;
+        assert(planes[i][115][180]==target);
+    }
+    int fixed=expected_repair && expected!=0;
+    assert(maps==before_map+(expected_repair && !expected));
+    assert(from_device==before_from+fixed && to_device==before_to+fixed);
+    if (fixed) assert(to_device_buffer==planes[expected]);
+    assert(!stream->raw_read_map_va && !fault_stops);
+}
+
+static void test_live_bpr(VIDEO_LIVEVIEW *s)
+{
+    RAW_INPUT_SLOT *out[]={&s->thermal_tdc_out,&s->thermal_nuc_out,&s->thermal_ffc_out};
+    for (int i=0;i<3;++i) out[i]->blk=out[i]->pa=out[i]->va=(UINTPTR)planes[i+1];
+    check_live(s,TDC|NUC|FFC,0,1,0,0,3);
+    check_live(s,TDC|NUC|FFC,0,0,0,0,2); /* FFC table not ready */
+    check_live(s,TDC|NUC|FFC,FFC,1,0,0,2);
+    check_live(s,NUC,0,1,0,0,2);
+    check_live(s,FFC,0,1,0,0,3);
+    check_live(s,TDC,0,1,0,0,1);
+    check_live(s,TDC|FFC,TDC|FFC,1,0,0,0);
+    check_live(s,0,0,0,0,0,0);
+    check_live(s,TDC|NUC|FFC,0,1,0,1,0);
+    check_live(s,TDC|NUC|FFC,0,1,1,0,3); /* BPR calibration bypass */
+    assert(!bpr_set_enabled(0));
+    check_live(s,TDC|NUC|FFC,0,1,0,0,3);
+    assert(!bpr_set_enabled(1));
+    expected_repair=1;
+    int before_map=maps, before_to=to_device;
+    fail_cache_direction=HD_COMMON_MEM_DMA_FROM_DEVICE;
+    assert(run_live(s,0,0)<0 && fault_stops==1 && to_device==before_to && !planes[3][115][180]);
+    fail_cache_direction=HD_COMMON_MEM_DMA_TO_DEVICE;
+    assert(run_live(s,0,0)<0 && fault_stops==2 && to_device==before_to+1);
+    fail_cache_direction=0;
+    s->thermal_ffc_out.pa+=2;
+    assert(run_live(s,0,0)<0 && fault_stops==3 && maps==before_map);
+    s->thermal_ffc_out.pa-=2;
+    s->thermal_lut_source=s->thermal_ffc_out;
+    s->thermal_ffc_out=(RAW_INPUT_SLOT){0};
+    assert(run_live(s,0,0)<0 && fault_stops==4 && maps==before_map);
+    puts("PASS: live CPU BPR uses only the last plane, preserves Q3, handles bypass and stops on cache errors");
+}
 
 int main(void)
 {
@@ -77,6 +180,7 @@ int main(void)
     HD_VIDEO_FRAME frame={0};
     frame.dim.w=640; frame.dim.h=480; frame.loff[0]=sizeof(image[0]);
     frame.phy_addr[0]=(UINTPTR)image; frame.blk=frame.phy_addr[0];
+    expected_map_type=HD_COMMON_MEM_MEM_TYPE_NONCACHE;
     fail_map=1;
     assert(liveview_apply_bpr(&stream,&frame)!=HD_OK && image[115][180]==4095);
     fail_map=0;
@@ -87,7 +191,9 @@ int main(void)
     assert(image[5][5]==1150 && image[5][6]==1200);
     for (unsigned y=0;y<480;y++)
         for (unsigned x=640;x<644;x++) assert(image[y][x]==0xaaaa);
-    assert(!copy_active_raw_frame(&stream,&frame,(unsigned char*)packed,sizeof(packed)));
+    expected_map_type=HD_COMMON_MEM_MEM_TYPE_CACHE;
+    assert(!copy_active_raw_frame(&stream,&frame,(unsigned char*)packed,sizeof(packed),0));
+    expected_map_type=HD_COMMON_MEM_MEM_TYPE_NONCACHE;
     assert(packed[115][180]==1002 && from_device==1);
     frame.loff[0]=100;
     assert(liveview_apply_bpr(&stream,&frame)!=HD_OK);
@@ -96,6 +202,12 @@ int main(void)
     assert(liveview_apply_bpr(&stream,&frame)!=HD_OK && stream.raw_read_map_va);
     fail_unmap=0;
     assert(!raw_cpu_unmap(&stream));
+    image[115][180]=0;
+    expected_map_type=HD_COMMON_MEM_MEM_TYPE_CACHE;
+    assert(!copy_active_raw_frame(&stream,&frame,(unsigned char*)packed,sizeof(packed),1));
+    expected_map_type=HD_COMMON_MEM_MEM_TYPE_NONCACHE;
+    assert(!image[115][180] && packed[115][180]==1002);
+    test_live_bpr(&stream);
     /* Maximum supported cluster. All sources must be outside the mask. */
     unsigned n=0;
     for (unsigned y=0;y<7;y++) {
@@ -135,22 +247,26 @@ def main():
             < startup.index("hd_videocap_start(") < startup.index("hd_videoproc_start(")
             < startup.rindex("bpr_disable_isp()") < startup.index("uvc_output_start("))
     preview = live[live.index("static int liveview_process_live_frame("):]
-    assert (preview.index("liveview_apply_bpr(") < preview.index("liveview_service_raw_copy(")
-            < preview.index("tdc_apply(") < preview.index("nuc_apply("))
+    assert (preview.index("liveview_service_raw_copy(") < preview.index("tdc_apply(")
+            < preview.index("nuc_apply(") < preview.index("ffc_apply(")
+            < preview.index("liveview_apply_bpr(") < preview.index("snapshot_final_frame = current_frame;")
+            < preview.index("liveview_prepare_agc_lut("))
+    corrections = section(preview, "const int bpr_active =", "AGC_MODE agc_mode = agc_mode_get();")
     ffc = live[live.index("/* Caller holds correction lock so both sets"):]
     assert ffc.index("liveview_apply_bpr(") < ffc.index("tdc_apply(") < ffc.index("nuc_apply(")
     prefix = PREFIX[:PREFIX.index("static int to_device, fault_stops;")]
-    prefix += "static int to_device; static void *to_device_buffer;\n"
+    prefix += "static int to_device, expected_map_type; static void *to_device_buffer;\n"
     prefix += section(PREFIX,"static UINTPTR hd_common_mem_blk2pa(", "static void liveview_request_fault_stop(")
     prefix += section(PREFIX,"static int hd_common_mem_munmap(", "static UINT64 liveview_get_time_ms(")
     prefix = prefix.replace("RAW_SIZE_W 7U", "RAW_SIZE_W 640U").replace("RAW_SIZE_H 5U", "RAW_SIZE_H 480U")
-    prefix = prefix.replace("(void)type;", "assert(type==(maps==2 ? HD_COMMON_MEM_MEM_TYPE_CACHE : HD_COMMON_MEM_MEM_TYPE_NONCACHE));")
+    prefix = prefix.replace("(void)type;", "assert(type==expected_map_type);")
     driver = section(source, "int bpr_disable_isp(", "static int dpc_make_output_dir(")
     mapping = section(live, "typedef struct {\n\tconst uint16_t *data;", "static int snapshot_get_next_id(")
     with tempfile.TemporaryDirectory(prefix="bpr_reload_") as directory:
         tmp = Path(directory)
         unit = tmp / "reload.c"
-        unit.write_text(prefix + ISP + driver + mapping + MAIN, encoding="utf-8")
+        unit.write_text(prefix + ISP + driver + mapping +
+                        MAIN.replace("/* Live correction code */", corrections), encoding="utf-8")
         exe = tmp / ("reload.exe" if os.name == "nt" else "reload")
         subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
                         '-DBPR_DPC_PATH="table.bin"', "-I", str(ROOT), str(unit), str(ROOT/"Correction/BPR/bpr_cpu.c"),
