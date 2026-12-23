@@ -608,7 +608,7 @@ typedef struct { UINT64 timestamp, count; HD_COMMON_MEM_VB_BLK blk; UINTPTR phy_
         release_start = source.index('static HD_RESULT liveview_proc_release(')
         release_end = source.index('\n}', release_start) + 2
         display_start = source.index('static void liveview_jpeg_failure(')
-        display_end = source.index('static void liveview_apply_startup_gsk(', display_start)
+        display_end = source.index('static void liveview_apply_startup_sensor(', display_start)
         request_start = source.index('static int liveview_request_raw_copy(')
         request_end = source.index('\n}', request_start) + 2
         copy_start = d

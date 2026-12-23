@@ -172,6 +172,7 @@ const char *cfg_upload_end(uint32_t id,uint32_t epoch,int activate_nuc)
     if (!strcmp(upload.info.kind, "app_cfg")) {
         int ret = app_config_install_file(upload.temporary);
         if (ret == APP_CONFIG_INVALID_FPS) error = "CFG_INVALID_FPS";
+        else if (ret == APP_CONFIG_INVALID_SENSOR) error = "CFG_INVALID_SENSOR";
         else if (ret) error = "CFG_SAVE_FAILED";
     } else if (config_file_commit(upload.temporary, upload.info.target)) {
         error = dpc ? "DPC_SAVE_FAILED" : "CFG_SAVE_FAILED";

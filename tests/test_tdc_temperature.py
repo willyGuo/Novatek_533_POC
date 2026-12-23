@@ -1,4 +1,4 @@
-"""Exercise temperature reads and startup GSK with simulated sysfs and Linux I2C."""
+"""Exercise temperature reads and startup sensor overrides with simulated sysfs and Linux I2C."""
 import os
 from pathlib import Path
 import shutil
@@ -22,14 +22,14 @@ TEST = r'''
 static const char *adc = "1500\n";
 static int i2c_completed = 2;
 static uint8_t tmp102[] = {0x26, 0x50};
-static uint8_t gsk[] = {0x02, 0x00};
-static unsigned gsk_reads, gsk_writes, fail_gsk_write;
-static int fail_gsk_read;
-static int startup_gsk = -1;
+static uint8_t regs[256] = {[0x40]=0x57, [0x4B]=0xAE, [0x4C]=2, [0x4F]=2, [0x50]=0x73, [0x5C]=5};
+static unsigned gsk_reads, gsk_writes, fail_gsk_write, sensor_writes;
+static int fail_gsk_read, fail_once = -1, drop_once = -1, fail_release;
+static int overrides[ATTO_SENSOR_COUNT] = {-1, -1, -1, -1};
+static unsigned g_fps = 30;
+static int app_config_startup_sensor(ATTO_SENSOR_FIELD field) { return overrides[field]; }
 
-static int app_config_startup_gsk(void) { return startup_gsk; }
-
-/* Startup GSK implementation */
+/* Startup sensor implementation */
 
 int mock_open(const char *path, int flags, ...)
 {
@@ -66,19 +66,28 @@ int mock_ioctl(int fd, unsigned long request, ...)
     const struct i2c_msg *messages = transfer->msgs;
     if (messages[0].addr == 0x13) {
         assert(messages[0].flags == 0 && messages[0].len >= 2 && messages[0].buf[0] == 0);
-        unsigned reg = messages[0].buf[1] - 0x4c;
-        assert(reg < sizeof(gsk));
+        unsigned reg = messages[0].buf[1];
+        int is_gsk = reg == 0x4C || reg == 0x4D;
+        assert(is_gsk || reg==0x40 || reg==0x4B || reg==0x4F || reg==0x50 || reg==0x5C || reg==0x62);
         if (transfer->nmsgs == 1) {
-            assert(messages[0].len == 3);
-            if (++gsk_writes == fail_gsk_write) return 0;
-            gsk[reg] = messages[0].buf[2];
+            assert(messages[0].len == 3 && reg != 0x62);
+            ++sensor_writes;
+            if (is_gsk && ++gsk_writes == fail_gsk_write) return 0;
+            if (reg == 0x4F || reg == 0x50) assert(!(regs[0x5C] & 1));
+            if (reg == 0x5C) assert((messages[0].buf[2] & 0xFE) == (regs[reg] & 0xFE));
+            if (reg == 0x5C && (messages[0].buf[2] & 1) && fail_release) { --fail_release; return 0; }
+            if ((int)reg == fail_once) { fail_once = -1; return 0; }
+            if ((int)reg == drop_once) { drop_once = -1; return 1; }
+            regs[reg] = messages[0].buf[2];
             return 1;
         }
         assert(transfer->nmsgs == 2 && messages[0].len == 2 && messages[1].addr == 0x13);
         assert(messages[1].flags == I2C_M_RD && messages[1].len == 1);
-        ++gsk_reads;
-        if (fail_gsk_read) return 1;
-        messages[1].buf[0] = gsk[reg];
+        if (is_gsk) {
+            ++gsk_reads;
+            if (fail_gsk_read) return 1;
+        }
+        messages[1].buf[0] = regs[reg];
         return 2;
     }
     assert(transfer->nmsgs == 2);
@@ -108,21 +117,67 @@ int main(void)
         value = 99;
         assert(lens_temp_read(&value) != 0 && value == 99);
     }
-    liveview_apply_startup_gsk();
-    assert(!gsk_reads && !gsk_writes);
-    startup_gsk = 0x016d;
-    liveview_apply_startup_gsk();
-    assert(gsk[0] == 0x01 && gsk[1] == 0x6d && gsk_reads == 4 && gsk_writes == 2);
-    startup_gsk = 0;
+    liveview_apply_startup_sensor();
+    assert(!gsk_reads && !sensor_writes);
+    overrides[ATTO_GSK] = 0x016d;
+    liveview_apply_startup_sensor();
+    assert(regs[0x4C] == 0x01 && regs[0x4D] == 0x6d && gsk_reads == 4 && gsk_writes == 2);
+    overrides[ATTO_GSK] = 0;
     fail_gsk_write = gsk_writes + 2;
-    liveview_apply_startup_gsk();
-    assert(gsk[0] == 0x01 && gsk[1] == 0x6d && gsk_writes == 6);
+    liveview_apply_startup_sensor();
+    assert(regs[0x4C] == 0x01 && regs[0x4D] == 0x6d && gsk_writes == 6);
     fail_gsk_read = 1;
-    liveview_apply_startup_gsk();
+    liveview_apply_startup_sensor();
     assert(gsk_writes == 6);
     fail_gsk_read = 0;
-    liveview_apply_startup_gsk();
-    assert(gsk[0] == 0 && gsk[1] == 0 && gsk_writes == 8);
+    liveview_apply_startup_sensor();
+    assert(regs[0x4C] == 0 && regs[0x4D] == 0 && gsk_writes == 8);
+    overrides[ATTO_GSK]=-1;
+    overrides[ATTO_GFID]=0x91;
+    overrides[ATTO_TINT]=0x0123;
+    overrides[ATTO_CINT]=2;
+    liveview_apply_startup_sensor();
+    assert(regs[0x4B]==0x91 && regs[0x4F]==1 && regs[0x50]==0x23 && regs[0x5C]==5);
+    assert(regs[0x40]==0x27 && gsk_writes==8);
+    uint16_t field;
+    assert(!atto_sensor_read(ATTO_TINT,&field) && field==0x123);
+    assert(!atto_sensor_read(ATTO_CINT,&field) && field==2);
+    assert(!atto_sensor_read(ATTO_GFID,&field) && field==0x91);
+    for (unsigned code=0; code<=5; ++code) {
+        regs[0x40]=0xD3;
+        assert(!atto_sensor_write(ATTO_CINT,code,30) && regs[0x40]==(0x83 | (code<<4)));
+    }
+    fail_once=0x50;
+    overrides[ATTO_TINT]=0x0273;
+    overrides[ATTO_CINT]=0;
+    liveview_apply_startup_sensor();
+    assert(regs[0x4F]==1 && regs[0x50]==0x23 && regs[0x5C]==5 && regs[0x40]==0x83);
+    assert(!atto_sensor_write(ATTO_TINT,0x2D6,30));
+    assert(!atto_sensor_write(ATTO_TINT,0x5D6,60));
+    assert(!atto_sensor_write(ATTO_TINT,10,60));
+    assert(regs[0x4F]==0 && regs[0x50]==10 && regs[0x5C]==5);
+    unsigned before = sensor_writes;
+    assert(atto_sensor_write(ATTO_TINT,9,30) && atto_sensor_write(ATTO_TINT,0x2D7,30));
+    assert(atto_sensor_write(ATTO_TINT,0x5D7,60) && atto_sensor_write(ATTO_CINT,6,30));
+    assert(atto_sensor_write(ATTO_GFID,0x17,30) && atto_sensor_write(ATTO_GFID,0xDE,30));
+    regs[0x62]=1;
+    assert(atto_sensor_write(ATTO_TINT,0x2D6,30));
+    regs[0x62]=0;
+    assert(before==sensor_writes);
+    drop_once=0x4B;
+    assert(atto_sensor_write(ATTO_GFID,0xAE,30));
+    drop_once=0x40;
+    assert(atto_sensor_write(ATTO_CINT,5,30));
+    drop_once=0x50;
+    liveview_apply_startup_sensor();
+    assert(regs[0x4F]==0 && regs[0x50]==10 && regs[0x5C]==5);
+    drop_once=0x5C;
+    assert(atto_sensor_write(ATTO_TINT,0x123,30) && regs[0x5C]==5 && regs[0x50]==10);
+    fail_release=1;
+    assert(!atto_sensor_write(ATTO_TINT,0x123,30) && regs[0x5C]==5);
+    fail_release=2;
+    assert(atto_sensor_write(ATTO_TINT,0x273,30)==ATTO_RESTORE_FAILED);
+    puts("PASS: GFID/TINT/CINT addresses, readback, shared bits, timing, partial-write rollback");
     I2C_0_Deinit();
     puts("PASS: valid Sensor ADC, malformed ADC, signed TMP102 and incomplete I2C transfer");
     puts("PASS: startup GSK off, verified write, partial-write rollback and valid zero");
@@ -153,13 +208,13 @@ def main():
         unit, exe = tmp / "temperature.c", tmp / "temperature.exe"
         liveview = (ROOT / "Pipeline/liveview.c").read_text(encoding="utf-8")
         startup = extract_function(liveview, "liveview_start_pipeline", "int")
-        assert startup.index("ctx->cap_started = 1;") < startup.index("liveview_apply_startup_gsk();")
+        assert startup.index("ctx->cap_started = 1;") < startup.index("liveview_apply_startup_sensor();")
         display = startup.index("pthread_create(&stream[0].proc_thread_id")
         capture = startup.index("pthread_create(&stream[0].cap_thread_id")
-        assert startup.index("liveview_apply_startup_gsk();") < startup.index("uvc_output_start(")
+        assert startup.index("liveview_apply_startup_sensor();") < startup.index("uvc_output_start(")
         assert startup.index("uvc_output_start(") < display < capture
-        gsk = extract_function(liveview, "liveview_apply_startup_gsk", "void")
-        unit.write_text(TEST.replace("/* Startup GSK implementation */", gsk), encoding="utf-8")
+        overrides = extract_function(liveview, "liveview_apply_startup_sensor", "void")
+        unit.write_text(TEST.replace("/* Startup sensor implementation */", overrides), encoding="utf-8")
         sources = [ROOT / "Device/SensorTemp/sensor_temp.c", ROOT / "Driver/I2C/i2c.c"]
         subprocess.run(
             [cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(tmp), "-I", str(ROOT),

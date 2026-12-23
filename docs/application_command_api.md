@@ -87,22 +87,43 @@ GET lens temperature
 
 失敗或非有限值回覆 `ok:false`，error 為 `SENSOR_TEMPERATURE_READ_FAILED` 或 `LENS_TEMPERATURE_READ_FAILED`。Toolkit 只更新該通道的數值或失敗狀態，顯示 °C 小數四位。沒有合併溫度指令；先前的 `TDC TEMPERATURE` 已移除。
 
-## ATTO640 GSK
+## ATTO640 感測器暫存器
+
+`LIST sensor commands` 列出各欄位的 GET、SET 與目前模式的寫入範圍。以下指令分別示範讀取與寫入。每次 SET 都會改變硬體並儲存 CFG。
 
 ```text
 GET sensor gsk
 SET sensor gsk 0x016D
+GET sensor gfid
+SET sensor gfid 0x00AE
+GET sensor tint
+SET sensor tint 0x0273
+GET sensor cint
+SET sensor cint 0x0005
 ```
 
-SET 接受 `0x0000` 到 `0x03FF`，寫入後回讀驗證，並將 `sensor_gsk` 儲存至 `/mnt/userdata/tiffany_thermal.cfg`。兩項操作都成功後回覆如下。GET 回傳感測器目前值，回覆為 `apply:"runtime_only"`、`persistent:false`。
+| 參數 | CFG key | ATTO640D-04 暫存器 | 可寫入值 |
+|---|---|---|---|
+| `gsk` | `sensor_gsk` | `0x004C[1:0]`、`0x004D[7:0]` | 沿用 `0x0000–0x03FF` |
+| `gfid` | `sensor_gfid` | `0x004B[7:0]` | `0x0018–0x00DD`，原廠建議用預設 `0x00AE` |
+| `tint` | `sensor_tint` | `0x004F[5:0]`、`0x0050[7:0]` | 30 FPS 為 `0x000A–0x02D6`，60 FPS 為 `0x000A–0x05D6`，單位為 PSYNC 週期 |
+| `cint` | `sensor_cint` | `0x0040[6:4]` | `0x0000–0x0005` 依序對應 1–6 pF |
+
+依據 Lynred UG038 Issue 06 第 23、31、37–39、41、43–44 頁。TINT 依表 15 的位元配置與表 22 的 `TINT[13:8]` 使用高位元組的低 6 bits。寫入時暫停 `0x005C` 的 `I2C_DIFF_EN`，驗證兩個位元組後恢復，保留 START_SEQ 和 WINDOW。CINT 輸入未移位的 GAIN 欄位碼。例如 `0x0040` 原值 `0x57`，設定 `cint=0x0002` 後得到 `0x27`，即 3 pF。
+
+**TINT 與幀率**　依表 4，640 欄且 `USER_INTERLINE=0` 時，TINT 小於 628 時每列使用 665 個時脈，從 628 起則為 `TINT + 41`。超過預設 `0x0273` 可能降低實際幀率。上限以 `floor(PCLK × 80 µs) − 41` 計算，採用本專案兩個模式的 PCLK 9,595,960 和 19,191,919 Hz。寫入前會再讀取 `0x0062` 加入額外行間隔。實際板端時脈需與設定相符。若已儲存的 TINT 超過 `0x02D6`，請先調低再切換到 30 FPS。待重啟期間，儲存的 TINT 需同時符合目前模式與 CFG 內的 FPS。
+
+**讀寫與儲存**　GET 讀取感測器目前值，回覆 `apply:"runtime_only"`、`persistent:false`。SET 接受帶 `0x` 的十六進位值，寫入後回讀驗證，並儲存至 `/mnt/userdata/tiffany_thermal.cfg`。兩者成功後才回覆以下結果。
 
 ```json
-{"ok":true,"module":"sensor","parameter":"gsk","value":"0x016D","apply":"immediate","persistent":true}
+{"ok":true,"module":"sensor","parameter":"gfid","value":"0x00AE","apply":"immediate","persistent":true}
 ```
 
-輸入錯誤回覆 `INVALID_GSK_VALUE`。讀取失敗回覆 `SENSOR_GSK_READ_FAILED`，寫入或回讀驗證失敗回覆 `SENSOR_GSK_WRITE_FAILED`。CFG 存檔失敗回覆 `SENSOR_GSK_CFG_SAVE_FAILED`，並還原原先的硬體值。若無法還原，回覆 `SENSOR_GSK_RESTORE_FAILED`。剛上傳 Application CFG 時，先執行 **Restart Liveview** 載入檔案，否則 SET 回覆 `SENSOR_GSK_CFG_RESTART_REQUIRED`。
+錯誤名稱中的 `GFID` 會依欄位替換為 `GSK`、`TINT` 或 `CINT`。輸入錯誤回覆 `INVALID_GFID_VALUE`。讀取失敗回覆 `SENSOR_GFID_READ_FAILED`，寫入或回讀失敗回覆 `SENSOR_GFID_WRITE_FAILED`。存檔失敗時還原先前的硬體值並回覆 `SENSOR_GFID_CFG_SAVE_FAILED`。若無法確認已還原，回覆 `SENSOR_GFID_RESTORE_FAILED`，請重啟 Liveview 後重新讀取。
 
-開機或 **Restart Liveview** 時，SoC 在 Sensor 初始化後套用 CFG 的 `sensor_gsk`。預設 `off`，缺少欄位時也略過寫入。也可用 Toolkit 的 **Application CFG** 上傳帶有該欄位的設定檔。UART 的 **9. Lynred GSK** 選單提供即時試調，按 `w` 後在 `0x` 提示後輸入 `016D`，按 `r` 讀取目前值。
+**開機與重啟**　VCAP 啟動後、RAW 處理與啟動 FFC 前，韌體依序套用四個欄位。各欄位預設 `off`，缺少或無效的欄位會略過。上傳 Application CFG 時若指定了無效值，回覆 `CFG_INVALID_SENSOR` 並保留原檔。成功上傳後先執行 **Restart Liveview**，否則 SET 會回覆 `SENSOR_GFID_CFG_RESTART_REQUIRED`。
+
+**UART**　選擇 **9. Lynred Sensor**，預選 GSK。按 `1`、`2`、`3`、`4` 分別切換 GSK、GFID、TINT、CINT。按 `r` 讀取、`w` 暫時寫入、`s` 寫入並儲存 CFG、`q` 返回。在 `0x` 提示後輸入十六進位數字。
 
 ## 狀態
 

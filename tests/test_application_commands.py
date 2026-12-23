@@ -149,19 +149,47 @@ int main(int argc,char **argv)
     assert(strstr(reply,"GET sensor gsk") && strstr(reply,"SET sensor gsk"));
     rx("@160 GET sensor gsk\r\n");wait_reply(160,"0x0200");
     rx("@161 SET sensor gsk 0x016d\r\n");wait_reply(161,"0x016D");
-    assert(gsk_writes==1 && gsk_value==0x016D);
+    assert(sensor_writes==1 && sensor_values[ATTO_GSK]==0x016D);
     rx("@162 SET sensor gsk 0x0400\r\n");wait_reply(162,"INVALID_GSK_VALUE");
     rx("@163 SET sensor gsk 016D\r\n");wait_reply(163,"INVALID_GSK_VALUE");
     rx("@164 SET sensor gsk 0x\r\n");wait_reply(164,"INVALID_GSK_VALUE");
-    assert(gsk_writes==1);
+    assert(sensor_writes==1);
     rx("@165 GET sensor gsk\r\n");wait_reply(165,"0x016D");
-    gsk_write_error=1;
+    sensor_write_error=1;
     rx("@166 SET sensor gsk 0x0000\r\n");wait_reply(166,"SENSOR_GSK_WRITE_FAILED");
-    gsk_read_error=1;
+    sensor_read_error=1;
     rx("@167 GET sensor gsk\r\n");wait_reply(167,"SENSOR_GSK_READ_FAILED");
-    gsk_save_error=1;
+    sensor_save_error=1;
     rx("@186 SET sensor gsk 0x02AB\r\n");wait_reply(186,"SENSOR_GSK_CFG_SAVE_FAILED");
-    assert(gsk_value==0x016D);
+    assert(sensor_values[ATTO_GSK]==0x016D);
+    sensor_save_error=sensor_read_error=sensor_write_error=0;
+    rx("@6200 GET sensor gfid\r\n");wait_reply(6200,"0x00AE");
+    rx("@6201 SET sensor gfid 0Xb1\r\n");wait_reply(6201,"0x00B1");
+    rx("@6202 SET sensor gfid 0x17\r\n");wait_reply(6202,"INVALID_GFID_VALUE");
+    rx("@6203 SET sensor gfid 0xDE\r\n");wait_reply(6203,"INVALID_GFID_VALUE");
+    rx("@6204 GET sensor tint\r\n");wait_reply(6204,"0x0273");
+    rx("@6205 SET sensor tint 0x02D6\r\n");wait_reply(6205,"0x02D6");
+    rx("@6206 SET sensor tint 0x0009\r\n");wait_reply(6206,"INVALID_TINT_VALUE");
+    rx("@6207 SET sensor tint 0x02D7\r\n");wait_reply(6207,"INVALID_TINT_VALUE");
+    rx("@6208 GET sensor cint\r\n");wait_reply(6208,"0x0005");
+    rx("@6209 SET sensor cint 0x0\r\n");wait_reply(6209,"0x0000");
+    rx("@6210 SET sensor cint 0x6\r\n");wait_reply(6210,"INVALID_CINT_VALUE");
+    rx("@6211 SET sensor cint 0x50\r\n");wait_reply(6211,"INVALID_CINT_VALUE");
+    rx("@6212 SET sensor tint 0273\r\n");wait_reply(6212,"INVALID_TINT_VALUE");
+    rx("@6213 SET sensor gfid 0xffeeff\r\n");wait_reply(6213,"INVALID_GFID_VALUE");
+    rx("@6214 GET sensor gain\r\n");wait_reply(6214,"UNKNOWN_PARAMETER");
+    assert(sensor_values[ATTO_GFID]==0xB1 && sensor_values[ATTO_TINT]==0x2D6 && sensor_values[ATTO_CINT]==0);
+    active_fps=60;
+    rx("@6215 LIST sensor commands\r\n");wait_reply(6215,"SET sensor tint <0x000A-0x05D6>");
+    rx("@6216 SET sensor tint 0x05d6\r\n");wait_reply(6216,"0x05D6");
+    rx("@6217 SET sensor tint 0x05D7\r\n");wait_reply(6217,"INVALID_TINT_VALUE");
+    active_fps=30;
+    sensor_read_error=1;
+    rx("@6218 GET sensor cint\r\n");wait_reply(6218,"SENSOR_CINT_READ_FAILED");
+    sensor_read_error=0;
+    sensor_save_error=1;
+    rx("@6219 SET sensor gfid 0xAE\r\n");wait_reply(6219,"SENSOR_GFID_CFG_SAVE_FAILED");
+    sensor_save_error=0;
     rx("@105 GET sensor temperature\r\n");wait_reply(105,"\"value\":31.1250");
     assert(sensor_reads==1 && !lens_reads);
     rx("@106 GET lens temperature\r\n");wait_reply(106,"\"value\":-5.0625");
@@ -465,6 +493,17 @@ def main():
                                 "value": "0x016D", "apply": "immediate", "persistent": True}
         assert replies[165]["apply"] == "runtime_only" and replies[165]["persistent"] is False
         assert replies[186]["ok"] is False
+        for name, limits, request in (("gfid", "0x0018-0x00DD", 6200), ("tint", "0x000A-0x02D6", 6204),
+                                      ("cint", "0x0000-0x0005", 6208)):
+            for listing in (102, 104):
+                assert f"GET sensor {name}" in replies[listing]["commands"]
+                assert f"SET sensor {name} <{limits}>" in replies[listing]["commands"]
+            for write in (0, 1):
+                result = replies[request + write]
+                assert result["module"] == "sensor" and result["parameter"] == name
+                assert result["persistent"] is bool(write)
+                assert result["apply"] == ("immediate" if write else "runtime_only")
+        print("PASS: ATTO640 sensor commands, timing limits, replies and error names")
         print("PASS: 34 setting descriptors, exact 32-CFG coverage and binary CRC/header")
 
 

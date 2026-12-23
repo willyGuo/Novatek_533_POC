@@ -2972,30 +2972,36 @@ static void *display_pipeline_thread(void *arg)
 	return NULL;
 }
 
-static void liveview_apply_startup_gsk(void)
+static void liveview_apply_startup_sensor(void)
 {
-	uint16_t previous, actual;
-	int requested = app_config_startup_gsk();
+	for (unsigned i = 0; i < ATTO_SENSOR_COUNT; ++i) {
+		uint16_t previous, actual;
+		int requested = app_config_startup_sensor(i);
+		const char *label = atto_sensor_specs[i].label;
 
-	if (requested < 0)
-		return;
-	if (atto_gsk_read(&previous) != 0) {
-		printf("Startup GSK 0x%04X skipped: current value could not be read\n", (unsigned int)requested);
-		return;
-	}
-	if (atto_gsk_write((uint16_t)requested) == 0) {
-		printf("Startup GSK applied: 0x%04X\n", (unsigned int)requested);
-		return;
-	}
-	if (atto_gsk_write(previous) == 0) {
-		printf("Startup GSK 0x%04X failed; restored 0x%04X\n",
-		       (unsigned int)requested, (unsigned int)previous);
-	} else if (atto_gsk_read(&actual) == 0) {
-		printf("Startup GSK 0x%04X failed; restore of 0x%04X failed, readback 0x%04X\n",
-		       (unsigned int)requested, (unsigned int)previous, (unsigned int)actual);
-	} else {
-		printf("Startup GSK 0x%04X failed; restore of 0x%04X could not be verified\n",
-		       (unsigned int)requested, (unsigned int)previous);
+		if (requested < 0)
+			continue;
+		if (atto_sensor_read(i, &previous)) {
+			printf("Startup %s 0x%04X skipped: read failed\n", label, (unsigned)requested);
+			continue;
+		}
+		int result = atto_sensor_write(i, (uint16_t)requested, g_fps);
+		if (result == ATTO_RESTORE_FAILED) {
+			printf("Startup %s restore failed. Restart Liveview.\n", label);
+			break;
+		}
+		if (!result) {
+			printf("Startup %s applied: 0x%04X\n", label, (unsigned)requested);
+		} else if (!atto_sensor_write(i, previous, g_fps)) {
+			printf("Startup %s 0x%04X failed; restored 0x%04X\n",
+			       label, (unsigned)requested, (unsigned)previous);
+		} else if (!atto_sensor_read(i, &actual)) {
+			printf("Startup %s 0x%04X failed; restore of 0x%04X failed, readback 0x%04X\n",
+			       label, (unsigned)requested, (unsigned)previous, (unsigned)actual);
+		} else {
+			printf("Startup %s 0x%04X failed; restore of 0x%04X could not be verified\n",
+			       label, (unsigned)requested, (unsigned)previous);
+		}
 	}
 }
 
@@ -3225,8 +3231,8 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 	}
 	ctx->cap_started = 1;
 
-	/* Sensor mode initialization sets GSK. Override it before RAW processing and startup FFC. */
-	liveview_apply_startup_gsk();
+	/* Apply sensor overrides after mode initialization, before RAW processing and startup FFC. */
+	liveview_apply_startup_sensor();
 
 	ret = hd_videoproc_start(stream[0].proc_path);
 	if (ret != HD_OK) {
@@ -4144,21 +4150,21 @@ int liveview_remote_gamma(int enabled)
     liveview_control_unlock(); return ret;
 }
 
-int liveview_read_gsk(uint16_t *value)
+int liveview_read_sensor(ATTO_SENSOR_FIELD field, uint16_t *value)
 {
     liveview_control_lock();
-    int result = atto_gsk_read(value);
+    int result = atto_sensor_read(field, value);
     liveview_control_unlock();
     return result;
 }
 
-int liveview_write_gsk(uint16_t value)
+int liveview_write_sensor(ATTO_SENSOR_FIELD field, uint16_t value)
 {
     int result = -1;
 
     liveview_control_lock();
     if (!liveview_manual_calibration_busy())
-        result = atto_gsk_write(value);
+        result = atto_sensor_write(field, value, g_fps);
     liveview_control_unlock();
     return result;
 }

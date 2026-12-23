@@ -136,7 +136,7 @@ Thermal menu
 6. TDC
 7. AGC
 8. ISP
-9. Lynred GSK
+9. Lynred Sensor (GSK, GFID, TINT, CINT)
 q. Quit
 ```
 
@@ -183,7 +183,9 @@ Shutter control
 | `fps=30` | 0 | `CTL_SEN_MODE_1` | 38,383,838 | 9,595,960 |
 | `fps=60` | 1 | `CTL_SEN_MODE_2` | 76,767,676 | 19,191,919 |
 
-部署時請同步更新 SDK 的 `code/hdal/ext_devices/sensor/sen_atto640/sen_atto640.c`，重建並載入 `nvt_sen_atto640.ko` 與對應的 APP。舊版單模式驅動不支援這組索引。兩種模式都使用 `0x0040=0x57` 和 GSK `0x167` 初始化。若 CFG 指定 `sensor_gsk`，VCAP 啟動後會再寫入該值。
+部署時請同步更新 SDK 的 `code/hdal/ext_devices/sensor/sen_atto640/sen_atto640.c`，重建並載入 `nvt_sen_atto640.ko` 與對應的 APP。舊版單模式驅動不支援這組索引。兩種模式都使用 `0x0040=0x57` 和 GSK `0x167` 初始化。VCAP 啟動後、啟動 FFC 前，韌體依 CFG 套用 GSK、GFID、TINT、CINT。設定為 `off` 或未列出的欄位會保留初始化值。
+
+Toolkit 的 **Serial Terminal → Sensor & Lens** 提供各欄位的 **Read** 與 **Write**。Write 會回讀驗證並儲存 CFG。UART 主選單 `9` 可用 `1–4` 切換欄位，`r` 讀取、`w` 試寫、`s` 寫入並儲存。詳細位址與範例見[感測器指令說明](docs/application_command_api.md#atto640-感測器暫存器)。
 
 舊 CFG 的 `runtime_skip_frames` 會被忽略，重新儲存設定時會移除。`startup_skip_frames` 只在啟動時略過不穩定的影格，預設 30 張，在 30／60 FPS 下約為 1／0.5 秒。
 
@@ -267,6 +269,10 @@ Liveview 啟動時，若 `/mnt/userdata/` 缺少 CFG，會先從舊的 `/mnt/app
 # Tiffany thermal user settings
 fps=30
 startup_skip_frames=30
+sensor_gsk=off
+sensor_gfid=off
+sensor_tint=off
+sensor_cint=off
 nuc_correction=1
 bpr_correction=1
 bpr_threshold=15
@@ -288,6 +294,10 @@ agc_histogram_p1_p99_enable=0
 |---|---|
 | `fps` | ATTO640 及 UVC 幀率，可設 `30` 或 `60`，預設 `30`，開機或重啟 Liveview 時生效。若裝置上的 CFG 寫入無效幀率，會提示並採用 30 FPS |
 | `startup_skip_frames` | 每次 Liveview Start／Restart 後先跳過的 frame 數，預設 `30` |
+| `sensor_gsk` | `off` 或 `0x0000–0x03FF` |
+| `sensor_gfid` | `off` 或 `0x0018–0x00DD` |
+| `sensor_tint` | `off` 或 `0x000A–0x02D6`（30 FPS）、`0x000A–0x05D6`（60 FPS）。超過 `0x0273` 可能降低實際幀率 |
+| `sensor_cint` | `off` 或 `0x0000–0x0005`，對應 1–6 pF |
 | `nuc_correction` | NUC runtime on/off |
 | `bpr_correction` | CPU BPR 即時開關 |
 | `bpr_threshold` | BPR calibration threshold，單位為 RAW8 DN，預設 `15` |

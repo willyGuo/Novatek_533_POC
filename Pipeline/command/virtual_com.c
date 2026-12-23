@@ -722,7 +722,6 @@ static const char *const app_read_commands[] = {
     "GET tdc diagnostic", "GET liveview tone_curve",
     "GET gamma enable", "SET gamma enable <value>", "GET shutter state", "SET shutter state <value>",
     "GET sensor temperature", "GET lens temperature",
-    "GET sensor gsk", "SET sensor gsk <0x0000-0x03FF>"
 };
 static const char *const app_file_commands[] = {
     "FILE BEGIN <type> <size> <crc32>", "FILE DATA <upload_id> <sequence> <hex>", "FILE END <upload_id>",
@@ -749,6 +748,17 @@ static int app_list_commands(const char *module,char *out,size_t capacity)
         const char *text=app_read_commands[i],*m=strchr(text,' ')+1;
         if ((all || (!strncmp(m,module,strlen(module)) && m[strlen(module)]==' ')) &&
             app_list_item(out,capacity,&used,&first,text)) return -1;
+    }
+    if (all || !strcmp(module, "sensor")) {
+        unsigned fps = liveview_get_fps();
+        for (unsigned i = 0; i < ATTO_SENSOR_COUNT; ++i) {
+            const ATTO_SENSOR_SPEC *spec = &atto_sensor_specs[i];
+            snprintf(text, sizeof(text), "GET sensor %s", spec->name);
+            if (app_list_item(out, capacity, &used, &first, text)) return -1;
+            snprintf(text, sizeof(text), "SET sensor %s <0x%04X-0x%04X>",
+                     spec->name, (unsigned)spec->minimum, atto_sensor_max(i, fps));
+            if (app_list_item(out, capacity, &used, &first, text)) return -1;
+        }
     }
     for (size_t i=0;i<vcom_app_operation_count;++i) {
         const VCOM_APP_EXEC *op=&vcom_app_operations[i];
@@ -867,7 +877,7 @@ static void execute(char *line)
     if (cmd.kind==VCOM_APP_EXECUTE) { execute_operation(id,&cmd);return; }
     int readonly=cmd.kind==VCOM_APP_CFG_GET || cmd.kind==VCOM_APP_STATUS ||
         cmd.kind==VCOM_APP_TONE_CURVE || cmd.kind==VCOM_APP_TDC_DIAGNOSTIC || cmd.kind==VCOM_APP_GAMMA_GET ||
-        cmd.kind==VCOM_APP_SHUTTER_GET || cmd.kind==VCOM_APP_GSK_GET ||
+        cmd.kind==VCOM_APP_SHUTTER_GET || cmd.kind==VCOM_APP_SENSOR_GET ||
         cmd.kind==VCOM_APP_LIST_MODULES || cmd.kind==VCOM_APP_LIST_COMMANDS || cmd.kind==VCOM_APP_LIST_SETTINGS;
     if (!readonly && nuc_epoch) { error_response(id,"NUC_BUSY");return; }
     if (!readonly && cfg_upload_active()) { error_response(id,cfg_upload_info()->downloading ? "FILE_DOWNLOAD_BUSY" : "CFG_UPLOAD_BUSY");return; }
@@ -894,27 +904,32 @@ static void execute(char *line)
         if (app_runtime_value(cmd.module,value,sizeof(value))) { error_response(id,"STATUS_FAILED");return; }
 runtime_reply:
         snprintf(json,sizeof(json),"{\"ok\":true,\"key\":\"%s\",\"module\":\"%s\",\"parameter\":\"%s\",\"value\":\"%s\",\"apply\":\"runtime_only\",\"persistent\":false}",cmd.module,cmd.module,cmd.parameter,value);break;
-    case VCOM_APP_GSK_GET:
-    case VCOM_APP_GSK_SET: {
-        uint16_t gsk;
-        int writing = cmd.kind == VCOM_APP_GSK_SET;
+    case VCOM_APP_SENSOR_GET:
+    case VCOM_APP_SENSOR_SET: {
+        uint16_t current;
+        int writing = cmd.kind == VCOM_APP_SENSOR_SET;
+        const char *label = atto_sensor_specs[cmd.sensor].label;
+        const char *error = NULL;
         if (writing) {
             if ((strncmp(cmd.value, "0x", 2) && strncmp(cmd.value, "0X", 2)) ||
-                parse_gsk_hex(cmd.value, &gsk)) {
-                error_response(id, "INVALID_GSK_VALUE");
-                return;
-            }
-            const char *error = app_config_set_sensor_gsk(gsk);
-            if (error) {
-                error_response(id, error);
-                return;
-            }
-        } else if (liveview_read_gsk(&gsk)) {
-            error_response(id, "SENSOR_GSK_READ_FAILED");
+                parse_sensor_hex(cmd.value, cmd.sensor, liveview_get_fps(), &current))
+                error = "INVALID_VALUE";
+            else
+                error = app_config_set_sensor(cmd.sensor, current, 1);
+        } else if (liveview_read_sensor(cmd.sensor, &current)) {
+            error = "READ_FAILED";
+        }
+        if (error) {
+            char code[64];
+            if (!strcmp(error, "INVALID_VALUE"))
+                snprintf(code, sizeof(code), "INVALID_%s_VALUE", label);
+            else
+                snprintf(code, sizeof(code), "SENSOR_%s_%s", label, error);
+            error_response(id, code);
             return;
         }
-        snprintf(json, sizeof(json), "{\"ok\":true,\"module\":\"sensor\",\"parameter\":\"gsk\","
-                 "\"value\":\"0x%04X\",\"apply\":\"%s\",\"persistent\":%s}", (unsigned)gsk,
+        snprintf(json, sizeof(json), "{\"ok\":true,\"module\":\"sensor\",\"parameter\":\"%s\","
+                 "\"value\":\"0x%04X\",\"apply\":\"%s\",\"persistent\":%s}", cmd.parameter, (unsigned)current,
                  writing ? "immediate" : "runtime_only", writing ? "true" : "false");
         break;
     }

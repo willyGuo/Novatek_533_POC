@@ -14,7 +14,7 @@
 #include "command/application_command.h"
 #include "liveview.h"
 
-static int gsk_read_line(const char *prompt, char *line, size_t size)
+static int sensor_read_line(const char *prompt, char *line, size_t size)
 {
 	fputs(prompt, stdout);
 	fflush(stdout);
@@ -36,38 +36,53 @@ static int gsk_read_line(const char *prompt, char *line, size_t size)
 	return 0;
 }
 
-static void gsk_menu_run(void)
+static void sensor_menu_run(void)
 {
-	char line[32];
+	char line[32], prompt[96];
+	ATTO_SENSOR_FIELD field = ATTO_GSK;
 	uint16_t value;
 
-	while (gsk_read_line("\nLynred GSK (r: Read, w: Write, q: Back)\n>> ",
-			      line, sizeof(line)) == 0) {
-		if (!strcmp(line, "q") || !strcmp(line, "Q"))
+	for (;;) {
+		const ATTO_SENSOR_SPEC *spec = &atto_sensor_specs[field];
+		printf("\nLynred Sensor (1: GSK, 2: GFID, 3: TINT, 4: CINT)\n"
+		       "%s (r: Read, w: Write once, s: Write and save to CFG, q: Back)\n", spec->label);
+		if (sensor_read_line(">> ", line, sizeof(line)) || !strcmp(line, "q") || !strcmp(line, "Q"))
 			return;
+		if (line[0] >= '1' && line[0] < '1' + ATTO_SENSOR_COUNT && !line[1]) {
+			field = line[0] - '1';
+			continue;
+		}
 
 		if (!strcmp(line, "r") || !strcmp(line, "R")) {
-			if (liveview_read_gsk(&value)) {
-				puts("GSK read failed");
+			if (liveview_read_sensor(field, &value)) {
+				printf("%s read failed\n", spec->label);
 				continue;
 			}
-		} else if (!strcmp(line, "w") || !strcmp(line, "W")) {
-			if (gsk_read_line("GSK (0000-03FF) = 0x", line, sizeof(line)))
+		} else if (!strcmp(line, "w") || !strcmp(line, "W") || !strcmp(line, "s") || !strcmp(line, "S")) {
+			int persist = line[0] == 's' || line[0] == 'S';
+			unsigned fps = liveview_get_fps();
+			snprintf(prompt, sizeof(prompt), "%s (%04X-%04X%s) = 0x", spec->label,
+			         (unsigned)spec->minimum, atto_sensor_max(field, fps),
+			         field == ATTO_CINT ? ", 0..5 = 1..6 pF" : "");
+			if (sensor_read_line(prompt, line, sizeof(line)))
 				return;
-			if (parse_gsk_hex(line, &value)) {
-				puts("Invalid GSK value (expected 0000-03FF)");
+			if (parse_sensor_hex(line, field, fps, &value)) {
+				printf("Invalid %s value\n", spec->label);
 				continue;
 			}
-			if (liveview_write_gsk(value)) {
-				puts("GSK write or readback failed");
+			const char *error = app_config_set_sensor(field, value, persist);
+			if (error) {
+				printf("%s: %s\n", spec->label, error);
 				continue;
 			}
+			if (persist)
+				puts("Saved to CFG");
 		} else {
 			puts("Invalid option");
 			continue;
 		}
 
-		printf("GSK = 0x%04X\n", (unsigned)value);
+		printf("%s = 0x%04X\n", spec->label, (unsigned)value);
 	}
 }
 
@@ -88,7 +103,7 @@ int menu_run(void)
 		printf("6. TDC\n");
 		printf("7. AGC\n");
 		printf("8. ISP\n");
-		printf("9. Lynred GSK\n");
+		printf("9. Lynred Sensor (GSK, GFID, TINT, CINT)\n");
 		printf("q. Quit\n");
 		printf("----------------------------------------\n");
 
@@ -127,7 +142,7 @@ int menu_run(void)
 			break;
 
 		case 9:
-			gsk_menu_run();
+			sensor_menu_run();
 			break;
 
 		case MENU_OPTION_REFRESH:

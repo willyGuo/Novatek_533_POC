@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "../../Driver/I2C/atto_sensor.h"
 
 typedef struct { const char *module, *parameter, *key; } VCOM_APP_SETTING;
 typedef enum {
@@ -23,12 +24,13 @@ typedef enum {
     VCOM_APP_GAMMA_GET, VCOM_APP_GAMMA_SET,
     VCOM_APP_SHUTTER_GET, VCOM_APP_SHUTTER_SET,
     VCOM_APP_SENSOR_TEMPERATURE, VCOM_APP_LENS_TEMPERATURE,
-    VCOM_APP_GSK_GET, VCOM_APP_GSK_SET,
+    VCOM_APP_SENSOR_GET, VCOM_APP_SENSOR_SET,
     VCOM_APP_LIST_MODULES, VCOM_APP_LIST_COMMANDS, VCOM_APP_LIST_SETTINGS,
     VCOM_APP_EXECUTE
 } VCOM_APP_KIND;
 typedef struct {
     VCOM_APP_KIND kind;
+    ATTO_SENSOR_FIELD sensor;
     const VCOM_APP_SETTING *setting;
     const char *module, *parameter, *value, *error;
     const VCOM_APP_EXEC *operation;
@@ -41,7 +43,7 @@ extern const VCOM_APP_EXEC vcom_app_operations[];
 extern const size_t vcom_app_operation_count;
 extern const char *const vcom_app_modules[];
 extern const size_t vcom_app_module_count;
-int parse_gsk_hex(const char *text, uint16_t *value);
+int parse_sensor_hex(const char *text, ATTO_SENSOR_FIELD field, unsigned fps, uint16_t *value);
 /* Mutates body; decoded token pointers remain valid while body exists. */
 void vcom_app_parse(char *body, VCOM_APP_COMMAND *command);
 

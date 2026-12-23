@@ -2,6 +2,7 @@
 #define LIVEVIEW_H
 #include <stddef.h>
 #include <stdint.h>
+#include "../Driver/I2C/atto_sensor.h"
 #include "../Correction/TDC/tdc_diagnostic.h"
 
 #define LIVEVIEW_MIN_UVC_FPS 30U
@@ -71,8 +72,8 @@ int liveview_remote_ffc_raw(LIVEVIEW_FFC_RAW_CAPTURE *capture);
 void liveview_release_ffc_raw(LIVEVIEW_FFC_RAW_CAPTURE *capture);
 int liveview_remote_shutter(int open);
 int liveview_remote_gamma(int enabled);
-int liveview_read_gsk(uint16_t *value);
-int liveview_write_gsk(uint16_t value);
+int liveview_read_sensor(ATTO_SENSOR_FIELD field, uint16_t *value);
+int liveview_write_sensor(ATTO_SENSOR_FIELD field, uint16_t value);
 int liveview_init(void);
 int liveview_start(void);
 /* Nonzero means cleanup is incomplete and Stop can be retried. */

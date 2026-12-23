@@ -38,7 +38,7 @@
 #define APP_CONFIG_LEGACY_PATH "/mnt/app/isp/tiffany_thermal.cfg"
 #define APP_CONFIG_PATH APP_CONFIG_DIR "/tiffany_thermal.cfg"
 #define APP_CONFIG_TEMP_PATH APP_CONFIG_PATH ".new"
-#define SENSOR_GSK_OFF (-1)
+#define SENSOR_OVERRIDE_OFF (-1)
 
 typedef struct {
 	int initialized;
@@ -46,7 +46,7 @@ typedef struct {
 	int liveview_mirror;
 	int pseudo_color_mode;
 	unsigned int startup_skip_frames;
-	int sensor_gsk;
+	int sensor[ATTO_SENSOR_COUNT];
 	int nuc_correction;
 	int bpr_correction;
 	unsigned int bpr_threshold;
@@ -158,6 +158,12 @@ static int cfg_make_dir(void)
 	return 0;
 }
 
+static void cfg_reset_sensor_overrides(APP_CONFIG_VALUES *config)
+{
+	for (unsigned i = 0; i < ATTO_SENSOR_COUNT; ++i)
+		config->sensor[i] = SENSOR_OVERRIDE_OFF;
+}
+
 static void cfg_initialize_from_runtime(void)
 {
 	if (g_app_config.initialized) {
@@ -165,7 +171,7 @@ static void cfg_initialize_from_runtime(void)
 	}
 
 	memset(&g_app_config, 0, sizeof(g_app_config));
-	g_app_config.sensor_gsk = SENSOR_GSK_OFF;
+	cfg_reset_sensor_overrides(&g_app_config);
 	g_app_config.fps = liveview_get_fps();
 	g_app_config.liveview_mirror = liveview_get_mirror();
 	g_app_config.pseudo_color_mode = pseudo_get_mode();
@@ -317,15 +323,23 @@ static int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char
         return 0;
     }
 
-    if (strcmp(key, "sensor_gsk") == 0) {
-		config->sensor_gsk = SENSOR_GSK_OFF;
-		if (strcmp(value, "off") == 0)
+	if (!strncmp(key, "sensor_", 7)) {
+		for (unsigned i = 0; i < ATTO_SENSOR_COUNT; ++i) {
+			if (strcmp(key + 7, atto_sensor_specs[i].name))
+				continue;
+			config->sensor[i] = SENSOR_OVERRIDE_OFF;
+			if (!strcmp(value, "off"))
+				return 0;
+			/* fps can appear later. Check the selected mode after parsing. */
+			if (value[0] != '0' || (value[1] != 'x' && value[1] != 'X') ||
+			    cfg_parse_long(value, &int_value) || !atto_sensor_valid(i, int_value, LIVEVIEW_MAX_UVC_FPS))
+				return -1;
+			config->sensor[i] = (int)int_value;
 			return 0;
-		if (value[0] != '0' || (value[1] != 'x' && value[1] != 'X') ||
-		    cfg_parse_long(value, &int_value) != 0 || int_value < 0 || int_value > (long)ATTO_GSK_MAX)
-			return -1;
-		config->sensor_gsk = (int)int_value;
-	} else if (strcmp(key, "fps") == 0) {
+		}
+		return 1;
+	}
+	if (strcmp(key, "fps") == 0) {
 		return cfg_parse_fps(value, &config->fps);
 	} else if (strcmp(key, "liveview_mirror") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0 ||
@@ -438,6 +452,12 @@ static int cfg_apply_runtime(const APP_CONFIG_VALUES *config)
 	return apply_result;
 }
 
+static int cfg_tint_valid(const APP_CONFIG_VALUES *config)
+{
+	return config->sensor[ATTO_TINT] == SENSOR_OVERRIDE_OFF ||
+	       atto_sensor_valid(ATTO_TINT, config->sensor[ATTO_TINT], config->fps);
+}
+
 static int app_config_load_impl(void)
 {
 	FILE *fp;
@@ -452,7 +472,7 @@ static int app_config_load_impl(void)
 	int lens_enable_loaded = 0;
 
 	cfg_initialize_from_runtime();
-	g_app_config.sensor_gsk = SENSOR_GSK_OFF;
+	cfg_reset_sensor_overrides(&g_app_config);
 	loaded_config = g_app_config;
 
 	int copied = config_file_copy_if_missing(APP_CONFIG_LEGACY_PATH, APP_CONFIG_PATH);
@@ -528,6 +548,11 @@ static int app_config_load_impl(void)
         printf("Invalid Histogram percentile combination; keeping previous Histogram parameters\n");
         loaded_config.histogram_p1_p99 = g_app_config.histogram_p1_p99;
     }
+	if (!cfg_tint_valid(&loaded_config)) {
+		printf("Ignoring sensor_tint=0x%04X for %u FPS\n",
+		       (unsigned)loaded_config.sensor[ATTO_TINT], loaded_config.fps);
+		loaded_config.sensor[ATTO_TINT] = SENSOR_OVERRIDE_OFF;
+	}
 	loaded_config.initialized = 1;
 	g_app_config = loaded_config;
 
@@ -627,6 +652,12 @@ static int app_config_update_text_impl(const char *key, const char *value_text)
 	ret = cfg_store_pair(&g_app_config, key, value_text);
 	if (ret != 0) {
 		printf("invalid CFG setting %s=%s\n", key, value_text);
+		g_app_config = old_config;
+		return -1;
+	}
+	if (!cfg_tint_valid(&g_app_config)) {
+		printf("Set TINT to at most 0x%04X before selecting %u FPS\n",
+		       atto_sensor_max(ATTO_TINT, g_app_config.fps), g_app_config.fps);
 		g_app_config = old_config;
 		return -1;
 	}
@@ -1399,10 +1430,13 @@ static int app_config_save_impl(void)
 
 	fprintf(fp, "startup_skip_frames=%u\n",
 		g_app_config.startup_skip_frames);
-	if (g_app_config.sensor_gsk == SENSOR_GSK_OFF)
-		fprintf(fp, "sensor_gsk=off\n");
-	else
-		fprintf(fp, "sensor_gsk=0x%04X\n", (unsigned int)g_app_config.sensor_gsk);
+	for (unsigned i = 0; i < ATTO_SENSOR_COUNT; ++i) {
+		fprintf(fp, "sensor_%s=", atto_sensor_specs[i].name);
+		if (g_app_config.sensor[i] == SENSOR_OVERRIDE_OFF)
+			fprintf(fp, "off\n");
+		else
+			fprintf(fp, "0x%04X\n", (unsigned)g_app_config.sensor[i]);
+	}
 	fprintf(fp, "nuc_correction=%d\n", g_app_config.nuc_correction);
 	fprintf(fp, "bpr_correction=%d\n", g_app_config.bpr_correction);
 	fprintf(fp, "bpr_threshold=%u\n", g_app_config.bpr_threshold);
@@ -1506,41 +1540,53 @@ save_fail:
 
 int app_config_load(void) { int ret; cfg_lock(); ret=app_config_load_impl(); cfg_unlock(); return ret; }
 int app_config_save(void) { int ret; cfg_lock(); ret=app_config_save_impl(); cfg_unlock(); return ret; }
-int app_config_startup_gsk(void) { return cfg_snapshot().sensor_gsk; }
+int app_config_startup_sensor(ATTO_SENSOR_FIELD field)
+{
+	return (unsigned)field < ATTO_SENSOR_COUNT ? cfg_snapshot().sensor[field] : SENSOR_OVERRIDE_OFF;
+}
 
-const char *app_config_set_sensor_gsk(uint16_t value)
+const char *app_config_set_sensor(ATTO_SENSOR_FIELD field, uint16_t value, int persist)
 {
 	const char *error = NULL;
 	uint16_t previous, actual;
 
-	if (value > ATTO_GSK_MAX)
-		return "INVALID_GSK_VALUE";
-
 	liveview_control_lock();
 	cfg_lock();
-	if (g_app_config_uploaded) {
-		error = "SENSOR_GSK_CFG_RESTART_REQUIRED";
+	cfg_initialize_from_runtime();
+	if (persist && g_app_config_uploaded) {
+		error = "CFG_RESTART_REQUIRED";
 		goto done;
 	}
-	if (liveview_read_gsk(&previous) != 0) {
-		error = "SENSOR_GSK_READ_FAILED";
+	/* A saved FPS change can differ from the mode running right now. */
+	if (!atto_sensor_valid(field, value, liveview_get_fps()) ||
+	    (persist && !atto_sensor_valid(field, value, g_app_config.fps))) {
+		error = "INVALID_VALUE";
 		goto done;
 	}
-	if (liveview_write_gsk(value) != 0) {
-		error = "SENSOR_GSK_WRITE_FAILED";
-	} else {
-		cfg_initialize_from_runtime();
-		int saved_gsk = g_app_config.sensor_gsk;
-		g_app_config.sensor_gsk = value;
+	if (liveview_read_sensor(field, &previous) != 0) {
+		error = "READ_FAILED";
+		goto done;
+	}
+	int result = liveview_write_sensor(field, value);
+	if (result == ATTO_RESTORE_FAILED) {
+		error = "RESTORE_FAILED";
+		goto done;
+	}
+	if (result != 0) {
+		error = "WRITE_FAILED";
+	} else if (persist) {
+		int saved = g_app_config.sensor[field];
+		g_app_config.sensor[field] = value;
 		if (app_config_save_impl() != 0) {
-			g_app_config.sensor_gsk = saved_gsk;
-			error = "SENSOR_GSK_CFG_SAVE_FAILED";
+			g_app_config.sensor[field] = saved;
+			error = "CFG_SAVE_FAILED";
 		}
 	}
-	if (error && (liveview_read_gsk(&actual) != 0 || actual != previous) &&
-	    liveview_write_gsk(previous) != 0) {
-		printf("GSK restore to 0x%04X failed after %s\n", (unsigned int)previous, error);
-		error = "SENSOR_GSK_RESTORE_FAILED";
+	if (error && (liveview_read_sensor(field, &actual) != 0 || actual != previous) &&
+	    liveview_write_sensor(field, previous) != 0) {
+		printf("%s restore to 0x%04X failed after %s\n",
+		       atto_sensor_specs[field].label, (unsigned)previous, error);
+		error = "RESTORE_FAILED";
 	}
 done:
 	cfg_unlock();
@@ -1636,23 +1682,30 @@ static int cfg_validate_upload(const char *path)
 	FILE *fp = cfg_open_read(path);
 	char line[512], *key, *value;
 	APP_CONFIG_VALUES candidate = g_app_config;
-	unsigned int fps;
 	if (!fp) return -1;
+	cfg_reset_sensor_overrides(&candidate);
 
 	while (cfg_read_pair(fp, line, sizeof(line), &key, &value)) {
-        if (!strncmp(key, "agc_weighted_adaptive_gain_", sizeof("agc_weighted_adaptive_gain_") - 1) &&
-            cfg_store_pair(&candidate, key, value) < 0) {
-            fclose(fp);
-            return -1;
-        }
-		if (!strcmp(key, "fps") && cfg_parse_fps(value, &fps)) {
+		if (!strncmp(key, "sensor_", 7) && cfg_store_pair(&candidate, key, value) < 0) {
+			printf("reject uploaded CFG: invalid %s=%s\n", key, value);
+			fclose(fp);
+			return APP_CONFIG_INVALID_SENSOR;
+		}
+		if (!strncmp(key, "agc_weighted_adaptive_gain_", sizeof("agc_weighted_adaptive_gain_") - 1) &&
+		    cfg_store_pair(&candidate, key, value) < 0) {
+			fclose(fp);
+			return -1;
+		}
+		if (!strcmp(key, "fps") && cfg_parse_fps(value, &candidate.fps)) {
 			printf("reject uploaded CFG: invalid fps=%s (expected 30 or 60)\n", value);
 			fclose(fp);
 			return APP_CONFIG_INVALID_FPS;
 		}
 	}
 	int read_error = ferror(fp);
-	return fclose(fp) || read_error || agc_weighted_validate_params(&candidate.weighted) ? -1 : 0;
+	if (fclose(fp) || read_error || agc_weighted_validate_params(&candidate.weighted))
+		return -1;
+	return cfg_tint_valid(&candidate) ? 0 : APP_CONFIG_INVALID_SENSOR;
 }
 
 int app_config_install_file(const char *temporary)

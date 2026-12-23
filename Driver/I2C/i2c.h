@@ -13,18 +13,14 @@
 #ifndef __I2C_H_
 #define __I2C_H_
 
-#include <stdint.h>
+#include "atto_sensor.h"
 
 int I2C_0_Init(void);
 void I2C_0_Deinit(void);
 
 int i2c_read(uint8_t reg_addr, uint8_t *read_data, uint16_t len);
 
-#define ATTO_GSK_MAX 0x03FFU
-int atto_gsk_read(uint16_t *value);
-int atto_gsk_write(uint16_t value);
-
+int atto_sensor_read(ATTO_SENSOR_FIELD field, uint16_t *value);
+int atto_sensor_write(ATTO_SENSOR_FIELD field, uint16_t value, unsigned fps);
 
 #endif
-
-

@@ -1,10 +1,9 @@
 /* Application vocabulary. CFG keys and runtime entry points remain unchanged. */
 #include "application_command.h"
-#include "../../Driver/I2C/i2c.h"
 #include <stdlib.h>
 #include <string.h>
 
-int parse_gsk_hex(const char *text, uint16_t *value)
+int parse_sensor_hex(const char *text, ATTO_SENSOR_FIELD field, unsigned fps, uint16_t *value)
 {
     if (text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
         text += 2;
@@ -14,7 +13,7 @@ int parse_gsk_hex(const char *text, uint16_t *value)
         return -1;
 
     unsigned long parsed = strtoul(text, NULL, 16);
-    if (parsed > ATTO_GSK_MAX)
+    if (!atto_sensor_valid(field, (long)parsed, fps))
         return -1;
 
     *value = (uint16_t)parsed;
@@ -170,7 +169,14 @@ void vcom_app_parse(char *body,VCOM_APP_COMMAND *out)
         out->kind=VCOM_APP_TONE_CURVE;
     else if (!writing && !strcmp(out->parameter,"temperature") && !strcmp(out->module,"sensor")) out->kind=VCOM_APP_SENSOR_TEMPERATURE;
     else if (!writing && !strcmp(out->parameter,"temperature") && !strcmp(out->module,"lens")) out->kind=VCOM_APP_LENS_TEMPERATURE;
-    else if (!strcmp(out->parameter,"gsk") && !strcmp(out->module,"sensor"))
-        out->kind=writing ? VCOM_APP_GSK_SET : VCOM_APP_GSK_GET;
-    else out->error="UNKNOWN_PARAMETER";
+    else if (!strcmp(out->module,"sensor")) {
+        for (unsigned i = 0; i < ATTO_SENSOR_COUNT; ++i) {
+            if (!strcmp(out->parameter, atto_sensor_specs[i].name)) {
+                out->sensor = i;
+                out->kind = writing ? VCOM_APP_SENSOR_SET : VCOM_APP_SENSOR_GET;
+                return;
+            }
+        }
+        out->error = "UNKNOWN_PARAMETER";
+    } else out->error="UNKNOWN_PARAMETER";
 }

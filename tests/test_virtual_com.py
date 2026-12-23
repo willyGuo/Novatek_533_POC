@@ -284,26 +284,24 @@ void liveview_release_ffc_raw(LIVEVIEW_FFC_RAW_CAPTURE *capture)
 { free(capture->frames); }
 int liveview_remote_shutter(int open) {stage=open;++actions;return 0;}
 int liveview_remote_gamma(int enabled) {stage=enabled;++actions;return 0;}
-static uint16_t gsk_value = 0x0200;
-static int gsk_read_error, gsk_write_error, gsk_writes;
-int liveview_read_gsk(uint16_t *value)
+static uint16_t sensor_values[ATTO_SENSOR_COUNT] = {0x0200, 0xAE, 0x273, 5};
+static int sensor_read_error, sensor_write_error, sensor_writes, sensor_save_error;
+static unsigned active_fps = 30;
+unsigned liveview_get_fps(void) { return active_fps; }
+int liveview_read_sensor(ATTO_SENSOR_FIELD field, uint16_t *value)
 {
-    if (gsk_read_error) return -1;
-    *value = gsk_value;
+    if (sensor_read_error) return -1;
+    *value = sensor_values[field];
     return 0;
 }
-int liveview_write_gsk(uint16_t value)
+const char *app_config_set_sensor(ATTO_SENSOR_FIELD field, uint16_t value, int persist)
 {
-    ++gsk_writes;
-    if (gsk_write_error) return -1;
-    gsk_value = value;
-    return 0;
-}
-static int gsk_save_error;
-const char *app_config_set_sensor_gsk(uint16_t value)
-{
-    if (gsk_save_error) return "SENSOR_GSK_CFG_SAVE_FAILED";
-    return liveview_write_gsk(value) ? "SENSOR_GSK_WRITE_FAILED" : NULL;
+    assert(persist);
+    if (sensor_save_error) return "CFG_SAVE_FAILED";
+    ++sensor_writes;
+    if (sensor_write_error) return "WRITE_FAILED";
+    sensor_values[field] = value;
+    return NULL;
 }
 int liveview_restart(void) {assert(strstr(reply,"reconnect_required"));++actions;return 0;}
 static void wait_reply(uint32_t id,const char *match)
@@ -462,6 +460,9 @@ int main(int argc,char **argv)
     const unsigned char bad_fps[] = "fps=25\n";
     app_install_error = APP_CONFIG_INVALID_FPS;
     upload_table("app_cfg",bad_fps,sizeof(bad_fps)-1,app_target,"CFG_INVALID_FPS",NULL);
+    const unsigned char bad_cint[] = "sensor_cint=0x6\n";
+    app_install_error = APP_CONFIG_INVALID_SENSOR;
+    upload_table("app_cfg",bad_cint,sizeof(bad_cint)-1,app_target,"CFG_INVALID_SENSOR",NULL);
     app_install_error = -1;
     upload_table("app_cfg",(const unsigned char *)profile,strlen(profile),app_target,"CFG_SAVE_FAILED",NULL);
     app_install_error = 0;

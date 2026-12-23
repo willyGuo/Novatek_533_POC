@@ -2,6 +2,7 @@
 #define APP_CONFIG_H
 #include <stddef.h>
 #include <stdint.h>
+#include "../Driver/I2C/atto_sensor.h"
 
 typedef struct {
     const char *key, *group, *apply;
@@ -14,14 +15,15 @@ int app_config_update_text(const char *key,const char *value);
 int app_config_set_remote(const char *key,const char *value);
 const char *app_config_path(void);
 #define APP_CONFIG_INVALID_FPS (-2)
-/* Reject invalid fps before replacing the CFG. Apply saved values at startup. */
+#define APP_CONFIG_INVALID_SENSOR (-3)
+/* Validate FPS and sensor overrides before replacing the CFG. */
 int app_config_install_file(const char *temporary);
 int app_config_load(void);
 int app_config_save(void);
-/* Returns -1 when the CFG does not request a startup GSK override. */
-int app_config_startup_gsk(void);
-/* Apply and save GSK, returning NULL on success or an application error name. */
-const char *app_config_set_sensor_gsk(uint16_t value);
+/* -1 means keep the sensor's initialized value. */
+int app_config_startup_sensor(ATTO_SENSOR_FIELD field);
+/* Return NULL on success, otherwise the sensor error suffix. */
+const char *app_config_set_sensor(ATTO_SENSOR_FIELD field, uint16_t value, int persist);
 int app_config_menu_run(void);
 int app_config_update_int(const char *key, int value);
 int app_config_get_int(const char *key, int *value);

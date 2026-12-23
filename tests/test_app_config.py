@@ -44,17 +44,17 @@ HARNESS = r'''
 static int shading_requested, startup_requested, ffc_requested;
 void liveview_control_lock(void) {}
 void liveview_control_unlock(void) {}
-static uint16_t host_gsk = 0x0200;
-static int fail_gsk_value = -1;
-static unsigned host_gsk_writes;
-int liveview_read_gsk(uint16_t *value) { *value=host_gsk; return 0; }
-int liveview_write_gsk(uint16_t value) {
-    ++host_gsk_writes;
-    if ((int)value == fail_gsk_value) {
-        host_gsk = (value & 0x0300) | (host_gsk & 0x00ff);
+static uint16_t host_sensor[ATTO_SENSOR_COUNT] = {0x0200, 0xAE, 0x0273, 5};
+static int fail_sensor_value = -1;
+static unsigned host_sensor_writes;
+int liveview_read_sensor(ATTO_SENSOR_FIELD field, uint16_t *value) { *value=host_sensor[field]; return 0; }
+int liveview_write_sensor(ATTO_SENSOR_FIELD field, uint16_t value) {
+    ++host_sensor_writes;
+    if ((int)value == fail_sensor_value) {
+        host_sensor[field] = (value & 0x3f00) | (host_sensor[field] & 0x00ff);
         return -1;
     }
-    host_gsk=value;
+    host_sensor[field]=value;
     return 0;
 }
 int liveview_get_mirror(void) { return 1; }
@@ -108,7 +108,7 @@ int main(void) {
     assert(!g_app_config.tdc_sensor_enable && !g_app_config.tdc_lens_enable);
     assert(app_config_load()==0);
     assert(!host_tdc_sensor_enable && !host_tdc_lens_enable);
-    assert(app_config_startup_gsk()==-1);
+    assert(app_config_startup_sensor(ATTO_GSK)==-1);
     assert(g_app_config.histogram_p1_p99.temporal_previous_percent==90);
     load_profile("bpr_correction=0\n");
     assert(bpr_is_enabled()==0);
@@ -131,32 +131,69 @@ int main(void) {
     assert(fread(migrated_profile,1,sizeof(migrated_profile),migrated)==sizeof(legacy_profile)-1);
     fclose(migrated);
     assert(!memcmp(migrated_profile,legacy_profile,sizeof(legacy_profile)-1));
-    assert(app_config_startup_gsk()==-1);
+    assert(app_config_startup_sensor(ATTO_GSK)==-1);
     load_profile("fps=30\nsensor_gsk=0x016d\n");
-    assert(app_config_startup_gsk()==0x016D);
+    assert(app_config_startup_sensor(ATTO_GSK)==0x016D);
     assert(app_config_set_remote("fps","60")==0);
-    assert(app_config_load()==0 && app_config_startup_gsk()==0x016D);
-    assert(app_config_set_sensor_gsk(0x02AB)==NULL && host_gsk==0x02AB);
-    assert(app_config_load()==0 && app_config_startup_gsk()==0x02AB && host_fps==60);
-    host_gsk=0x0123;
+    assert(app_config_load()==0 && app_config_startup_sensor(ATTO_GSK)==0x016D);
+    assert(app_config_set_sensor(ATTO_GSK, 0x02AB, 1)==NULL && host_sensor[ATTO_GSK]==0x02AB);
+    assert(app_config_load()==0 && app_config_startup_sensor(ATTO_GSK)==0x02AB && host_fps==60);
+    host_sensor[ATTO_GSK]=0x0123;
     fail_rename=1;
-    assert(!strcmp(app_config_set_sensor_gsk(0), "SENSOR_GSK_CFG_SAVE_FAILED"));
-    assert(host_gsk==0x0123 && app_config_startup_gsk()==0x02AB);
-    assert(app_config_load()==0 && app_config_startup_gsk()==0x02AB);
-    fail_gsk_value=0x03FF;
-    assert(!strcmp(app_config_set_sensor_gsk(0x03FF), "SENSOR_GSK_WRITE_FAILED"));
-    assert(host_gsk==0x0123 && app_config_startup_gsk()==0x02AB);
-    fail_gsk_value=-1;
+    assert(!strcmp(app_config_set_sensor(ATTO_GSK, 0, 1), "CFG_SAVE_FAILED"));
+    assert(host_sensor[ATTO_GSK]==0x0123 && app_config_startup_sensor(ATTO_GSK)==0x02AB);
+    assert(app_config_load()==0 && app_config_startup_sensor(ATTO_GSK)==0x02AB);
+    fail_sensor_value=0x03FF;
+    assert(!strcmp(app_config_set_sensor(ATTO_GSK, 0x03FF, 1), "WRITE_FAILED"));
+    assert(host_sensor[ATTO_GSK]==0x0123 && app_config_startup_sensor(ATTO_GSK)==0x02AB);
+    fail_sensor_value=-1;
     load_profile("sensor_gsk=0x0000\n");
-    assert(app_config_startup_gsk()==0);
+    assert(app_config_startup_sensor(ATTO_GSK)==0);
     load_profile("sensor_gsk=0x03FF\n");
-    assert(app_config_startup_gsk()==0x03FF);
+    assert(app_config_startup_sensor(ATTO_GSK)==0x03FF);
     load_profile("sensor_gsk=0x0400\n");
-    assert(app_config_startup_gsk()==-1);
+    assert(app_config_startup_sensor(ATTO_GSK)==-1);
     load_profile("sensor_gsk=0x\n");
-    assert(app_config_startup_gsk()==-1);
+    assert(app_config_startup_sensor(ATTO_GSK)==-1);
+    load_profile("sensor_gfid=0x0018\nsensor_tint=0x05d6\nsensor_cint=0x0000\nfps=60\nsensor_gsk=0x0167\n");
+    assert(app_config_startup_sensor(ATTO_GFID)==0x18 && app_config_startup_sensor(ATTO_TINT)==0x5d6);
+    assert(app_config_startup_sensor(ATTO_CINT)==0 && app_config_startup_sensor(ATTO_GSK)==0x0167);
+    assert(app_config_set_remote("fps","30")<0);
+    assert(app_config_set_sensor(ATTO_GFID,0xDD,1)==NULL);
+    assert(app_config_set_sensor(ATTO_TINT,10,1)==NULL);
+    assert(app_config_set_sensor(ATTO_CINT,5,1)==NULL);
+    assert(app_config_set_remote("fps","30")==0 && host_fps==60);
+    assert(!strcmp(app_config_set_sensor(ATTO_TINT,0x02D7,1),"INVALID_VALUE"));
+    assert(app_config_load()==0 && host_fps==30);
+    assert(app_config_startup_sensor(ATTO_GFID)==0xDD && app_config_startup_sensor(ATTO_TINT)==10);
+    assert(app_config_startup_sensor(ATTO_CINT)==5 && app_config_startup_sensor(ATTO_GSK)==0x0167);
+    assert(app_config_set_sensor(ATTO_TINT,0x123,0)==NULL && app_config_startup_sensor(ATTO_TINT)==10);
+    fail_sensor_value=0x0273;
+    assert(!strcmp(app_config_set_sensor(ATTO_TINT,0x273,1),"WRITE_FAILED"));
+    assert(host_sensor[ATTO_TINT]==0x123 && app_config_startup_sensor(ATTO_TINT)==10);
+    fail_sensor_value=-1;
+    for (unsigned i=ATTO_GFID;i<ATTO_SENSOR_COUNT;++i) {
+        int saved=app_config_startup_sensor(i);
+        uint16_t previous=host_sensor[i];
+        fail_rename=1;
+        assert(!strcmp(app_config_set_sensor(i,atto_sensor_specs[i].minimum,1),"CFG_SAVE_FAILED"));
+        assert(host_sensor[i]==previous && app_config_startup_sensor(i)==saved);
+        assert(app_config_load()==0 && app_config_startup_sensor(i)==saved);
+    }
+    load_profile("sensor_gfid=0x00DE\nsensor_tint=0x02d7\nfps=30\nsensor_cint=0x06\n");
+    for (unsigned i=0;i<ATTO_SENSOR_COUNT;++i) assert(app_config_startup_sensor(i)==-1);
+    load_profile("sensor_gfid=0xAE\nsensor_tint=0x273\nsensor_cint=0x3\n");
+    load_profile("sensor_gfid=off\nsensor_tint=off\n");
+    for (unsigned i=0;i<ATTO_SENSOR_COUNT;++i) assert(app_config_startup_sensor(i)==-1);
+    puts("PASS: sensor CFG overrides, timing, trial write, rollback, off and missing keys");
+    sensor_menu_run();
+    assert(host_sensor[ATTO_GSK]==0x123 && app_config_startup_sensor(ATTO_GSK)==-1);
+    assert(host_sensor[ATTO_GFID]==0xA0 && app_config_startup_sensor(ATTO_GFID)==0xA0);
+    assert(host_sensor[ATTO_TINT]==0x273 && app_config_startup_sensor(ATTO_TINT)==-1);
+    assert(host_sensor[ATTO_CINT]==3 && app_config_startup_sensor(ATTO_CINT)==3);
+    puts("PASS: UART sensor selection, temporary and persistent writes");
     load_profile("sensor_gsk=0x016D\n");
-    assert(app_config_startup_gsk()==0x016D);
+    assert(app_config_startup_sensor(ATTO_GSK)==0x016D);
     assert(!host_tdc_sensor_enable && !host_tdc_lens_enable);
     load_profile("tdc_correction=1\n");
     assert(host_tdc_sensor_enable && host_tdc_lens_enable);
@@ -167,7 +204,7 @@ int main(void) {
     load_profile("tdc_sensor_enable=bad\ntdc_lens_enable=2\ntdc_correction=-1\n");
     assert(!host_tdc_sensor_enable && !host_tdc_lens_enable);
     load_profile("fps=30\ntdc_correction=0\n");
-    assert(app_config_startup_gsk()==-1);
+    assert(app_config_startup_sensor(ATTO_GSK)==-1);
     assert(!host_tdc_sensor_enable && !host_tdc_lens_enable);
     load_profile("fps=30\ntdc_sensor_enable=1\ntdc_correction=0\n");
     assert(host_tdc_sensor_enable && !host_tdc_lens_enable);
@@ -429,6 +466,12 @@ int main(void) {
     char staged[512];snprintf(staged,sizeof(staged),"%s/import.cfg",APP_CONFIG_DIR);
     int before_apply=host_apply_calls;
     assert(app_config_install_file(staged)==-1);
+    const char *bad_sensor[]={"sensor_cint=0x06", "sensor_tint=0x2d7\nfps=30", "sensor_gfid=AE"};
+    for (unsigned i=0;i<3;++i) {
+        FILE *invalid=fopen(staged,"wb");assert(invalid);
+        assert(fputs(bad_sensor[i],invalid)!=EOF && !fclose(invalid));
+        assert(app_config_install_file(staged)==APP_CONFIG_INVALID_SENSOR && !g_app_config_uploaded);
+    }
     FILE *bad_gain=fopen(staged,"wb");assert(bad_gain);
     assert(fputs("agc_weighted_adaptive_gain_max=1.4\nagc_weighted_adaptive_gain_min=5.0\n",bad_gain)!=EOF);
     assert(!fclose(bad_gain) && app_config_install_file(staged)<0 && !g_app_config_uploaded);
@@ -446,9 +489,11 @@ int main(void) {
     FILE *incoming=fopen(staged,"wb");assert(incoming);
     fwrite(profile,1,sizeof(profile)-1,incoming);fclose(incoming);
     assert(app_config_install_file(staged)==0 && g_app_config.fps==30 && host_apply_calls==before_apply);
-    unsigned before_gsk_writes=host_gsk_writes;
-    assert(!strcmp(app_config_set_sensor_gsk(0x016D), "SENSOR_GSK_CFG_RESTART_REQUIRED"));
-    assert(host_gsk_writes==before_gsk_writes);
+    unsigned before_gsk_writes=host_sensor_writes;
+    assert(!strcmp(app_config_set_sensor(ATTO_GSK, 0x016D, 1), "CFG_RESTART_REQUIRED"));
+    for (unsigned i=ATTO_GFID;i<ATTO_SENSOR_COUNT;++i)
+        assert(!strcmp(app_config_set_sensor(i,atto_sensor_specs[i].minimum,1),"CFG_RESTART_REQUIRED"));
+    assert(host_sensor_writes==before_gsk_writes);
     assert(access(staged,F_OK)!=0);
     char backup[512];snprintf(backup,sizeof(backup),"%s.bak",APP_CONFIG_PATH);
     original=fopen(backup,"rb");assert(original);
@@ -521,19 +566,24 @@ def main():
                         if (path.parent / m[1]).exists() else m[0], source)
         shutil.copyfile(ROOT / "Config/tiffany_thermal_default.cfg", tmp / "settings.cfg")
         unit = tmp / "cfg.c"
-        unit.write_text(PREFIX + source + HARNESS, encoding="utf-8")
+        sensor_menu = (ROOT / "Pipeline/menu.c").read_text(encoding="utf-8")
+        sensor_menu = sensor_menu[sensor_menu.index("static int sensor_read_line("):sensor_menu.index("int menu_run(")]
+        parser = '#include "' + (ROOT / "Pipeline/command/application_command.h").as_posix() + '"\n'
+        unit.write_text(PREFIX + source + parser + sensor_menu + HARNESS, encoding="utf-8")
         exe = tmp / "cfg.exe"
         subprocess.run([cc, "-std=c11", "-D__LINUX", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-Wno-unused-function", "-Wno-unused-variable", "-ffunction-sections",
                         "-Wl,--gc-sections", "-I", str(tmp), str(unit),
                         str(ROOT / "Pipeline/menu_input.c"),
+                        str(ROOT / "Pipeline/command/application_command.c"),
                         str(ROOT / "Enhancement/AGC/agc_histogram_p1_p99.c"),
                         str(ROOT / "Enhancement/AGC/agc_weighted.c"),
                         str(ROOT / "Config/config_file.c"),
                         str(ROOT / "Enhancement/AGC/agc_mode.c"), "-pthread", "-lm", "-o", str(exe)],
                        env=env, check=True)
         # Reject 61 and 45 before selecting 60.
-        subprocess.run([str(exe)], input=b"1\n61\n0\n1\n45\n0\n1\n60\n0\n6\n0\n7\n1.5\n8\n4.8\n9\n1\n10\n150\n0\n", env=env, check=True)
+        sensor_input = b"w\n0123\n2\ns\nA0\n3\nw\n0273\n4\ns\n3\ns\n6\nr\nq\n"
+        subprocess.run([str(exe)], input=sensor_input + b"1\n61\n0\n1\n45\n0\n1\n60\n0\n6\n0\n7\n1.5\n8\n4.8\n9\n1\n10\n150\n0\n", env=env, check=True)
 
 
 if __name__ == "__main__":
