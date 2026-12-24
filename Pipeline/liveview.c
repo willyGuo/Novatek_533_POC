@@ -34,7 +34,7 @@
 #include "../Config/hardware_config.h"
 #include "../Driver/I2C/i2c.h"
 #include "vendor_isp.h"
-#include "../Correction/BPR/bpr.h"
+#include "../Correction/BPR/bpr_table.h"
 #include "../Correction/FFC/ffc.h"
 #include "../Correction/NUC/nuc.h"
 #include "../Correction/TDC/tdc.h"
@@ -1019,19 +1019,27 @@ static HD_RESULT raw_cpu_unmap(VIDEO_LIVEVIEW *stream)
 }
 
 static HD_RESULT raw_cpu_read_fixed(const HD_VIDEO_FRAME *frame, RAW_CPU_READ *read,
-	UINTPTR pa, UINTPTR va, UINT32 plane_height, int hardware_written)
+	UINTPTR pa, UINTPTR va, UINT32 plane_height, int sync_from_device)
 {
 	const UINT32 row_bytes = RAW_SIZE_W * sizeof(uint16_t);
 	if (pa != frame->phy_addr[0] || !va || read->stride != row_bytes || plane_height != RAW_SIZE_H)
 		return HD_ERR_NG;
 	read->data = (const uint16_t *)va;
-	return hardware_written ? hd_common_mem_cache_sync((void *)va, row_bytes * RAW_SIZE_H,
+	return sync_from_device ? hd_common_mem_cache_sync((void *)va, row_bytes * RAW_SIZE_H,
 		HD_COMMON_MEM_DMA_FROM_DEVICE) : HD_OK;
 }
 
+typedef enum {
+	RAW_CPU_READ_DMA,
+	RAW_CPU_PATCH,
+	/* Valid only for AGC on the same frame immediately after successful BPR. */
+	RAW_CPU_AFTER_BPR
+} RAW_CPU_ACCESS;
+
 static HD_RESULT raw_cpu_open(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *frame,
-	RAW_CPU_READ *read, int patch)
+	RAW_CPU_READ *read, RAW_CPU_ACCESS access)
 {
+	const int patch = access == RAW_CPU_PATCH;
 	const UINT32 row_bytes = RAW_SIZE_W * sizeof(uint16_t);
 	if (!stream || !frame || !frame->phy_addr[0] ||
 	    frame->dim.w != RAW_SIZE_W || frame->dim.h != RAW_SIZE_H)
@@ -1049,18 +1057,20 @@ static HD_RESULT raw_cpu_open(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *fram
 	const HD_COMMON_MEM_VB_BLK block = frame->blk;
 	if (block) {
 		/* A correction slot on loan belongs to the LUT worker. */
-		if (patch && block == stream->thermal_lut_source.blk) return HD_ERR_NG;
+		if (access != RAW_CPU_READ_DMA && block == stream->thermal_lut_source.blk) return HD_ERR_NG;
 		if (block == stream->thermal_agc_histogram_p1_p99_out_blk) {
-			if (patch) return HD_ERR_NG;
+			if (access != RAW_CPU_READ_DMA) return HD_ERR_NG;
 			return raw_cpu_read_fixed(frame, read, stream->thermal_agc_histogram_p1_p99_out_pa,
 				stream->thermal_agc_histogram_p1_p99_out_va, plane_height, 0);
 		}
 		if (block == stream->thermal_ffc_out.blk) read->correction = &stream->thermal_ffc_out;
 		else if (block == stream->thermal_nuc_out.blk) read->correction = &stream->thermal_nuc_out;
 		else if (block == stream->thermal_tdc_out.blk) read->correction = &stream->thermal_tdc_out;
+		/* BPR already synchronized this fixed plane. No DMA writer runs
+		 * between BPR and AGC. VCAP below gets a fresh cached mapping. */
 		if (read->correction)
 			return raw_cpu_read_fixed(frame, read, read->correction->pa,
-				read->correction->va, plane_height, 1);
+				read->correction->va, plane_height, access != RAW_CPU_AFTER_BPR);
 	}
 
 	HD_RESULT ret = raw_cpu_unmap(stream);
@@ -1092,7 +1102,7 @@ static HD_RESULT raw_cpu_open(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *fram
 static HD_RESULT raw_cpu_read_open(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *frame,
 	RAW_CPU_READ *read)
 {
-	return raw_cpu_open(stream, frame, read, 0);
+	return raw_cpu_open(stream, frame, read, RAW_CPU_READ_DMA);
 }
 
 static HD_RESULT raw_cpu_read_close(VIDEO_LIVEVIEW *stream, const RAW_CPU_READ *read)
@@ -1139,13 +1149,15 @@ static HD_RESULT liveview_apply_bpr(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME
 	_Static_assert(RAW_SIZE_W == BPR_RAW_WIDTH && RAW_SIZE_H == BPR_RAW_HEIGHT,
 		"CPU BPR coordinates must match VCAP");
 	RAW_CPU_READ map;
-	if (raw_cpu_open(stream, frame, &map, 1) != HD_OK)
+	if (raw_cpu_open(stream, frame, &map, RAW_CPU_PATCH) != HD_OK)
 		return HD_ERR_NG;
-	bpr_apply((volatile uint16_t *)map.data, map.stride / sizeof(uint16_t));
+	BPR_DIRTY_ROWS dirty = bpr_apply((volatile uint16_t *)map.data, map.stride / sizeof(uint16_t));
 	if (map.correction) {
-		/* raw_cpu_open synchronized FROM_DEVICE before the CPU read.
-		 * Publish edits before GFX scaling, cache invalidation or slot reuse. */
-		return hd_common_mem_cache_sync((void *)map.correction->va, SNAPSHOT_FRAME_BYTES,
+		if (!dirty.count) return HD_OK;
+		/* Publish the edited span in one call before GFX or slot reuse.
+		 * Fixed correction planes have cache-line-aligned 1280-byte rows. */
+		UINTPTR start = map.correction->va + (size_t)dirty.first * map.stride;
+		return hd_common_mem_cache_sync((void *)start, dirty.count * map.stride,
 			HD_COMMON_MEM_DMA_TO_DEVICE);
 	}
 	__sync_synchronize();
@@ -1881,7 +1893,7 @@ static void liveview_update_temperature_tables_locked(
 	UINT64 now_ms = liveview_get_time_ms();
 
 	/*
-	 * Keep active corrections fixed during manual BPR/NUC calibration.
+	 * Keep active corrections fixed during manual NUC calibration.
 	 * Postpone new requests until one full interval after calibration.
 	 */
 	if (g_manual_calibration_active || tdc_poll_update(now_ms >= *tdc_next_update_ms, now_ms)) {
@@ -1910,17 +1922,14 @@ static int liveview_poll_corrections(UINT64 *tdc_next_update_ms)
 	return pending;
 }
 
-/* Caller holds correction lock so both sets use the same NUC/TDC tables. */
-static int liveview_capture_ffc_average(VIDEO_LIVEVIEW *stream,
-    int test_mode, UINT16 *packed_average, LIVEVIEW_FFC_RAW_CAPTURE *capture)
+/* Hold the correction lock across the entire sequence. Neither the static
+ * nor the previous runtime mask may modify the frames used for detection. */
+static UINT32 *liveview_collect_ffc_sum(VIDEO_LIVEVIEW *stream, UINT32 frames,
+    LIVEVIEW_FFC_RAW_CAPTURE *capture)
 {
-    const size_t pixels = (size_t)RAW_ACTIVE_W * RAW_ACTIVE_H;
-    const UINT32 frames = packed_average ? 32U : FFC_AVERAGE_FRAME_COUNT;
-    UINT32 *sum = calloc(pixels, sizeof(*sum));
-    UINT16 *average = packed_average ? packed_average : malloc(SNAPSHOT_FRAME_BYTES);
+    UINT32 *sum = calloc((size_t)RAW_ACTIVE_W * RAW_ACTIVE_H, sizeof(*sum));
     UINT32 frame;
-    int result = -1;
-    if (!sum || !average) goto done;
+    if (!sum) return NULL;
     if (capture && (!capture->frames || capture->frame_bytes != SNAPSHOT_FRAME_BYTES ||
                     frames > LIVEVIEW_FFC_RAW_COUNT)) goto done;
     liveview_sync_ffc_upstream();
@@ -1932,7 +1941,6 @@ static int liveview_capture_ffc_average(VIDEO_LIVEVIEW *stream,
             printf("FFC calibration capture failed: frame=%u error=%d\n", frame + 1U, status);
             goto done;
         }
-        if (bpr_cpu_active()) status = liveview_apply_bpr(stream, &captured);
         if (status == HD_OK && tdc_is_active()) {
             status = tdc_apply(current, &tdc_frame, stream->thermal_tdc_out.pa,
                 stream->thermal_tdc_out.blk, RAW_SIZE_W, RAW_SIZE_H);
@@ -1976,59 +1984,98 @@ static int liveview_capture_ffc_average(VIDEO_LIVEVIEW *stream,
         if (status != HD_OK || released != HD_OK) goto done;
         if (capture) ++capture->count;
     }
-    if (frame != frames || liveview_is_stopping(stream)) goto done;
-    const UINT32 rounding = packed_average ? frames / 2U : 0;
-    for (size_t i = 0; i < pixels; ++i)
-        average[i] = (UINT16)((sum[i] + rounding) / frames);
-    if (!packed_average) {
-        const UINT32 stride = RAW_ACTIVE_W * sizeof(*average);
-        ffc_set_shading_input_mode(nuc_is_enabled(), tdc_is_active());
-        if (ffc_update_table_from_raw((UINTPTR)average, stride, 0, 0, RAW_ACTIVE_W, RAW_ACTIVE_H) != 0)
-            goto done;
-        if (test_mode) {
-            /* Only the GFX diagnostic reads the averaged RAW through DMA. */
-            void *diagnostic_input = (void *)stream->thermal_ffc_out.va;
-            if (!diagnostic_input) goto done;
-            memcpy(diagnostic_input, average, SNAPSHOT_FRAME_BYTES);
-            if (hd_common_mem_flush_cache(diagnostic_input, (UINT32)SNAPSHOT_FRAME_BYTES) != HD_OK) {
-                /* This CPU-written plane cannot safely return to GFX or the LUT worker. */
-                liveview_request_fault_stop(stream, 0);
-                goto done;
-            }
-            if (liveview_run_ffc_gfx_test(stream, stride) != 0)
-                goto done;
-        }
-    }
-    result = 0;
+    if (frame == frames && !liveview_is_stopping(stream)) return sum;
 done:
-    if (!packed_average) free(average);
     free(sum);
-    return result;
+    return NULL;
 }
 
-static int liveview_shading_discard_frames(VIDEO_LIVEVIEW *stream)
+/* Non-blocking queue drain only. The very next new frame is usable. */
+static int liveview_drain_shutter_queue(VIDEO_LIVEVIEW *stream)
 {
-	UINT32 i;
-	HD_VIDEO_FRAME frame = {0};
-	HD_RESULT ret;
-	for (i = 0; i < 64U && !liveview_is_stopping(stream); ++i) {
-		ret = liveview_cap_pull(stream, &frame, 0);
-		if (ret == HD_ERR_UNDERRUN) break;
-		if (ret != HD_OK || liveview_cap_release(stream) != HD_OK) return -1;
-	}
-	if (i == 64U || liveview_is_stopping(stream)) return -1;
-	for (i = 0; i < 4U && !liveview_is_stopping(stream); ++i) {
-		ret = liveview_cap_pull(stream, &frame, 1000);
-		if (ret != HD_OK || liveview_cap_release(stream) != HD_OK) return -1;
-	}
-	return liveview_is_stopping(stream) ? -1 : 0;
+    HD_VIDEO_FRAME frame = {0};
+    for (unsigned i = 0; i < 64U && !liveview_is_stopping(stream); ++i) {
+        HD_RESULT ret = liveview_cap_pull(stream, &frame, 0);
+        if (ret == HD_ERR_UNDERRUN) return 0;
+        if (ret != HD_OK || liveview_cap_release(stream) != HD_OK) return -1;
+    }
+    return -1;
+}
+
+static int liveview_wait_shutter(VIDEO_LIVEVIEW *stream, UINT64 switched_ms)
+{
+    UINT64 now = liveview_get_time_ms();
+    UINT64 elapsed = switched_ms && now >= switched_ms ? now - switched_ms : 0;
+    if (elapsed < g_shutter_close_wait_ms)
+        liveview_sleep_ms(g_shutter_close_wait_ms - (UINT32)elapsed);
+    return liveview_drain_shutter_queue(stream);
+}
+
+static UINT16 *liveview_ffc_average(const UINT32 *sum, unsigned frames)
+{
+    UINT16 *average = malloc(SNAPSHOT_FRAME_BYTES);
+    if (!average) return NULL;
+    const UINT32 rounding = frames == 32U ? frames / 2U : 0;
+    for (size_t i = 0; i < (size_t)RAW_ACTIVE_W * RAW_ACTIVE_H; ++i)
+        average[i] = (UINT16)((sum[i] + rounding) / frames);
+    return average;
+}
+
+/* Called only after reopening. Keep the diagnostic and table calculations
+ * inside the shutter settling window without changing the RAW lease lifetime. */
+static int liveview_update_ffc(VIDEO_LIVEVIEW *stream, int test_mode,
+    const UINT16 *average, const UINT16 *open_raw, const unsigned char *exclude)
+{
+    const UINT32 stride = RAW_ACTIVE_W * sizeof(*average);
+    if (open_raw && ffc_shading_calibrate(open_raw, average, tdc_is_active(), exclude) != 0)
+        return -1;
+    ffc_set_shading_input_mode(nuc_is_enabled(), tdc_is_active());
+    if (ffc_update_table_from_raw((UINTPTR)average, stride, 0, 0, RAW_ACTIVE_W, RAW_ACTIVE_H, exclude) != 0)
+        return -1;
+    if (!test_mode) return 0;
+    void *diagnostic_input = (void *)stream->thermal_ffc_out.va;
+    if (!diagnostic_input) return -1;
+    memcpy(diagnostic_input, average, SNAPSHOT_FRAME_BYTES);
+    if (hd_common_mem_flush_cache(diagnostic_input, (UINT32)SNAPSHOT_FRAME_BYTES) != HD_OK) {
+        liveview_request_fault_stop(stream, 0);
+        return -1;
+    }
+    return liveview_run_ffc_gfx_test(stream, stride);
+}
+
+static int liveview_finish_shutter(VIDEO_LIVEVIEW *stream, const UINT32 *sum,
+    const UINT16 *open_raw, int test_mode)
+{
+    const UINT64 opened_ms = liveview_get_time_ms();
+    const unsigned frames = open_raw ? 32U : FFC_AVERAGE_FRAME_COUNT;
+    BPR_PLAN *pending = NULL;
+    int result = -1;
+    if (sum && !liveview_is_stopping(stream)) {
+        UINT16 *average = liveview_ffc_average(sum, frames);
+        if (average) {
+            pending = bpr_prepare_runtime(sum, frames);
+            if (!pending) printf("Runtime BPR unavailable, keeping previous repair list\n");
+            const unsigned char *exclude = bpr_plan_mask(pending);
+            if (!liveview_is_stopping(stream))
+                result = liveview_update_ffc(stream, test_mode, average, open_raw, exclude);
+            free(average);
+        }
+    }
+    UINT64 computed_ms = liveview_get_time_ms();
+    if (liveview_wait_shutter(stream, opened_ms) != 0) result = -1;
+    if (result == 0) bpr_publish_runtime(pending);
+    else bpr_discard_table(pending);
+    if (opened_ms && computed_ms >= opened_ms)
+        printf("FFC after reopen: processing=%llu ms, settle=%u ms, result=%d\n",
+               (unsigned long long)(computed_ms - opened_ms), g_shutter_close_wait_ms, result);
+    return result;
 }
 
 static int liveview_run_shading_calibration(VIDEO_LIVEVIEW *stream,
 	UINT64 *tdc_next)
 {
-	UINT16 *open_raw = NULL, *shutter_raw = NULL;
-	size_t bytes = (size_t)RAW_ACTIVE_W * RAW_ACTIVE_H * sizeof(UINT16);
+	UINT16 *open_raw = NULL;
+	UINT32 *sum = NULL;
 	int result = -1;
 	int shutter_touched = 0;
 
@@ -2046,34 +2093,22 @@ static int liveview_run_shading_calibration(VIDEO_LIVEVIEW *stream,
 		printf("Shading calibration geometry does not match sensor profile\n");
 		goto done;
 	}
-	open_raw = malloc(bytes);
-	shutter_raw = malloc(bytes);
-	if (!open_raw || !shutter_raw) goto done;
 	shutter_touched = 1;
-	if (gpio_shutter_open() != 0) goto done;
-	liveview_sleep_ms(g_shutter_close_wait_ms);
-	if (liveview_shading_discard_frames(stream) != 0) goto done;
+	if (gpio_shutter_open() != 0 || liveview_wait_shutter(stream, liveview_get_time_ms()) != 0)
+		goto done;
 	printf("Shading: capture uniform blackbody, 32 frames (NUC on, FFC bypassed)\n");
-	if (liveview_capture_ffc_average(stream, 0, open_raw, NULL) != 0)
-		goto done;
-	if (gpio_shutter_close() != 0) goto done;
-	liveview_sleep_ms(g_shutter_close_wait_ms);
-	if (liveview_shading_discard_frames(stream) != 0) goto done;
+	sum = liveview_collect_ffc_sum(stream, 32U, NULL);
+	if (!sum) goto done;
+	open_raw = liveview_ffc_average(sum, 32U);
+	free(sum);
+	sum = NULL;
+	if (!open_raw || gpio_shutter_close() != 0 ||
+	    liveview_wait_shutter(stream, liveview_get_time_ms()) != 0) goto done;
 	printf("Shading: capture closed shutter, 32 frames (same NUC/TDC)\n");
-	if (liveview_capture_ffc_average(stream, 0, shutter_raw, NULL) != 0)
-		goto done;
-	/* Reopen successfully before publishing a new calibration. */
+	sum = liveview_collect_ffc_sum(stream, 32U, NULL);
 	if (gpio_shutter_open() != 0) goto done;
 	shutter_touched = 0;
-	liveview_sleep_ms(g_shutter_close_wait_ms);
-	if (liveview_shading_discard_frames(stream) != 0) goto done;
-	if (liveview_is_stopping(stream) || ffc_shading_calibrate(open_raw, shutter_raw,
-	        tdc_is_active()) != 0) goto done;
-	/* Establish a fresh base from the SAME shutter set; compensation is merged
-	 * by FFC, with unity K, on every later startup/manual/periodic update. */
-	ffc_set_shading_input_mode(nuc_is_enabled(), tdc_is_active());
-	if (ffc_update_table_from_raw((UINTPTR)shutter_raw, RAW_ACTIVE_W * sizeof(UINT16),
-	        0, 0, RAW_ACTIVE_W, RAW_ACTIVE_H) != 0) goto done;
+	if (liveview_finish_shutter(stream, sum, open_raw, 0) != 0) goto done;
 	printf("Shading calibration complete. Enable ffc_shading_enable in Shutter / FFC setting.\n");
 	result = 0;
 done:
@@ -2081,13 +2116,10 @@ done:
     __atomic_add_fetch(&g_weighted_history_generation, 1U, __ATOMIC_RELAXED);
 	if (shutter_touched) {
 		if (gpio_shutter_open() != 0) result = -1;
-		else {
-			liveview_sleep_ms(g_shutter_close_wait_ms);
-			if (liveview_shading_discard_frames(stream) != 0) result = -1;
-		}
+		else if (liveview_wait_shutter(stream, liveview_get_time_ms()) != 0) result = -1;
 	}
 	free(open_raw);
-	free(shutter_raw);
+	free(sum);
 	pthread_mutex_unlock(&g_manual_calibration_lock);
 	pthread_mutex_unlock(&g_shutter_calibration_lock);
 	return result;
@@ -2098,8 +2130,8 @@ static int liveview_run_shutter_calibration_cycle(
 	UINT64 *tdc_next_update_ms,
 	int test_mode, int force_ffc, LIVEVIEW_FFC_RAW_CAPTURE *capture)
 {
-	int calibration_ok = 1;
-	int shutter_result = 0;
+	int shutter_result = -1;
+	UINT32 *sum = NULL;
 
 	pthread_mutex_lock(&g_shutter_calibration_lock);
 	/* The interval may have changed while waiting for RAW/USB completion.
@@ -2124,35 +2156,21 @@ static int liveview_run_shutter_calibration_cycle(
 		return -1;
 	}
 
-	liveview_sleep_ms(g_shutter_close_wait_ms);
-    if (liveview_shading_discard_frames(p_stream0) != 0) {
-        printf("Shutter calibration failed to discard frames after closing\n");
-        calibration_ok = 0;
-    }
+	if (liveview_wait_shutter(p_stream0, liveview_get_time_ms()) == 0)
+		sum = liveview_collect_ffc_sum(p_stream0, FFC_AVERAGE_FRAME_COUNT, capture);
 
-	if (calibration_ok) {
-		if (liveview_capture_ffc_average(p_stream0, test_mode, NULL, capture) != 0) {
-			printf("Shutter calibration failed to update FFC table\n");
-			calibration_ok = 0;
-		}
-	}
-
+	/* Always try to reopen, even if the queue drain or capture failed. */
 	if (gpio_shutter_open() != 0) {
 		printf("Shutter calibration open shutter fail\n");
-		shutter_result = -1;
+	} else {
+		if (capture) capture->shutter_reopened = 1;
+		shutter_result = liveview_finish_shutter(p_stream0, sum, NULL, test_mode);
 	}
-
-    if (shutter_result == 0) {
-        if (capture) capture->shutter_reopened = 1;
-        liveview_sleep_ms(g_shutter_close_wait_ms);
-        if (liveview_shading_discard_frames(p_stream0) != 0) {
-            printf("Shutter calibration failed to discard frames after reopening\n");
-            calibration_ok = 0;
-        }
-    }
-    pthread_mutex_unlock(&g_manual_calibration_lock);
+	free(sum);
+	pthread_mutex_unlock(&g_manual_calibration_lock);
 	pthread_mutex_unlock(&g_shutter_calibration_lock);
-	if (!calibration_ok) {
+	if (shutter_result != 0) {
+		printf("Shutter calibration failed\n");
 		return -1;
 	}
 	__atomic_add_fetch(&g_weighted_history_generation, 1U, __ATOMIC_RELAXED);
@@ -2170,7 +2188,7 @@ static void raw_cpu_output_frame(HD_VIDEO_FRAME *out, const HD_VIDEO_FRAME *in,
 }
 
 static int liveview_prepare_agc_lut(
-	VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *input, HD_VIDEO_FRAME *output,
+	VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *input, int input_patched, HD_VIDEO_FRAME *output,
 	const RAW_INPUT_SLOT *slot, HD_VIDEO_FRAME *scaled_input, int capture_raw,
 	const AGC_WEIGHTED_PARAMS *params, const AGC_HISTOGRAM_P1_P99_PARAMS *histogram_params,
 	const AGC_WEIGHTED_LUT **lut)
@@ -2179,7 +2197,7 @@ static int liveview_prepare_agc_lut(
 	RAW_CPU_READ read;
 
 	if (!stream->agc_weighted_worker || !slot->va || !slot->pa || !slot->blk ||
-	    raw_cpu_read_open(stream, input, &read) != HD_OK)
+	    raw_cpu_open(stream, input, &read, input_patched ? RAW_CPU_AFTER_BPR : RAW_CPU_READ_DMA) != HD_OK)
 		return AGC_HISTOGRAM_P1_P99_STATUS_INVALID_ARGUMENT;
 
 	/* A pending export still needs the original correction descriptor.
@@ -2729,7 +2747,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 		}
 		const int capture_agc = (capture_stages & 4U) != 0;
 
-		agc_status = liveview_prepare_agc_lut(p_stream0, current_frame,
+		agc_status = liveview_prepare_agc_lut(p_stream0, current_frame, bpr_active,
 			&agc_histogram_p1_p99_video_frame, raw_slot, &mul16_video_frame,
 			capture_agc, weighted_enabled ? &weighted_params : NULL,
 			weighted_enabled ? NULL : &histogram_params, &agc_lut);
@@ -3168,7 +3186,7 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 		goto exit;
 	}
 	if (bpr_load_table() != 0)
-		printf("CPU BPR bypassed: missing or invalid %s\n", BPR_DPC_PATH);
+		printf("No static BPR points: missing or invalid %s\n", BPR_DPC_PATH);
 
 	if (isp_cfg_loaded) {
 		ret = gamma_init_from_isp();
@@ -3203,8 +3221,6 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 			 &nuc_layout);
 	nuc_bind_capture_callback(liveview_copy_next_raw);
 	nuc_bind_calibration_state_callback(
-		liveview_on_manual_calibration_state);
-	bpr_bind_calibration_state_callback(
 		liveview_on_manual_calibration_state);
 	fprintf(stderr, "[BOOT-D2] NUC init begin\n");
 	int nuc_status = nuc_init_table();
@@ -3439,7 +3455,6 @@ static HD_RESULT liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)
 
 	nuc_bind_capture_callback(NULL);
 	nuc_bind_calibration_state_callback(NULL);
-	bpr_bind_calibration_state_callback(NULL);
 	bpr_clear_table();
 	nuc_bind_runtime(0, 0, 0, 0, NULL);
 	ffc_bind_runtime(0, 0, 0);
@@ -3737,7 +3752,11 @@ static int liveview_set_correction_enabled(int is_bpr, int enabled)
 		pthread_mutex_lock(&g_manual_calibration_lock);
 		if (is_bpr) {
 			pthread_mutex_lock(&g_snapshot_writer.lock);
+			int changed = bpr_is_enabled() != !!enabled;
 			ret = g_raw_recording.bpr_capture ? -1 : bpr_set_enabled(enabled);
+			/* The active coordinates may change even if Runtime BPR stays active. */
+			if (ret == 0 && changed)
+				__atomic_add_fetch(&g_weighted_history_generation, 1U, __ATOMIC_RELAXED);
 			pthread_mutex_unlock(&g_snapshot_writer.lock);
 		} else {
 			nuc_set_enabled(enabled);
@@ -3752,6 +3771,17 @@ static int liveview_set_correction_enabled(int is_bpr, int enabled)
 int liveview_set_bpr_enabled(int enabled)
 {
 	return liveview_set_correction_enabled(1, enabled);
+}
+
+void liveview_set_runtime_bpr_enabled(int enabled)
+{
+	/* Change the plan between frames, never in the middle of a shutter set. */
+	pthread_mutex_lock(&g_manual_calibration_lock);
+	if (bpr_runtime_is_enabled() != !!enabled) {
+		bpr_set_runtime_enabled(enabled);
+		__atomic_add_fetch(&g_weighted_history_generation, 1U, __ATOMIC_RELAXED);
+	}
+	pthread_mutex_unlock(&g_manual_calibration_lock);
 }
 
 int liveview_set_nuc_enabled(int enabled)

@@ -37,7 +37,7 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 | `percentile_linear` | `temporal_previous_percent` | `agc_histogram_p1_p99_temporal_previous_percent` | `frame` |
 | `percentile_linear` | `minimum_span_dn` | `agc_histogram_p1_p99_minimum_span_dn` | `frame` |
 | `bpr` | `enable` | `bpr_correction` | `immediate` |
-| `bpr` | `threshold` | `bpr_threshold` | `restart` |
+| `bpr` | `runtime_enable` | `runtime_bpr_enable` | `immediate` |
 | `nuc` | `enable` | `nuc_correction` | `immediate` |
 | `ffc` | `enable` | `ffc_correction` | `immediate` |
 | `ffc` | `startup_enable` | `ffc_startup_enable` | `next_start` |
@@ -49,6 +49,8 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 | `tdc` | `interval_sec` | `tdc_interval_sec` | `restart` |
 | `tdc` | `sensor_reference_temperature_c` | `tdc_sensor_reference_temperature_c` | `immediate` |
 | `tdc` | `lens_reference_temperature_c` | `tdc_lens_reference_temperature_c` | `immediate` |
+
+`LIST bpr settings` 中的 `bpr_correction` 描述含 `"scope":"static"` 時，`bpr enable` 控制 Static BPR，`bpr runtime_enable` 控制 Runtime BPR 偵測與補點。兩者獨立。只補動態點時使用 `SET bpr enable 0` 與 `SET bpr runtime_enable 1`。若尚無動態表，需等一次成功的 FFC 或 Shading。單獨切換 `ffc enable` 不清除動態表。
 
 Weighted Mapping 與 Percentile Linear 維持互斥。Percentile Linear 預設 P1／P99，可調整百分位，`temporal_previous_percent` 平滑的是映射上下限。
 

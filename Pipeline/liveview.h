@@ -17,7 +17,7 @@ static inline int liveview_fps_supported(long fps)
 
 void liveview_control_lock(void);
 void liveview_control_unlock(void);
-/* Call under the control lock after the upload is committed.
+/* Call under the control lock for a manual reload or a committed upload.
  * Returns 0 when loaded, 1 when stopped, or -1 on reload failure. */
 int liveview_reload_uploaded_table(int is_bpr);
 /* Remote RAW stages: -1 all (snapshot), 0 original, 1 corrected, 2 agc. */
@@ -86,6 +86,7 @@ int liveview_get_result(void);
 int liveview_get_shutter_fault(void);
 /* Returns 0 when applied, 1 when stopped (CFG only), -1 on failure. */
 int liveview_set_bpr_enabled(int enabled);
+void liveview_set_runtime_bpr_enabled(int enabled);
 int liveview_set_nuc_enabled(int enabled);
 /* FFC returns 2 while its first calibration is queued, 1 when stopped. */
 int liveview_set_ffc_enabled(int enabled);

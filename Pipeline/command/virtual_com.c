@@ -695,9 +695,10 @@ static int app_setting_json(char *out,size_t capacity,size_t *used,const VCOM_AP
     if (!d || app_config_get_text(s->key,value,sizeof(value))) return -1;
     if (app_append(out,capacity,used,
         "%s{\"key\":\"%s\",\"module\":\"%s\",\"parameter\":\"%s\",\"group\":\"%s\","
-        "\"value\":\"%s\",\"min\":%.1f,\"max\":%.1f,\"step\":%.1f,\"apply\":\"%s\",\"persistent\":true}",
+        "\"value\":\"%s\",\"min\":%.1f,\"max\":%.1f,\"step\":%.1f,\"apply\":\"%s\",\"persistent\":true%s}",
         *first ? "" : ",",s->key,s->module,s->parameter,d->group,value,
-        d->minimum,d->maximum,d->step,d->apply)) return -1;
+        d->minimum,d->maximum,d->step,d->apply,
+        !strcmp(s->key,"bpr_correction") ? ",\"scope\":\"static\"" : "")) return -1;
     *first=0;return 0;
 }
 static int app_runtime_json(char *out,size_t capacity,size_t *used,const char *module,int *first)

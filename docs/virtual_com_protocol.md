@@ -91,7 +91,7 @@ Snapshot 與 Recording 支援 `original`、`corrected`、`agc`。指定 `agc` �
 
 一般文字，例如 `hello`，維持 `[CDC Echo] hello` 測試用途。正式回覆、事件及 RAW 全部使用以下 binary frame，不能用純文字終端直接解碼 RAW。
 
-UART 提供 Bright/Dark BPR，以及 TDC 校正指引、重載和讀溫。
+UART 提供 BPR 靜態表重載，以及 TDC 校正指引、重載和讀溫。
 
 ## NUC 兩點校正
 
@@ -228,7 +228,7 @@ RAW_BEGIN metadata：
 
 RAW_BEGIN 的 `counts_per_dn` 表示每 DN 有幾格。實際經 NUC 處理的 corrected 和 ffc_input 檔名含 `_x8_`，值為 8。其餘階段為 1。封包 stage 維持原名，原始資料保存為 little-endian UINT16。
 
-韌體在 HELLO 回傳 `ffc_raw_capture:true` 時，Toolkit 的 Calibration 提供 **Run FFC + Save RAW**。533 將此次取樣保留在 RAM，重新打開快門後使用同一個 snapshot session 傳回四組 `ffc_original` 和 `ffc_input`。每組兩檔共用 `frame_index`（1～4）和擷取的 `timestamp_us`。Original 是依 BPR 開關補點後的 VCAP RAW，FFC 輸入則是經當下啟用的 TDC／NUC 後實際用來平均的 RAW。完成事件記錄 `saved`、`target` 和 `ffc_calibration_ok`。若四組取樣完整且快門重新打開，即使後段校正驗證失敗仍可取回 RAW。
+韌體在 HELLO 回傳 `ffc_raw_capture:true` 時，Toolkit 的 Calibration 提供 **Run FFC + Save RAW**。533 將此次取樣保留在 RAM，重新打開快門後使用同一個 snapshot session 傳回四組 `ffc_original` 和 `ffc_input`。每組兩檔共用 `frame_index`（1～4）和擷取的 `timestamp_us`。Original 是未補點的 VCAP RAW，FFC 輸入是經當下啟用的 TDC／NUC 後、尚未套用 FFC 的影像。啟用 `runtime_bpr_enable` 時，這四張 FFC 輸入同時用於 Runtime BPR 判定，不受上次動態補點干擾。靜態與動態座標於 Liveview 合併修補，下載的 `dpc_table.bin` 仍只含靜態座標。完成事件記錄 `saved`、`target` 和 `ffc_calibration_ok`。若四組取樣完整且快門重新打開，即使後段校正驗證失敗仍可取回 RAW。
 
 RAW_DATA 每包最多 16384 bytes。640×480 RAW 共 614400 bytes，38 包 DATA。533 可將 RAW_DATA 表頭與 payload 合成一次 CDC 寫入，合併長度需在 USB 封包邊界前結束。RAW_END payload 如下。
 
@@ -264,7 +264,7 @@ Histogram 與 Weighted enable 互斥；SET 後重新 LIST 取得連動的新值�
 | `startup_skip_frames` | Liveview | 0..2147483647 / 1 | restart |
 | `nuc_correction` | NUC | 0..1 / 1 | immediate |
 | `bpr_correction` | BPR | 0..1 / 1 | immediate |
-| `bpr_threshold` | BPR | 0..2147483647 / 1 | restart |
+| `runtime_bpr_enable` | BPR | 0..1 / 1 | immediate |
 | `shutter_interval_sec` | FFC | 0..2147483647 / 1 | immediate |
 | `shutter_close_wait_ms` | FFC | 1..2147483647 / 1 | immediate |
 | `ffc_correction` | FFC | 0..1 / 1 | immediate |
@@ -290,6 +290,12 @@ Histogram 與 Weighted enable 互斥；SET 後重新 LIST 取得連動的新值�
 | `agc_weighted_adaptive_gain_min` | Weighted | 0..255 / 0.1 Gray/DN | frame |
 | `agc_weighted_adaptive_gain_max` | Weighted | 0..255 / 0.1 Gray/DN | frame |
 | `agc_weighted_adaptive_gain_target_span` | Weighted | 1..255 / 1 Gray | frame |
+
+`LIST system settings` 與 `LIST bpr settings` 回傳的 `bpr_correction` 描述含 `"scope":"static"` 時，兩個 BPR 開關各自獨立。舊韌體沒有此標記時，`bpr_correction` 仍是補點總開關。
+
+- `SET bpr enable 0|1` 只切換 Static BPR 的靜態補點，保留已偵測的動態座標。
+- `SET bpr runtime_enable 0` 停止動態偵測與補點並立即清除動態表。由關切到 `1` 後，於下次成功的 FFC 或 FFC Shading 建立動態表。即使 Static BPR 關閉，仍會修補所有動態判定的座標。
+- 兩個開關都會保存至 CFG，切換時不會主動觸發快門。兩者都開時同一座標只補一次，兩者都關才停用全部補點。單獨關閉 FFC 補償會保留目前的動態表。
 
 ## 驗證邊界
 

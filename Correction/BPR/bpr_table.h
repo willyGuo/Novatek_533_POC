@@ -9,6 +9,12 @@ BPR_PLAN *bpr_prepare_table(const unsigned char *table);
 void bpr_publish_table(BPR_PLAN *plan);
 void bpr_discard_table(BPR_PLAN *plan);
 
+/* Packed sums of 4 or 32 pre-FFC frames. The pending mask excludes only
+ * enabled sources from FFC/Shading. Publish only after a successful cycle. */
+BPR_PLAN *bpr_prepare_runtime(const uint32_t *sum, unsigned frames);
+const unsigned char *bpr_plan_mask(const BPR_PLAN *plan);
+void bpr_publish_runtime(BPR_PLAN *plan);
+
 /* SIE stores ascending row markers and X positions as little-endian words. */
 static inline int bpr_dpc_table_valid(const unsigned char *table, size_t size)
 {

@@ -92,7 +92,7 @@ def main():
                         f'-DFFC_WORKER_SOURCE="{(tmp / "worker.inc").as_posix()}"',
                         f'-DFFC_CONTROL_SOURCE="{(tmp / "controls.inc").as_posix()}"',
                         str(ROOT / "tests/test_ffc_shading.c"), str(ROOT / "Config/config_file.c"),
-                        str(ROOT / "Pipeline/menu_input.c"),
+                        str(ROOT / "Pipeline/menu_input.c"), str(ROOT / "Correction/BPR/bpr_cpu.c"),
                         "-pthread", "-o", str(exe)],
                        check=True, env=env)
         subprocess.run([str(exe)], check=True, env=env, timeout=45)

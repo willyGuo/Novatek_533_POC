@@ -82,11 +82,14 @@ int main(void) {
     assert(cfg_store_pair(&c, "fps", "bad") == -1 && c.fps == 30);
     assert(cfg_store_pair(&c, "pseudo_color_mode", "3") == 0);
     assert(cfg_store_pair(&c, "pseudo_color_mode", "4") == -1);
+    assert(cfg_store_pair(&c,"runtime_bpr_enable","0")==0 && !c.runtime_bpr_enable);
+    assert(cfg_store_pair(&c,"runtime_bpr_enable","1")==0 && c.runtime_bpr_enable);
+    assert(cfg_store_pair(&c,"runtime_bpr_enable","2")==-1 && c.runtime_bpr_enable);
     const char *removed[] = {"output_mode", "cfg_boot_load", "clahe_enable", "dde_enable",
         "agc_fieldscale_enable", "agc_min_max_tone_curve_enable",
         "videoproc_af_enable", "videoproc_wdr_enable",
         "videoproc_defog_enable", "videoproc_3dnr_enable",
-        "runtime_bpr_enable", "runtime_bpr_threshold"};
+        "bpr_threshold", "runtime_bpr_threshold"};
     for (unsigned int i=0; i<sizeof(removed)/sizeof(removed[0]); i++)
         assert(cfg_store_pair(&c, removed[i], "1") == 1);
     puts("PASS: default CFG, Weighted decimals/ranges, AGC mutual exclusion, retired/fixed keys ignored");

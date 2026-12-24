@@ -49,7 +49,7 @@ typedef struct {
 	int sensor[ATTO_SENSOR_COUNT];
 	int nuc_correction;
 	int bpr_correction;
-	unsigned int bpr_threshold;
+	int runtime_bpr_enable;
 	int ffc_correction;
     int ffc_startup_enable;
     int ffc_shading_enable;
@@ -179,7 +179,7 @@ static void cfg_initialize_from_runtime(void)
 		liveview_get_startup_skip_frames();
 	g_app_config.nuc_correction = nuc_is_enabled();
 	g_app_config.bpr_correction = bpr_is_enabled();
-	g_app_config.bpr_threshold = bpr_get_threshold();
+	g_app_config.runtime_bpr_enable = bpr_runtime_is_enabled();
 	g_app_config.ffc_correction = ffc_is_enabled();
     g_app_config.ffc_startup_enable = ffc_is_startup_enabled();
     g_app_config.ffc_shading_enable = ffc_is_shading_enabled();
@@ -356,9 +356,10 @@ static int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char
 	} else if (strcmp(key, "bpr_correction") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0) return -1;
 		config->bpr_correction = int_value ? 1 : 0;
-	} else if (strcmp(key, "bpr_threshold") == 0) {
-		if (cfg_parse_long(value, &int_value) != 0 || int_value < 0) return -1;
-		config->bpr_threshold = (unsigned int)int_value;
+	} else if (strcmp(key, "runtime_bpr_enable") == 0) {
+		if (cfg_parse_long(value, &int_value) != 0 || (int_value != 0 && int_value != 1))
+			return -1;
+		config->runtime_bpr_enable = (int)int_value;
 	} else if (strcmp(key, "ffc_correction") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0) return -1;
 		config->ffc_correction = int_value ? 1 : 0;
@@ -434,7 +435,7 @@ static int cfg_apply_runtime(const APP_CONFIG_VALUES *config)
 
 	nuc_set_enabled(config->nuc_correction);
 
-	bpr_set_threshold(config->bpr_threshold);
+	bpr_set_runtime_enabled(config->runtime_bpr_enable);
 	if (bpr_set_enabled(config->bpr_correction) < 0) {
 		apply_result = -1;
 	}
@@ -467,6 +468,7 @@ static int app_config_load_impl(void)
 	cfg_initialize_from_runtime();
 	cfg_reset_sensor_overrides(&g_app_config);
 	loaded_config = g_app_config;
+	loaded_config.runtime_bpr_enable = 1; /* Older profiles used detection on every FFC. */
 
 	int copied = config_file_copy_if_missing(APP_CONFIG_LEGACY_PATH, APP_CONFIG_PATH);
 	if (copied < 0) {
@@ -487,6 +489,7 @@ static int app_config_load_impl(void)
 		/* A restart can still have the previous file's TDC switches in memory. */
 		g_app_config.tdc_sensor_enable = 0;
 		g_app_config.tdc_lens_enable = 0;
+		g_app_config.runtime_bpr_enable = 1;
 		if (app_config_save() != 0) {
 			return -1;
 		}
@@ -594,8 +597,8 @@ static int app_config_get_int_impl(const char *key, int *value)
 		*value = g_app_config.nuc_correction;
 	} else if (strcmp(key, "bpr_correction") == 0) {
 		*value = g_app_config.bpr_correction;
-	} else if (strcmp(key, "bpr_threshold") == 0) {
-		*value = (int)g_app_config.bpr_threshold;
+	} else if (strcmp(key, "runtime_bpr_enable") == 0) {
+		*value = g_app_config.runtime_bpr_enable;
 	} else if (strcmp(key, "ffc_correction") == 0) {
 		*value = g_app_config.ffc_correction;
 	} else if (strcmp(key, "ffc_startup_enable") == 0) {
@@ -686,9 +689,13 @@ static int app_config_update_text_impl(const char *key, const char *value_text)
     } else if (strcmp(key, "ffc_shading_enable") == 0) {
         ffc_set_shading_enabled(g_app_config.ffc_shading_enable);
         printf("FFC shading saved; next FFC output uses valid compatible table (FFC and NUC required)\n");
+    } else if (!strcmp(key, "runtime_bpr_enable")) {
+        liveview_set_runtime_bpr_enabled(g_app_config.runtime_bpr_enable);
+        printf("Runtime BPR saved: %s\n", g_app_config.runtime_bpr_enable ?
+            "on (detect and repair on next FFC)" : "off (dynamic points cleared)");
     } else if (strcmp(key, "bpr_correction") == 0 || strcmp(key, "nuc_correction") == 0) {
         int is_bpr = strcmp(key, "bpr_correction") == 0;
-        const char *name = is_bpr ? "BPR" : "NUC";
+        const char *name = is_bpr ? "Static BPR" : "NUC";
         ret = is_bpr ? liveview_set_bpr_enabled(g_app_config.bpr_correction) :
                        liveview_set_nuc_enabled(g_app_config.nuc_correction);
         if (ret < 0) {
@@ -754,8 +761,8 @@ static int app_config_show_file(void)
 	printf("1. %-31s = %d (%s)\n", "bpr_correction",
 	       view.bpr_correction,
 	       view.bpr_correction ? "on" : "off");
-	printf("2. %-31s = %u RAW8 DN\n", "bpr_threshold",
-	       view.bpr_threshold);
+	printf("2. %-31s = %d (%s)\n", "runtime_bpr_enable",
+	       view.runtime_bpr_enable, view.runtime_bpr_enable ? "on" : "off");
 
 	printf("\n[Shutter / FFC]\n");
 	printf("1. %-31s = %d (%s)\n", "ffc_correction",
@@ -933,27 +940,25 @@ static int app_config_bpr_menu_run(void)
         APP_CONFIG_VALUES view=cfg_snapshot();
 		printf("----------------------------------------\n");
 		printf("BPR setting\n");
-		printf("BPR on/off applies immediately; other settings require restart.\n");
-		printf("1. BPR on/off\n");
-		printf("2. Bright/Dark BPR threshold (RAW8 DN)\n");
+		printf("Switches apply immediately.\n");
+		printf("1. Static BPR on/off (repair from dpc_table.bin)\n");
+		printf("2. Runtime BPR on/off (detect on FFC, repair dynamic points)\n");
 		printf("0. Back\n");
 		printf("----------------------------------------\n");
-		printf("runtime: BPR=%s, threshold=%u RAW8 DN\n",
-		       bpr_is_enabled() ? "on" : "off", bpr_get_threshold());
-		printf("pending CFG: BPR=%s, threshold=%u RAW8 DN\n",
-		       view.bpr_correction ? "on" : "off", view.bpr_threshold);
+		printf("runtime: Static BPR=%s, Runtime BPR=%s\n",
+		       bpr_is_enabled() ? "on" : "off", bpr_runtime_is_enabled() ? "on" : "off");
+		printf("saved CFG: Static BPR=%s, Runtime BPR=%s\n",
+		       view.bpr_correction ? "on" : "off", view.runtime_bpr_enable ? "on" : "off");
 
 		option = menu_read_option();
 		switch (option) {
 		case 1:
-			ret = app_config_prompt_bool("BPR", "bpr_correction",
+			ret = app_config_prompt_bool("Static BPR", "bpr_correction",
 				view.bpr_correction);
 			break;
 		case 2:
-			ret = app_config_prompt_int("Bright/Dark BPR threshold",
-				"bpr_threshold",
-				(int)view.bpr_threshold,
-				0, 100, " RAW8 DN");
+			ret = app_config_prompt_bool("Runtime BPR", "runtime_bpr_enable",
+				view.runtime_bpr_enable);
 			break;
 		case 0:
 		case -1:
@@ -1421,7 +1426,7 @@ static int app_config_save_impl(void)
 	}
 	fprintf(fp, "nuc_correction=%d\n", g_app_config.nuc_correction);
 	fprintf(fp, "bpr_correction=%d\n", g_app_config.bpr_correction);
-	fprintf(fp, "bpr_threshold=%u\n", g_app_config.bpr_threshold);
+	fprintf(fp, "runtime_bpr_enable=%d\n", g_app_config.runtime_bpr_enable);
 	fprintf(fp, "ffc_correction=%d\n", g_app_config.ffc_correction);
     fprintf(fp, "ffc_startup_enable=%d\n", g_app_config.ffc_startup_enable);
     fprintf(fp, "ffc_shading_enable=%d\n", g_app_config.ffc_shading_enable);
@@ -1592,7 +1597,7 @@ static const APP_CONFIG_SETTING config_settings[] = {
     {"startup_skip_frames","Liveview","restart",0,2147483647,1},
     {"nuc_correction","NUC","immediate",0,1,1},
     {"bpr_correction","BPR","immediate",0,1,1},
-    {"bpr_threshold","BPR","restart",0,2147483647,1},
+    {"runtime_bpr_enable","BPR","immediate",0,1,1},
     {"shutter_interval_sec","FFC","immediate",0,2147483647,1},
     {"shutter_close_wait_ms","FFC","immediate",1,2147483647,1},
     {"ffc_correction","FFC","immediate",0,1,1},
@@ -1671,7 +1676,8 @@ static int cfg_validate_upload(const char *path)
 			fclose(fp);
 			return APP_CONFIG_INVALID_SENSOR;
 		}
-		if (!strncmp(key, "agc_weighted_adaptive_gain_", sizeof("agc_weighted_adaptive_gain_") - 1) &&
+		if ((!strcmp(key, "runtime_bpr_enable") ||
+		     !strncmp(key, "agc_weighted_adaptive_gain_", sizeof("agc_weighted_adaptive_gain_") - 1)) &&
 		    cfg_store_pair(&candidate, key, value) < 0) {
 			fclose(fp);
 			return -1;

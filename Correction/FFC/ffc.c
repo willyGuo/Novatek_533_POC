@@ -378,11 +378,11 @@ FFC_FRAME_STATE ffc_set_shading_input_mode(int nuc_enabled, int tdc_enabled)
 }
 
 int ffc_shading_calibrate(const UINT16 *open_raw, const UINT16 *shutter_raw,
-    int tdc_enabled)
+    int tdc_enabled, const unsigned char *exclude)
 {
     INT16 *table = malloc(FFC_SHADING_PIXELS * sizeof(*table));
     if (!table) return -1;
-    if (!g_shading_base || ffc_shading_build(open_raw, shutter_raw, table, FFC_SHADING_PIXELS) != 0) {
+    if (!g_shading_base || ffc_shading_build(open_raw, shutter_raw, table, FFC_SHADING_PIXELS, exclude) != 0) {
         free(table);
         printf("FFC shading calibration failed; previous table retained\n");
         return -1;
@@ -550,7 +550,7 @@ int ffc_update_table_from_raw(UINTPTR raw_va,
 			      UINT32 active_x,
 			      UINT32 active_y,
 			      UINT32 active_w,
-			      UINT32 active_h)
+			      UINT32 active_h, const unsigned char *exclude)
 {
 	UINT16 *b_plus_tbl;
 	UINT16 *b_minus_tbl;
@@ -558,7 +558,7 @@ int ffc_update_table_from_raw(UINTPTR raw_va,
 	UINT32 raw_width;
 	UINT32 i, j;
 	UINT64 sum = 0;
-	UINT32 mean;
+	UINT32 valid = 0, mean;
 	UINT32 table_x, table_y;
 	UINT32 pixel;
 	INT32 offset;
@@ -584,11 +584,15 @@ int ffc_update_table_from_raw(UINTPTR raw_va,
 		row = (UINT16 *)(raw_va + lineoffset * (i + active_y));
 
 		for (j = 0; j < active_w; j++) {
+			UINT32 pos = i * active_w + j;
+			if (exclude && (exclude[pos >> 3] & (1U << (pos & 7)))) continue;
 			sum += row[active_x + j];
+			++valid;
 		}
 	}
 
-	mean = (UINT32)(sum / active_w / active_h);
+	if (!valid) return -1;
+	mean = (UINT32)(sum / valid);
 	printf("FFC dark frame mean=%u\n", mean);
 
 	pthread_mutex_lock(&g_shading_lock);

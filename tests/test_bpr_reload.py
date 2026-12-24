@@ -7,8 +7,76 @@ import tempfile
 
 from test_raw_capture_pipeline import PREFIX, ROOT, section
 
+# Exercise lane ordering and edge handling in the NEON branch on non-ARM hosts.
+NEON_HEADER = r"""
+typedef struct { uint32_t lane[4]; } uint32x4_t;
+static uint32x4_t vld1q_u32(const uint32_t *p) {
+    uint32x4_t v;
+    memcpy(v.lane,p,sizeof(v.lane));
+    return v;
+}
+static void vst1q_u32(uint32_t *p, uint32x4_t v) { memcpy(p,v.lane,sizeof(v.lane)); }
+#define LANES(fn,op) static uint32x4_t fn(uint32x4_t a, uint32x4_t b) { \
+    for (unsigned i=0;i<4;++i) { \
+        uint32_t x=a.lane[i], y=b.lane[i]; \
+        a.lane[i]=(op); \
+    } \
+    return a; \
+}
+LANES(vminq_u32,x<y ? x : y)
+LANES(vmaxq_u32,x>y ? x : y)
+LANES(vaddq_u32,x+y)
+LANES(vabdq_u32,x>y ? x-y : y-x)
+#undef LANES
+"""
+
+NEON_CHECK = r"""
+#include <assert.h>
+#include "Correction/BPR/bpr_cpu.c"
+#ifndef BPR_NEON
+#error Expected the NEON residual loop
+#endif
+int main(void)
+{
+    uint32_t rows[3][BPR_RAW_WIDTH], result[BPR_RAW_WIDTH+2], seed=1;
+    for (unsigned frames=4;frames<=32;frames*=8) {
+        const uint32_t max_sum=frames*65535U;
+        for (unsigned k=0;k<64;++k) {
+            for (unsigned y=0;y<3;++y)
+                for (unsigned x=0;x<BPR_RAW_WIDTH;++x) {
+                    seed=1664525U*seed+1013904223U;
+                    rows[y][x]=k%2 ? (seed>>31)*max_sum : seed%(max_sum+1);
+                }
+            const uint32_t *prev=rows[k%3==0 ? 2 : 0];
+            const uint32_t *next=rows[k%3==1 ? 0 : 2];
+            memset(result,0xff,sizeof(result));
+            shutter_residual_row(prev,rows[1],next,result+1);
+            assert(result[0]==UINT32_MAX && result[BPR_RAW_WIDTH+1]==UINT32_MAX);
+            for (unsigned x=0;x<BPR_RAW_WIDTH;++x)
+                assert(result[x+1]==shutter_residual(prev,rows[1],next,x));
+        }
+    }
+    puts("PASS: emulated NEON matches scalar BPR for 4/32 frames, ties, edges and tail");
+    return 0;
+}
+"""
+
 ISP = r"""
-#include "Correction/BPR/bpr.h"
+#include "Correction/BPR/bpr_table.h"
+#include "Pipeline/menu.h"
+static int locked, capture_busy, upload_busy;
+static struct { int running; } g_liveview;
+static unsigned g_correction_calibration_generation, g_weighted_history_generation;
+static pthread_mutex_t g_shutter_calibration_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_manual_calibration_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_liveview_lifecycle_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { pthread_mutex_t lock; } g_snapshot_writer = {PTHREAD_MUTEX_INITIALIZER};
+static struct { int bpr_capture; } g_raw_recording;
+static void liveview_control_lock(void) { assert(!locked); locked=1; }
+static void liveview_control_unlock(void) { assert(locked); locked=0; }
+static int liveview_remote_capture_busy(void) { assert(locked); return capture_busy; }
+int virtual_com_upload_busy(void) { assert(locked); return upload_busy; }
+static int nuc_reload_table(void) { assert(0); return -1; }
 #define IQT_ITEM_DPC_PARAM 37
 typedef struct {
     unsigned id;
@@ -58,6 +126,8 @@ typedef struct { int table_ready, has_b_plus; } FFC_FRAME_STATE;
 #define tdc_apply(in,out,...) simulate_stage(in,out,TDC,1)
 #define nuc_apply(in,out,...) simulate_stage(in,out,NUC,2)
 #define ffc_apply(in,out,...) simulate_stage(in,out,FFC,3)
+#define nuc_set_enabled(enable) ((void)(enable))
+/* Live BPR switches */
 static HD_RESULT simulate_stage(HD_VIDEO_FRAME *in, HD_VIDEO_FRAME *out, int bit, int index)
 {
     *out=*in;
@@ -110,7 +180,17 @@ static void check_live(VIDEO_LIVEVIEW *stream, int enabled, int pass, int table_
     int fixed=expected_repair && expected!=0;
     assert(maps==before_map+(expected_repair && !expected));
     assert(from_device==before_from+fixed && to_device==before_to+fixed);
-    if (fixed) assert(to_device_buffer==planes[expected]);
+    if (fixed) {
+        /* The static fixture spans rows 0..479. Runtime-only edits row 115. */
+        assert(to_device_buffer==planes[expected][bpr_is_enabled() ? 0 : 115]);
+        assert(to_device_size==(bpr_is_enabled() ? SNAPSHOT_FRAME_BYTES : 1280U));
+        RAW_CPU_READ read;
+        HD_VIDEO_FRAME frame={.dim={640,480},.loff={1280},
+            .blk=(UINTPTR)planes[expected],.phy_addr={(UINTPTR)planes[expected]}};
+        assert(raw_cpu_open(stream,&frame,&read,RAW_CPU_AFTER_BPR)==HD_OK);
+        assert(from_device==before_from+1 && read.data==planes[expected][0]);
+        assert(raw_cpu_read_close(stream,&read)==HD_OK);
+    }
     assert(!stream->raw_read_map_va && !fault_stops);
 }
 
@@ -128,9 +208,33 @@ static void test_live_bpr(VIDEO_LIVEVIEW *s)
     check_live(s,0,0,0,0,0,0);
     check_live(s,TDC|NUC|FFC,0,1,0,1,0);
     check_live(s,TDC|NUC|FFC,0,1,1,0,3); /* BPR calibration bypass */
-    assert(!bpr_set_enabled(0));
+    static uint32_t sums[480][640];
+    sums[115][180]=4000; /* Static coordinate independently found by the shutter. */
+    bpr_publish_runtime(bpr_prepare_runtime(&sums[0][0],4));
+    unsigned previous=g_weighted_history_generation;
+    g_raw_recording.bpr_capture=1;
+    assert(liveview_set_bpr_enabled(0)<0 && bpr_is_enabled());
+    g_raw_recording.bpr_capture=0;
+    assert(!liveview_set_bpr_enabled(0) && bpr_cpu_active());
+    assert(g_weighted_history_generation==previous+1);
     check_live(s,TDC|NUC|FFC,0,1,0,0,3);
-    assert(!bpr_set_enabled(1));
+    check_live(s,NUC,0,1,0,0,2);
+    check_live(s,0,0,0,0,0,0);
+    check_live(s,NUC|FFC,0,1,1,0,3); /* Calibration bypass, even in dynamic-only mode. */
+    sums[170][80]=4000;
+    bpr_publish_runtime(bpr_prepare_runtime(&sums[0][0],4));
+    HD_VIDEO_FRAME frame={.dim={640,480},.loff={1280},
+        .blk=(UINTPTR)planes[3],.phy_addr={(UINTPTR)planes[3]}};
+    int writes_before=to_device;
+    assert(liveview_apply_bpr(s,&frame)==HD_OK);
+    assert(to_device==writes_before+1 && to_device_buffer==planes[3][115]);
+    assert(to_device_size==(170-115+1)*1280U);
+    liveview_set_runtime_bpr_enabled(0);
+    assert(!bpr_cpu_active());
+    assert(liveview_apply_bpr(s,&frame)==HD_OK && to_device==writes_before+1);
+    check_live(s,TDC|NUC|FFC,0,1,0,0,3);
+    liveview_set_runtime_bpr_enabled(1);
+    assert(!bpr_cpu_active() && !liveview_set_bpr_enabled(1));
     expected_repair=1;
     int before_map=maps, before_to=to_device;
     fail_cache_direction=HD_COMMON_MEM_DMA_FROM_DEVICE;
@@ -147,6 +251,170 @@ static void test_live_bpr(VIDEO_LIVEVIEW *s)
     puts("PASS: live CPU BPR uses only the last plane, preserves Q3, handles bypass and stops on cache errors");
 }
 
+static void check_sources(int use_static, int use_runtime)
+{
+    assert(!!bpr_cpu_active()==(use_static || use_runtime));
+    memset(image,0,sizeof(image));
+    image[10][20]=10; image[10][21]=999; image[10][22]=20;
+    image[10][39]=80; image[10][40]=100; image[10][41]=800; image[10][42]=200;
+    image[9][40]=30; image[11][40]=50;
+    image[9][41]=50; image[11][41]=70;
+    BPR_DIRTY_ROWS rows=bpr_apply(&image[0][0],644);
+    assert(rows.count==(unsigned)(use_static || use_runtime));
+    if (rows.count) assert(rows.first==10);
+    /* x=21 overlaps. x=40 and x=41 are neighbours in different tables.
+     * Only the union needs to switch both source pairs to the vertical axis. */
+    assert(image[10][21]==(use_static || use_runtime ? 15 : 999));
+    assert(image[10][40]==(use_static ? (use_runtime ? 40 : 440) : 100));
+    assert(image[10][41]==(use_runtime ? (use_static ? 60 : 150) : 800));
+    /* Alternate between padded VCAP and a packed RAW copy, then change back. */
+    packed[10][20]=65534; packed[10][21]=0; packed[10][22]=65535;
+    assert(!bpr_apply(&packed[0][0],639).count && !bpr_apply(NULL,640).count);
+    assert(!bpr_apply(&packed[0][0],UINT32_MAX).count);
+    assert(bpr_apply(&packed[0][0],640).count==rows.count);
+    assert(packed[10][21]==(rows.count ? 65535 : 0));
+    image[10][21]=123;
+    assert(bpr_apply(&image[0][0],644).count==rows.count);
+    assert(image[10][21]==(rows.count ? 15 : 123));
+}
+
+static void test_independent_sources(void)
+{
+    static uint32_t sums[480][640];
+    static const uint16_t table2[BPR_DPC_TABLE_BYTES/2] = {0x800a,21,40,0xffff,0};
+    BPR_PLAN *base=bpr_prepare_table((const unsigned char *)table2);
+    assert(base);
+    bpr_publish_table(base);
+    sums[10][21]=sums[10][41]=4000;
+    for (int dynamic=0;dynamic<=1;++dynamic) {
+        bpr_set_runtime_enabled(dynamic);
+        for (int fixed=0;fixed<=1;++fixed) {
+            assert(!bpr_set_enabled(fixed));
+            BPR_PLAN *next=bpr_prepare_runtime(&sums[0][0],4);
+            assert(next);
+            const unsigned char *bits=bpr_plan_mask(next);
+            assert(!!bits==(fixed || dynamic));
+            if (bits) {
+                assert(bits[10*80+2]==(1U<<5));
+                assert(bits[10*80+5]==(fixed | (dynamic<<1)));
+            }
+            bpr_publish_runtime(next);
+            check_sources(fixed,dynamic);
+            assert(!bpr_set_enabled(!fixed));
+            check_sources(!fixed,dynamic); /* No new shutter. */
+        }
+    }
+    /* Detect only the overlapping point. 'added=0' must not erase it. */
+    sums[10][41]=0;
+    bpr_publish_runtime(bpr_prepare_runtime(&sums[0][0],32));
+    assert(!bpr_is_enabled() && bpr_cpu_active());
+    image[10][21]=999; image[10][40]=100; image[10][41]=800;
+    bpr_apply(&image[0][0],644);
+    assert(image[10][21]==15 && image[10][40]==100 && image[10][41]==800);
+    bpr_set_runtime_enabled(0);
+    check_sources(0,0);
+    bpr_set_runtime_enabled(1);
+    check_sources(0,0); /* No reuse until a new FFC. */
+    assert(!bpr_set_enabled(1));
+    check_sources(1,0);
+    bpr_clear_table();
+    puts("PASS: independent Static/Runtime BPR, overlapping points, exclusions and immediate source changes");
+}
+
+static void test_runtime_mask(void)
+{
+    static uint32_t sums[480][640];
+    static uint16_t one[BPR_DPC_TABLE_BYTES/2] = {0x800a,21,0xffff,0};
+    BPR_PLAN *base=bpr_prepare_table((const unsigned char *)one);
+    assert(base);
+    bpr_publish_table(base);
+    /* Alternating columns give a median residual of one DN. The threshold
+     * is 7.11648 DN. Preserve the quarter-DN difference between 7 and 7.25. */
+    for (unsigned y=0;y<480;++y)
+        for (unsigned x=0;x<640;++x) sums[y][x]=4000 + (x%2)*4;
+    sums[10][21]=6000; /* Also in the static table. */
+    sums[10][22]=6000; /* Must never be used to patch the static point. */
+    sums[40][20]=4004+28;
+    sums[40][40]=4004+29;
+    sums[0][0]=0;
+    sums[479][639]=4*65535;
+    BPR_PLAN *candidate=bpr_prepare_runtime(&sums[0][0],4);
+    const unsigned char *bits=bpr_plan_mask(candidate);
+    assert(bits);
+    for (unsigned i=0; i<480*640; ++i) {
+        unsigned x=i%640,y=i/640;
+        int expected=(y==10 && (x==21 || x==22)) || (y==40 && x==40) ||
+                     (y==0 && !x) || (y==479 && x==639);
+        assert(!!(bits[i/8] & (1U << (i%8))) == expected);
+    }
+    bpr_publish_runtime(candidate);
+    memset(image,0,sizeof(image));
+    image[10][20]=99;
+    image[10][21]=image[10][22]=65535;
+    image[9][21]=10; image[11][21]=20;
+    image[9][22]=30; image[11][22]=41;
+    bpr_apply(&image[0][0],644);
+    assert(image[10][21]==15 && image[10][22]==36);
+    /* Disabling must restore both the static coordinates and their original
+     * neighbours immediately, without waiting for another shutter. */
+    BPR_PLAN *pending=bpr_prepare_runtime(&sums[0][0],4);
+    assert(pending && bpr_runtime_is_enabled());
+    bpr_set_runtime_enabled(0);
+    assert(!bpr_runtime_is_enabled() && bpr_cpu_active());
+    memset(image,0,sizeof(image));
+    image[10][21]=65535; image[10][22]=60;
+    bpr_apply(&image[0][0],644);
+    assert(image[10][21]==30 && image[10][22]==60);
+    candidate=bpr_prepare_runtime(&sums[0][0],4);
+    bits=bpr_plan_mask(candidate);
+    assert(bits && bits[10*80+2]==(1U<<5) && bits[0]==0);
+    bpr_publish_runtime(candidate);
+    bpr_set_runtime_enabled(1);
+    bpr_publish_runtime(pending); /* Even an off/on cycle invalidates the old plan. */
+    image[10][21]=65535;
+    bpr_apply(&image[0][0],644);
+    assert(image[10][21]==30 && image[10][22]==60);
+    bpr_publish_runtime(bpr_prepare_runtime(&sums[0][0],4));
+    bpr_set_runtime_enabled(1); /* Repeating On preserves the live mask. */
+    bpr_apply(&image[0][0],644);
+    assert(!image[10][21] && !image[10][22]);
+    /* Flat field clears the entire dynamic set. Static remains even when
+     * the shutter no longer shows any DC difference at its coordinates. */
+    memset(sums,0,sizeof(sums));
+    candidate=bpr_prepare_runtime(&sums[0][0],4);
+    assert(candidate);
+    bpr_publish_runtime(candidate);
+    memset(image,0,sizeof(image));
+    image[10][21]=65535; image[10][22]=60;
+    bpr_apply(&image[0][0],644);
+    assert(image[10][21]==30 && image[10][22]==60);
+    sums[1][1]=32U*65535;
+    candidate=bpr_prepare_runtime(&sums[0][0],32);
+    assert(candidate);
+    bpr_clear_table();
+    bpr_publish_runtime(candidate);
+    assert(!bpr_cpu_active()); /* New static plan takes priority over stale detection. */
+    bpr_publish_runtime(bpr_prepare_runtime(&sums[0][0],32));
+    assert(bpr_cpu_active());
+    assert(!bpr_set_enabled(0) && bpr_cpu_active()); /* Dynamic only, no static file. */
+    assert(!bpr_set_enabled(1) && bpr_cpu_active());
+    bpr_set_runtime_enabled(0);
+    assert(bpr_is_enabled() && !bpr_cpu_active());
+    bpr_set_runtime_enabled(1);
+    assert(!bpr_cpu_active());
+    /* Unreasonable detection: reject the entire transient set. */
+    memset(sums,0,sizeof(sums));
+    for (int y=0;y<320;y+=4) for (int x=0;x<320;x+=4) sums[y][x]=500;
+    candidate=bpr_prepare_runtime(&sums[0][0],4);
+    assert(candidate && !bpr_plan_mask(candidate));
+    bpr_publish_runtime(candidate);
+    assert(!bpr_cpu_active());
+    assert(!bpr_prepare_runtime(NULL,4) && !bpr_prepare_runtime(&sums[0][0],0));
+    assert(!bpr_load_table() && !bpr_cpu_active()); /* Empty DPC file left untouched. */
+    bpr_clear_table();
+    puts("PASS: runtime median, reflect, fractional threshold, static union, expiration and stale plan rejection");
+}
+
 int main(void)
 {
     assert(!bpr_disable_isp() && !writes);
@@ -159,7 +427,18 @@ int main(void)
     save(table,sizeof(table)); assert(bpr_load_table()<0);
     save(table,12); assert(bpr_load_table()<0);
     save(table,BPR_DPC_TABLE_BYTES);
-    assert(!bpr_load_table() && bpr_cpu_active());
+    /* UART reload must not compete with capture or table upload. */
+    assert(bpr_menu_run()<0 && !locked && !bpr_cpu_active());
+    g_liveview.running=1; capture_busy=1;
+    assert(bpr_menu_run()<0 && !locked && !bpr_cpu_active());
+    capture_busy=0; upload_busy=1;
+    assert(bpr_menu_run()<0 && !locked && !bpr_cpu_active());
+    upload_busy=0;
+    assert(!bpr_menu_run() && !locked && bpr_cpu_active());
+    assert(g_correction_calibration_generation==1 && g_weighted_history_generation==1);
+    save(table,12);
+    assert(bpr_menu_run()<0 && !locked && bpr_cpu_active());
+    assert(g_correction_calibration_generation==1 && g_weighted_history_generation==1);
     assert(!bpr_set_enabled(0) && !bpr_cpu_active());
     assert(!bpr_set_enabled(1) && bpr_cpu_active());
     for (unsigned i=0;i<3;i++) {
@@ -192,9 +471,14 @@ int main(void)
     for (unsigned y=0;y<480;y++)
         for (unsigned x=640;x<644;x++) assert(image[y][x]==0xaaaa);
     expected_map_type=HD_COMMON_MEM_MEM_TYPE_CACHE;
+    RAW_CPU_READ read;
+    /* The noncached VCAP patch does not replace the cached AGC synchronization. */
+    assert(raw_cpu_open(&stream,&frame,&read,RAW_CPU_AFTER_BPR)==HD_OK);
+    assert(from_device==1 && read.temporary && read.data[115*644+180]==1002);
+    assert(raw_cpu_read_close(&stream,&read)==HD_OK);
     assert(!copy_active_raw_frame(&stream,&frame,(unsigned char*)packed,sizeof(packed),0));
     expected_map_type=HD_COMMON_MEM_MEM_TYPE_NONCACHE;
-    assert(packed[115][180]==1002 && from_device==1);
+    assert(packed[115][180]==1002 && from_device==2);
     frame.loff[0]=100;
     assert(liveview_apply_bpr(&stream,&frame)!=HD_OK);
     frame.loff[0]=644;
@@ -227,6 +511,8 @@ int main(void)
     assert(!bpr_load_table() && !bpr_cpu_active());
     bpr_clear_table();
     assert(!isp && writes==initial_writes);
+    test_independent_sources();
+    test_runtime_mask();
     puts("PASS: CPU DPC, ISP bypass, bounds, reload, padded RAW, isolated and clustered points");
     return 0;
 }
@@ -251,27 +537,42 @@ def main():
             < preview.index("nuc_apply(") < preview.index("ffc_apply(")
             < preview.index("liveview_apply_bpr(") < preview.index("snapshot_final_frame = current_frame;")
             < preview.index("liveview_prepare_agc_lut("))
+    assert "liveview_prepare_agc_lut(p_stream0, current_frame, bpr_active," in preview
     corrections = section(preview, "const int bpr_active =", "AGC_MODE agc_mode = agc_mode_get();")
-    ffc = live[live.index("/* Caller holds correction lock so both sets"):]
-    assert ffc.index("liveview_apply_bpr(") < ffc.index("tdc_apply(") < ffc.index("nuc_apply(")
+    switches = section(live, "static int liveview_set_correction_enabled(", "int liveview_set_nuc_enabled(")
+    ffc = section(live, "static UINT32 *liveview_collect_ffc_sum(", "static int liveview_drain_shutter_queue(")
+    assert "liveview_apply_bpr(" not in ffc
+    assert ffc.index("tdc_apply(") < ffc.index("nuc_apply(") < ffc.index("raw_cpu_read_open(")
     prefix = PREFIX[:PREFIX.index("static int to_device, fault_stops;")]
     prefix += "static int to_device, expected_map_type; static void *to_device_buffer;\n"
     prefix += section(PREFIX,"static UINTPTR hd_common_mem_blk2pa(", "static void liveview_request_fault_stop(")
     prefix += section(PREFIX,"static int hd_common_mem_munmap(", "static UINT64 liveview_get_time_ms(")
     prefix = prefix.replace("RAW_SIZE_W 7U", "RAW_SIZE_W 640U").replace("RAW_SIZE_H 5U", "RAW_SIZE_H 480U")
     prefix = prefix.replace("(void)type;", "assert(type==expected_map_type);")
-    driver = section(source, "int bpr_disable_isp(", "static int dpc_make_output_dir(")
+    driver = source[source.index("_Static_assert("):]
+    driver += section(live, "int liveview_is_running(void)\n{", "int liveview_tdc_can_load_tables(")
+    menu = (ROOT / "Pipeline/menu.c").read_text(encoding="utf-8")
+    driver += section(menu, "static int bpr_menu_run(", "static int sensor_read_line(")
     mapping = section(live, "typedef struct {\n\tconst uint16_t *data;", "static int snapshot_get_next_id(")
     with tempfile.TemporaryDirectory(prefix="bpr_reload_") as directory:
         tmp = Path(directory)
         unit = tmp / "reload.c"
         unit.write_text(prefix + ISP + driver + mapping +
-                        MAIN.replace("/* Live correction code */", corrections), encoding="utf-8")
+                        MAIN.replace("/* Live correction code */", corrections)
+                            .replace("/* Live BPR switches */", switches), encoding="utf-8")
         exe = tmp / ("reload.exe" if os.name == "nt" else "reload")
         subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
                         '-DBPR_DPC_PATH="table.bin"', "-I", str(ROOT), str(unit), str(ROOT/"Correction/BPR/bpr_cpu.c"),
-                        "-o", str(exe)], env=env, check=True)
-        subprocess.run([str(exe)], cwd=tmp, env=env, check=True, timeout=10)
+                        str(ROOT/"Pipeline/menu_input.c"), "-o", str(exe)], env=env, check=True)
+        subprocess.run([str(exe)], input=b"1\n0\n" * 5, cwd=tmp, env=env, check=True, timeout=10)
+        (tmp / "arm_neon.h").write_text(NEON_HEADER, encoding="utf-8")
+        neon = tmp / "neon.c"
+        neon_exe = tmp / ("neon.exe" if os.name == "nt" else "neon")
+        neon.write_text(NEON_CHECK, encoding="utf-8")
+        subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                        "-D__ARM_NEON=1", "-I", str(tmp), "-I", str(ROOT), str(neon),
+                        "-o", str(neon_exe)], env=env, check=True)
+        subprocess.run([str(neon_exe)], cwd=tmp, env=env, check=True, timeout=10)
 
 
 if __name__ == "__main__":

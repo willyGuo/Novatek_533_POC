@@ -27,7 +27,8 @@ int ffc_is_shading_enabled(void);
 int ffc_shading_is_active(void);
 /* Update shading and snapshot the table without publishing an upstream change. */
 FFC_FRAME_STATE ffc_set_shading_input_mode(int nuc_enabled, int tdc_enabled);
-int ffc_shading_calibrate(const UINT16 *open_raw, const UINT16 *shutter_raw, int tdc_enabled);
+/* Optional exclusion masks are row-major, packed LSB first over the active area. */
+int ffc_shading_calibrate(const UINT16 *open_raw, const UINT16 *shutter_raw, int tdc_enabled, const unsigned char *exclude);
 void ffc_bind_test_callback(FFC_TEST_CB run_test);
 void ffc_bind_runtime(UINTPTR b_plus_va, UINTPTR b_minus_va, UINT32 table_size);
 int ffc_init_table(void);
@@ -36,7 +37,7 @@ int ffc_update_table_from_raw(UINTPTR raw_va,
 			      UINT32 active_x,
 			      UINT32 active_y,
 			      UINT32 active_w,
-			      UINT32 active_h);
+			      UINT32 active_h, const unsigned char *exclude);
 void ffc_set_enabled(int enable);
 int ffc_is_enabled(void);
 void ffc_set_shutter_interval_sec(UINT32 interval_sec);

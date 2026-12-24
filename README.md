@@ -26,8 +26,8 @@ Tiffany_thermal/
 ├─ Config/
 │  └─ app_config.c               tiffany_thermal.cfg 讀寫
 ├─ Correction/
-│  ├─ BPR/bpr.c                  DPC 表校正與硬體 DPC 停用
-│  ├─ BPR/bpr_cpu.c              壞點表載入與 CPU 補點
+│  ├─ BPR/bpr.c                  停用並確認硬體 DPC
+│  ├─ BPR/bpr_cpu.c              靜態表載入、動態壞點偵測與 CPU 補點
 │  ├─ NUC/nuc.c                  NUC K/B table 校正、載入與套用
 │  └─ FFC/ffc.c                  shutter offset table 產生與套用
 ├─ Enhancement/
@@ -48,7 +48,7 @@ make clean
 make
 ```
 
-`Correction/BPR/bpr.c` 只提供 BPR 功能，ISP lifecycle 由 `Pipeline/liveview.c` 統一管理。
+`Pipeline/liveview.c` 管理 ISP 啟停，並呼叫 `Correction/BPR/bpr.c` 停用硬體 DPC。
 
 目前 Windows checkout 沒有 SDK `make` 環境，最終編譯與上板測試需在 Novatek SDK Linux 環境執行。
 
@@ -140,7 +140,7 @@ Thermal menu
 q. Quit
 ```
 
-在任一選單的 `>>` 提示直接按 Enter，不會返回上一層或結束程式；使用 `fgets()` 的選單會重畫目前選單，BPR 選單則維持等待輸入。輸入非法字串時會顯示 `Invalid option` 並留在原選單；子選單明確輸入 `0` 或 `q` 才返回上一層，最外層輸入 `q` 才結束程式。
+在選單的 `>>` 提示按 Enter 會重畫目前選單。輸入非法字串時會顯示 `Invalid option` 並留在原選單。輸入 `0` 或 `q` 返回上一層，最外層輸入 `q` 結束程式。
 
 各設定選單會更新 `/mnt/userdata/tiffany_thermal.cfg`，並在存檔後顯示各項設定的套用時機。
 
@@ -243,7 +243,7 @@ CFG Setting
 所有手動調整的持久化參數都集中在這裡。目前應用 CFG 路徑為 `/mnt/userdata/tiffany_thermal.cfg`。各項設定依選單提示即時套用或在 Liveview Restart 後生效。舊版 CFG 中未識別的欄位會略過，下次儲存時只寫入目前支援的項目。所有 on/off 項目都會再要求明確輸入 `0: off` 或 `1: on`，不會直接反轉目前設定。
 
 - `Liveview setting` 提供輸出幀率（30 或 60 FPS）與 startup skip frames。
-- `BPR setting` 提供 BPR 開關與 Bright/Dark 校正門檻。
+- `BPR setting` 可分別開關 Static BPR 與 Runtime BPR。
 - `Shutter / FFC setting` 提供 FFC 開關、週期性 FFC 間隔與關快門等待時間。
 - `NUC setting`：固定兩點 NUC enable；開關會立即套用。
 - `TDC setting` 提供 Sensor 和 Lens 各自的補償開關與參考溫度，以及共用的更新間隔。
@@ -278,7 +278,7 @@ sensor_tint=off
 sensor_cint=off
 nuc_correction=1
 bpr_correction=1
-bpr_threshold=15
+runtime_bpr_enable=1
 ffc_correction=1
 ffc_startup_enable=1
 shutter_interval_sec=60
@@ -302,12 +302,12 @@ agc_histogram_p1_p99_enable=0
 | `sensor_tint` | `off` 或 `0x000A–0x05D6`（兩種輸出幀率相同）。超過 `0x0273` 可能降低實際幀率 |
 | `sensor_cint` | `off` 或 `0x0000–0x0005`，對應 1–6 pF |
 | `nuc_correction` | NUC runtime on/off |
-| `bpr_correction` | CPU BPR 即時開關 |
-| `bpr_threshold` | BPR calibration threshold，單位為 RAW8 DN，預設 `15` |
+| `bpr_correction` | Static BPR 控制靜態表補點，預設 `1`，即時套用 |
+| `runtime_bpr_enable` | Runtime BPR 控制動態偵測與補點，預設 `1`，即時套用 |
 | `ffc_correction` | 是否套用 FFC 補償，預設為 `1` |
 | `ffc_startup_enable` | 啟動略幀結束後是否先校正一次，預設為 `1`。修改後於下次 Liveview Start／Restart 生效 |
 | `shutter_interval_sec` | 週期性 FFC 間隔，單位為秒，預設 `60`。設為 `0` 可關閉週期性 FFC |
-| `shutter_close_wait_ms` | 快門關閉後開始 FFC 前的等待時間，預設 `200` ms |
+| `shutter_close_wait_ms` | 快門關閉後與重開後的穩定時間，預設各 `200` ms。重開後計算所花的時間計入等待 |
 | `tdc_sensor_enable` | Sensor 補償開關，預設 `0`，存檔後於背景更新 |
 | `tdc_lens_enable` | Lens 補償開關，預設 `0`，存檔後於背景更新 |
 | `tdc_interval_sec` | TDC 更新間隔 |
@@ -318,7 +318,7 @@ agc_histogram_p1_p99_enable=0
 
 ## BPR／DPC
 
-UART 校正與 Toolkit 均沿用 Novatek 格式的 16,384 byte 壞點表。Liveview 使用 CPU 補點。
+靜態壞點表由 Toolkit 的 **Calibrate BPR** 或 **Calibrate NUC + BPR** 產生並上傳，沿用 Novatek 格式的 16,384 byte 壞點表。Liveview 使用 CPU 補點。
 
 固定路徑：
 
@@ -327,37 +327,51 @@ ISP cfg : /mnt/userdata/isp_atto640_0.cfg
 DPC bin : /mnt/userdata/thermal_op/dpc_table.bin
 ```
 
-啟動 Liveview 時，APP 重載 ISP CFG 後關閉硬體 DPC，並於 VideoCapture 和 VideoProc 啟動後再次檢查 IQ 開關。停用失敗時停止啟動，以免重複補點。建議 ISP CFG 的 `[DPC]` 使用 `enable=0`，由 Application CFG 的 `bpr_correction` 控制 CPU 補點。
+啟動 Liveview 時，APP 重載 ISP CFG 後關閉硬體 DPC，並於 VideoCapture 和 VideoProc 啟動後再次檢查 IQ 開關。停用失敗時停止啟動，以免重複補點。建議 ISP CFG 的 `[DPC]` 使用 `enable=0`，由 Application CFG 的 `bpr_correction` 與 `runtime_bpr_enable` 分別控制兩種 CPU 補點。
 
-載表時先排除所有列在表內的壞點。每個壞點優先選左右兩個有效像素，其次選上下或對角。邊界與密集壞點找不到對稱像素時，依曼哈頓距離選最近兩個有效像素。每幀只更新表內座標，取兩個值的平均並四捨五入。缺表、啟動載表失敗、空表或開關關閉時略過補點。
+韌體分別為靜態表、動態表與兩表聯集選擇補值來源。每組都排除該組內的壞點，優先選左右兩個有效像素，其次選上下或對角。邊界與密集壞點找不到對稱像素時，依曼哈頓距離選最近兩個有效像素。每幀只更新啟用的座標，取兩個值的平均並四捨五入。沒有有效座標時略過補點。啟動時缺表或靜態表為空，仍可透過 FFC 建立動態壞點表。
 
 Liveview 在 TDC、NUC、FFC 與 Shading 完成後，使用已校正的鄰點補值，再交給 AGC 或顯示縮放。NUC 啟用時直接使用 1/8 DN 的數值取平均。FFC 關閉、尚未建表或直接沿用輸入時，BPR 仍在最後一個有效輸出上執行。若所有校正都沿用 VCAP，CPU 以非快取映射直接修補該影格。一般預覽無須為 BPR 另複製整幀。
 
-一般 Original 與 TDC 校正擷取在輸出副本上依開關補點，避免改動即時校正的輸入。若 VCAP 已直接補點，匯出 Original 時不再重複修補。NUC 和 BPR 校正擷取都保留未補點的 VCAP。FFC 與 Shading 建表維持先補點、再套用 TDC／NUC 並平均的取樣流程。
+建表時先算好每個壞點和兩個補值來源相對於影像起點的位置。即使每幀換用不同的緩衝區，只要每列長度相同就能沿用這些位置。切換到每列有額外填充的影像時，會依新的列長重新換算。
+
+在 TDC、NUC 或 FFC 的固定輸出緩衝區上，BPR 先同步整幀，再從首個壞點所在列到最後一個壞點所在列一次寫回。若首尾兩列都有壞點，寫回範圍仍為整幀。AGC 接著讀取同一幀時可省下一次整幀同步。下一幀或重新映射 VCAP 時仍會同步。
+
+一般 Original 與 TDC 校正擷取在輸出副本上依開關補點，避免改動即時校正的輸入。若 VCAP 已直接補點，匯出 Original 時不再重複修補。NUC 和 BPR 校正擷取都保留未補點的 VCAP。FFC 與 Shading 也從未補點的 VCAP 取樣，經當下啟用的 TDC／NUC 後累加，避免上次補點遮住本次要偵測的異常。
+
+### Static BPR 與 Runtime BPR
+
+在 Toolkit 的 **Serial Terminal → Device Settings → BPR** 選擇 **Static BPR** 或 **Runtime BPR**，設定 **On** 或 **Off** 後按 **Write** 保存至裝置 CFG。切換不會觸發 FFC，也不必重啟 Liveview。
+
+| Static BPR | Runtime BPR | 成功執行 FFC 或 Shading 時 | 即時影像補點 |
+|---|---|---|---|
+| 開 | 開 | 更新動態表 | 兩表聯集，重疊只補一次 |
+| 開 | 關 | 不偵測 | 只補靜態壞點 |
+| 關 | 開 | 更新動態表 | 只補動態壞點，包含本次也偵測到的靜態座標 |
+| 關 | 關 | 不偵測 | 不補點 |
+
+- `bpr_correction` 只切換靜態表，保留動態表。舊 CFG 缺少 `runtime_bpr_enable` 時預設為 `1`。升級後如欲完全停用補點，兩個開關都要設為 `0`。
+- 開啟 Runtime BPR 後，下一次成功的 FFC 或 FFC Shading 才建立動態表。單獨關閉 FFC 補償會停止週期校正，保留現有的動態補點。手動校正成功時仍可更新動態表。
+- `runtime_bpr_enable=0` 會立即清除動態表並停止偵測。若 `bpr_correction=1`，仍依靜態表補點。重新開啟後不會沿用舊的動態表。
+
+啟動、週期、手動和上游更新觸發的 FFC 採用 4 張關快門影像。FFC Shading 採用 32 張關快門影像。啟用偵測時，用同一組樣本重建動態遮罩，不另外關快門。判定在 FFC 前的數值域進行，NUC 開啟時為 1/8 DN，關閉時為原始 DN。
+
+1. 以累加值保留平均圖的小數精度。對每個像素取 3×3 視窗中排除中心的 8 點中位數，邊界採鏡射。中位數為排序後第 4、5 個值的平均。
+2. 計算各點的 `D = abs(中心值 − 鄰域中位數)`。當 `D > 4.8 × 1.4826 × median(D)` 時列入動態遮罩。這裡的 `median(D)` 取全圖差異的中位數。
+3. 依兩個開關選出當次有效遮罩。FFC 和 Shading 的全圖平均會排除有效遮罩內的壞點，Shading 在遮罩位置填 0。若一次新增超過 4,095 個非靜態點，該次捨棄整組動態偵測結果並記錄警告，僅在 Static BPR 開啟時使用靜態表。
+4. 只在 FFC 成功並清空佇列後換用新清單。恢復正常的動態點會移除，靜態表不變。靜態表重載後舊動態清單失效。動態點只存 RAM，不寫回 `dpc_table.bin`。
+
+編譯時啟用 ARM NEON 的版本會一次計算 4 個中心點的鄰域中位數與差值。每列左右邊界、尾端不足 4 點的部分，以及未啟用 NEON 的版本，皆逐點計算。兩條路徑使用相同的整數精度與判定門檻。
+
+UART 的 `Runtime BPR` 會列出差異中位數、門檻、靜態點數 `static`、偵測點數 `detected`、扣除重疊後新增的點數 `added`、兩表聯集點數 `total` 與依開關選出的補點數 `active`。`FFC after reopen` 的 `processing` 是重開快門後的處理耗時，`settle` 是設定的穩定等待時間。只有 `result=0` 的校正才會套用成功建出的清單。
 
 驗證即時補點時，請比較 Snapshot 的 **Corrected**。在已知壞點座標檢查輸出值是否等於該點兩個有效鄰點的平均值四捨五入。以同一張 RAW 和同一組校正表比對開關 BPR 的結果時，表外像素應保持不變。
 
-BPR 選單：
+### UART 操作
 
-```text
-BPR menu
-1. Bright/Dark BPR calibration
-2. Reload BPR table
-3. BPR debug on/off
-0. Back
-```
+在 `CFG Setting → 2. BPR setting` 中，`1. Static BPR on/off` 控制靜態補點，`2. Runtime BPR on/off` 控制動態偵測與補點。
 
-功能說明：
-
-- `Bright/Dark BPR calibration`：依序取得 bright 與 dark calibration RAW，產生並保存 `dpc_table.bin`。
-- `Reload BPR table` 重新讀取壞點表，檢查檔案長度、座標範圍、排序和結尾。驗證成功後替換 CPU 補點座標，失敗則保留目前的表。
-- `BPR debug on/off`：控制 DPC library log 與 `/mnt/userdata/` RAW dump。
-
-BPR 開關與 Bright/Dark 校正門檻位於 `CFG Setting -> BPR setting`。
-
-手動 `Bright/Dark BPR calibration` 會先等正在執行的 FFC 完成，再暫停週期性 FFC。校正結束後會按 `shutter_interval_sec` 重新計時。
-
-ATTO640 使用 RAW16 容器存放 12 位元資料。UART 校正會取 bit 11..4 轉成 RAW8 供校正函式庫使用，Liveview 補點保留 RAW16 格式。
+在主選單選擇 `3. BPR → 1. Reload BPR table` 可重新載入 `dpc_table.bin`。Liveview 停止、正在擷取或上傳時，韌體會拒絕重載。檔案長度、座標範圍、排序與結尾驗證成功後，韌體會替換靜態表並清除舊動態表。驗證失敗則保留目前的補點表。
 
 ## NUC
 
@@ -462,9 +476,11 @@ FFC status
 
 RAW worker 管理下次週期校正時間，取得快門鎖後會再次確認排程。等待傳輸或 VideoProc 完成期間若將 `shutter_interval_sec` 改成 `0`，會取消尚未執行的週期校正。改成其他正值則重新計時。啟動校正、手動校正與上游校正表變更所需的更新各自保留。
 
-一般 FFC 直接依行距讀取 4 張 RAW 並累加，平均值捨去小數。Shading 的兩組 32 張平均採四捨五入。只有要求保存 FFC RAW 時才另存每張 Original 與 FFC 輸入。重複設定相同的 Shading 開關會沿用目前補償表，已排定的新表更新仍會執行。
+一般 FFC 關快門後等待 `shutter_close_wait_ms`，以非阻塞方式清空 VCAP 佇列，直接擷取 4 張新影像。最後一張累加並釋放後立即送出開快門指令，利用重開後的穩定時間計算平均圖、Runtime BPR 與 FFC 表。計算較快時只等待剩餘時間，較慢時直接清空佇列。兩次清空後都不額外丟棄新影像。
 
-`ffc_shading_enable=0` 為預設。先完成固定兩點 NUC 並開啟 NUC，再將均勻黑體填滿畫面，執行 FFC 選單第 2 項。RAW worker 取得 32 張黑體影像及 32 張快門關閉影像，各自平均後建立補償表。兩組都取自 **TDC／NUC 後、FFC／AGC 前**；期間固定上游校正表。快門每次切換後先清除佇列，再丟棄四張新 frame。完成時會先成功開啟快門，才保存新表；失敗保留原補償表並嘗試恢復開啟快門。
+一般 FFC 直接依行距讀取 4 張 RAW 並累加，建表用的平均值捨去小數。Shading 的兩組 32 張平均採四捨五入。只有要求保存 FFC RAW 時才另存每張 Original 與 FFC 輸入。重複設定相同的 Shading 開關會沿用目前補償表，已排定的新表更新仍會執行。
+
+`ffc_shading_enable=0` 為預設。先完成固定兩點 NUC 並開啟 NUC，再將均勻黑體填滿畫面，執行 FFC 選單第 2 項。RAW worker 取得 32 張黑體影像及 32 張快門關閉影像，各自平均後建立補償表。兩組都取自 **TDC／NUC 後、FFC／AGC 前**；期間固定上游校正表。快門每次切換後都只清空已排隊的影像。完成時會先成功開啟快門，才保存新表；失敗保留原補償表並嘗試恢復開啟快門。
 
 ```text
 C(x,y) = [Open(x,y) - mean(Open)] - [Shutter(x,y) - mean(Shutter)]
@@ -481,7 +497,7 @@ output = clip_UINT16(input - B_combined)
 
 Correction 需要 FFC、NUC 開啟，且 TDC 開關與校正時一致；不符合時暫停 shading。CFG 開關保存後於下一個 FFC frame 生效，未保存的新值不會套用。
 
-一般 FFC 仍平均四張；校正平均改用 UINT32 累加，保留校正後 UINT16 範圍。新增的常駐 base 與 correction 各約 600 KiB；32＋32 校正額外使用約 3 MiB 暫存，結束即釋放。一般 FFC base 只在 RAM 更新，僅 shading correction 保存成檔案。
+一般 FFC 仍平均四張；校正平均改用 UINT32 累加，保留校正後 UINT16 範圍。新增的常駐 base 與 correction 各約 600 KiB；32＋32 校正的動態偵測階段含兩張平均圖、累加值、差異圖、遮罩及直方圖，約 3.6 MiB 暫存，結束即釋放。一般 FFC base 只在 RAM 更新，僅 shading correction 保存成檔案。
 
 主機回歸：`python tests/test_ffc_shading.py`，涵蓋符號／均值、重複套用、模式限制、儲存失敗／損壞表、實際 worker 的 32＋32 擷取、快門過渡、frame 釋放與失敗回復。未代替目標 SDK build、板端快門與 GFX 驗證。
 
@@ -755,9 +771,9 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 1. 啟動後確認 `Liveview: running`。
 2. 確認 `/mnt/userdata/tiffany_thermal.cfg` 是否成功載入或建立。
 3. 若啟用 NUC，確認 log 出現 `Fixed two-point NUC loaded`；否則 NUC 會保持 off。
-4. 若啟用 FFC，確認依序出現 shutter close、`FFC dark frame mean`、`FFC table updated`、shutter open。
+4. 執行 FFC，確認關快門取樣後先重開快門，再完成建表。確認 `FFC after reopen` 顯示 `result=0`。正常建表時，只開 Runtime BPR 應看到 `active=detected`，兩者都開則為 `active=total`。若 `added=0` 但 `detected>0`，表示動態點都落在靜態表內，只開 Runtime BPR 仍會補這些點。
 5. 驗證 FFC signed offset，至少確認 `2000 + (-10) = 1990`。
-6. BPR calibration 後確認 `/mnt/userdata/thermal_op/dpc_table.bin` 為 16384 bytes，並執行 reload BPR table。
+6. 在 Toolkit 完成 **Calibrate BPR** 並上傳後，確認 `/mnt/userdata/thermal_op/dpc_table.bin` 為 16,384 bytes。可從 UART 執行 `3. BPR → 1. Reload BPR table` 驗證重載。
 7. 停止或離開程式時確認 `raw_pipeline_thread` 正常 join，並檢查 ISP/HDAL cleanup log。
 
 ## 已知注意事項
@@ -777,7 +793,7 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 - `Pipeline/liveview.c`：在 frame 仍有效時複製 RAW，背景傳送，等待 PC 存檔 ACK。
 - CDC 與 UVC 同時開啟。Liveview Restart 會讓 COM 重新列舉，須在 PC 重新連線。
 
-Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 32 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 Bright/Dark BPR、TDC 操作指引、重載與讀溫。
+Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 32 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 BPR 壞點表重載，以及 TDC 操作指引、重載與讀溫。
 
 Toolkit **File Transfer** 支援原樣上傳 Application CFG 與 ISP CFG，目的地對應上表。韌體校驗完整檔案後替換並保留上一版 `.bak`。收到 Saved 後執行 Liveview Restart 套用。
 

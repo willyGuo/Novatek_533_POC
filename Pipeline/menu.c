@@ -12,7 +12,43 @@
 #include "../ISP/menu.h"
 #include "../app.h"
 #include "command/application_command.h"
+#include "command/virtual_com.h"
 #include "liveview.h"
+
+static int bpr_menu_run(void)
+{
+	int ret = 0;
+	for (;;) {
+		printf("----------------------------------------\n");
+		printf("BPR menu\n");
+		printf("1. Reload BPR table\n");
+		printf("0. Back\n");
+		printf("Static BPR=%s, Runtime BPR=%s (CFG Setting -> BPR setting)\n",
+		       bpr_is_enabled() ? "on" : "off", bpr_runtime_is_enabled() ? "on" : "off");
+		switch (menu_read_option()) {
+		case 1:
+			liveview_control_lock();
+			if (!liveview_is_running() || liveview_remote_capture_busy() || virtual_com_upload_busy()) {
+				printf("BPR table reload unavailable: Liveview is stopped or busy\n");
+				ret = -1;
+			} else {
+				ret = liveview_reload_uploaded_table(1);
+				if (ret)
+					printf("BPR table reload failed, keeping current table\n");
+			}
+			liveview_control_unlock();
+			break;
+		case 0:
+		case -1:
+			return ret;
+		case MENU_OPTION_REFRESH:
+			break;
+		default:
+			printf("Invalid option\n");
+			break;
+		}
+	}
+}
 
 static int sensor_read_line(const char *prompt, char *line, size_t size)
 {

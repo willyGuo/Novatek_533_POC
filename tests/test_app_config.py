@@ -61,9 +61,11 @@ int liveview_get_mirror(void) { return 1; }
 unsigned liveview_get_shutter_close_wait_ms(void) { return 200; }
 int pseudo_get_mode(void) { return 0; }
 int nuc_is_enabled(void) { return 1; }
-static int host_bpr_enabled = 1;
+static int host_bpr_enabled = 1, host_runtime_bpr = 1;
+int bpr_runtime_is_enabled(void) { return host_runtime_bpr; }
+void bpr_set_runtime_enabled(int enabled) { host_runtime_bpr = enabled; }
+void liveview_set_runtime_bpr_enabled(int enabled) { bpr_set_runtime_enabled(enabled); }
 int bpr_is_enabled(void) { return host_bpr_enabled; }
-unsigned bpr_get_threshold(void) { return 15; }
 int ffc_is_enabled(void) { return 1; }
 int ffc_is_startup_enabled(void) { return 1; }
 int ffc_is_shading_enabled(void) { return 0; }
@@ -76,7 +78,6 @@ void liveview_set_startup_skip_frames(unsigned frames) { (void)frames; }
 void liveview_set_shutter_close_wait_ms(unsigned wait) { (void)wait; }
 int pseudo_set_mode(int mode) { (void)mode; return 0; }
 void nuc_set_enabled(int enabled) { (void)enabled; }
-void bpr_set_threshold(unsigned threshold) { (void)threshold; }
 int bpr_set_enabled(int enabled) { host_bpr_enabled = enabled; return 0; }
 void ffc_set_shutter_interval_sec(UINT32 interval) { (void)interval; }
 void ffc_set_enabled(int enabled) { (void)enabled; }
@@ -88,7 +89,7 @@ int liveview_set_ffc_enabled(int enabled) { ffc_requested=enabled; return enable
 int liveview_set_shutter_interval_sec(unsigned interval) { shutter_interval=interval; return 0; }
 int liveview_apply_shutter_close_wait_ms(unsigned wait) { shutter_wait=wait; return 0; }
 void ffc_set_shading_enabled(int enabled) { assert(enabled==0 || enabled==1); shading_requested=enabled; }
-int liveview_set_bpr_enabled(int enabled) { (void)enabled; assert(0); return -1; }
+int liveview_set_bpr_enabled(int enabled) { return bpr_set_enabled(enabled); }
 int liveview_set_nuc_enabled(int enabled) { (void)enabled; assert(0); return -1; }
 int pseudo_request_mode(int mode) { (void)mode; assert(0); return -1; }
 void tdc_set_parameters(int sensor_enabled, int lens_enabled, int sensor, int lens) {
@@ -110,7 +111,11 @@ int main(void) {
     assert(!host_tdc_sensor_enable && !host_tdc_lens_enable);
     assert(app_config_startup_sensor(ATTO_GSK)==-1);
     assert(g_app_config.histogram_p1_p99.temporal_previous_percent==90);
+    assert(bpr_runtime_is_enabled());
+    load_profile("bpr_correction=1\nruntime_bpr_enable=0\n");
+    assert(bpr_is_enabled() && !bpr_runtime_is_enabled());
     load_profile("bpr_correction=0\n");
+    assert(bpr_runtime_is_enabled()); /* Legacy profile, after a previous off setting. */
     assert(bpr_is_enabled()==0);
     assert(!app_config_get_int("bpr_correction",&value) && value==0);
     load_profile("bpr_correction=1\n");
@@ -354,19 +359,36 @@ int main(void) {
     unsigned required_settings=0;
     for (size_t i=0; i<app_config_setting_count(); ++i) {
         const APP_CONFIG_SETTING *setting=app_config_setting(i);
-        assert(strcmp(setting->key,"sensor_fps") && strncmp(setting->key,"runtime_bpr_",12));
+        assert(strcmp(setting->key,"sensor_fps"));
+        if (!strcmp(setting->key,"runtime_bpr_enable")) {
+            assert(!strcmp(setting->group,"BPR") && !strcmp(setting->apply,"immediate"));
+            assert(setting->minimum==0 && setting->maximum==1 && setting->step==1);
+            required_settings|=2;
+        }
         assert(!strstr(setting->key,"raw_temporal_denoise_"));
         if (!strcmp(setting->key,"bpr_correction")) required_settings|=1;
-        if (!strcmp(setting->key,"bpr_threshold")) required_settings|=2;
+        assert(strcmp(setting->key,"bpr_threshold"));
         if (!strcmp(setting->key,"fps")) fps_setting=setting;
         assert(strcmp(setting->key,"runtime_skip_frames"));
     }
     assert(fps_setting && !strcmp(fps_setting->apply,"restart"));
     assert(fps_setting->minimum==30 && fps_setting->maximum==60 && fps_setting->step==30);
     assert(required_settings==3);
-    assert(app_config_set_remote("runtime_bpr_enable","1")<0);
+    assert(app_config_bpr_menu_run()==0 && !bpr_is_enabled() && !bpr_runtime_is_enabled());
+    assert(app_config_load()==0 && !bpr_is_enabled() && !bpr_runtime_is_enabled());
+    assert(!app_config_get_text("runtime_bpr_enable",value_text,sizeof(value_text)) && !strcmp(value_text,"0"));
+    assert(!app_config_set_remote("runtime_bpr_enable","1") && bpr_runtime_is_enabled());
+    assert(app_config_load()==0 && !bpr_is_enabled() && bpr_runtime_is_enabled());
+    assert(!app_config_set_remote("bpr_correction","1") && bpr_is_enabled());
+    assert(app_config_load()==0 && bpr_is_enabled() && bpr_runtime_is_enabled());
+    assert(!app_config_get_int("runtime_bpr_enable",&value) && value==1);
+    assert(app_config_set_remote("runtime_bpr_enable","2")<0);
+    assert(app_config_set_remote("runtime_bpr_enable","0.5")<0);
     assert(app_config_set_remote("runtime_bpr_threshold","15")<0);
-    assert(app_config_get_text("runtime_bpr_enable",value_text,sizeof(value_text))<0);
+    assert(app_config_set_remote("bpr_threshold","15")<0);
+    assert(app_config_get_text("bpr_threshold",value_text,sizeof(value_text))<0);
+    assert(app_config_get_int("bpr_threshold",&value)<0);
+    assert(app_config_load()==0 && bpr_runtime_is_enabled());
     assert(app_config_set_remote(NULL,"1")<0 && app_config_set_remote("fps",NULL)<0);
     assert(app_config_set_remote("fps","0")<0 && app_config_set_remote("fps","61")<0);
     assert(app_config_set_remote("fps","nan")<0 && app_config_set_remote("fps","1.5")<0);
@@ -464,7 +486,7 @@ int main(void) {
     assert(!strstr(old_file,"agc_weighted_fast_optimize_"));
     assert(!strstr(old_file,"agc_weighted_band_"));
     assert(!strstr(old_file,"_lut_update_interval_frames="));
-    const char profile[]="\xef\xbb\xbf" "fps=60\r\nruntime_skip_frames=2\r\noutput_mode=1\r\n# old profile\r\nunknown_setting=1\r\n";
+    const char profile[]="\xef\xbb\xbf" "fps=60\r\nruntime_skip_frames=2\r\noutput_mode=1\r\nbpr_threshold=15\r\n# old profile\r\nunknown_setting=1\r\n";
     char staged[512];snprintf(staged,sizeof(staged),"%s/import.cfg",APP_CONFIG_DIR);
     int before_apply=host_apply_calls;
     assert(app_config_install_file(staged)==-1);
@@ -474,6 +496,9 @@ int main(void) {
         assert(fputs(bad_sensor[i],invalid)!=EOF && !fclose(invalid));
         assert(app_config_install_file(staged)==APP_CONFIG_INVALID_SENSOR && !g_app_config_uploaded);
     }
+    FILE *bad_runtime=fopen(staged,"wb");assert(bad_runtime);
+    assert(fputs("runtime_bpr_enable=2\n",bad_runtime)!=EOF);
+    assert(!fclose(bad_runtime) && app_config_install_file(staged)<0 && !g_app_config_uploaded);
     FILE *bad_gain=fopen(staged,"wb");assert(bad_gain);
     assert(fputs("agc_weighted_adaptive_gain_max=1.4\nagc_weighted_adaptive_gain_min=5.0\n",bad_gain)!=EOF);
     assert(!fclose(bad_gain) && app_config_install_file(staged)<0 && !g_app_config_uploaded);
@@ -513,6 +538,7 @@ int main(void) {
     new_size=fread(current_file,1,sizeof(current_file)-1,original);fclose(original);current_file[new_size]=0;
     assert(strstr(current_file,"fps=30") && !strstr(current_file,"output_mode="));
     assert(!strstr(current_file,"runtime_skip_frames="));
+    assert(!strstr(current_file,"bpr_threshold=") && strstr(current_file,"runtime_bpr_enable=1"));
     assert(app_config_set_remote("tdc_sensor_enable","1")==0);
     assert(app_config_set_remote("tdc_lens_enable","1")==0);
     incoming=fopen(staged,"wb");assert(incoming);
@@ -559,7 +585,7 @@ def main():
         # Exercise the actual Liveview and Weighted Mapping UART menus and input parser.
         a = source.index('static int app_config_show_file(')
         prompt = source.index('static int app_config_prompt_int(', a)
-        menu_end = source.index('static int app_config_bpr_menu_run(', prompt)
+        menu_end = source.index('static int app_config_shutter_ffc_menu_run(', prompt)
         weighted = source.index('static int app_config_weighted_menu_run(', menu_end)
         weighted_end = source.index('static int app_config_agc_menu_run(', weighted)
         b = source.index('static int app_config_save_impl(', a)
@@ -586,7 +612,7 @@ def main():
                        env=env, check=True)
         # Reject 61 and 45 before selecting 60.
         sensor_input = b"w\n0123\n2\ns\nA0\n3\nw\n0273\n4\ns\n3\ns\n6\nr\nq\n"
-        subprocess.run([str(exe)], input=sensor_input + b"1\n61\n0\n1\n45\n0\n1\n60\n0\n6\n0\n7\n1.5\n8\n4.8\n9\n1\n10\n150\n0\n", env=env, check=True)
+        subprocess.run([str(exe)], input=sensor_input + b"1\n61\n0\n1\n45\n0\n1\n60\n0\n1\n0\n2\n0\n0\n6\n0\n7\n1.5\n8\n4.8\n9\n1\n10\n150\n0\n", env=env, check=True)
 
 
 if __name__ == "__main__":

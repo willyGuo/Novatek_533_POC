@@ -62,6 +62,8 @@ int main(int argc,char **argv)
             fixture_settings[i]=(APP_CONFIG_SETTING){vcom_app_settings[i].key,"TDC","immediate",-40,125,0.1};
         if (!strcmp(vcom_app_settings[i].key,"tdc_sensor_enable") || !strcmp(vcom_app_settings[i].key,"tdc_lens_enable"))
             fixture_settings[i]=(APP_CONFIG_SETTING){vcom_app_settings[i].key,"TDC","immediate",0,1,1};
+        if (!strcmp(vcom_app_settings[i].module,"bpr"))
+            fixture_settings[i]=(APP_CONFIG_SETTING){vcom_app_settings[i].key,"BPR","immediate",0,1,1};
         strcpy(fixture_values[i],"1");
     }
     assert(!virtual_com_start());virtual_com_link_up();
@@ -114,6 +116,13 @@ int main(int argc,char **argv)
         snprintf(expected,sizeof(expected),"\"key\":\"%s\"",s->key);
         rx(line);wait_reply(id,expected);
     }
+    rx("@6034 SET bpr enable 0\r\n");wait_reply(6034,"\"key\":\"bpr_correction\"");
+    rx("@6035 GET bpr runtime_enable\r\n");wait_reply(6035,"\"value\":\"1\"");
+    rx("@6030 SET bpr runtime_enable 0\r\n");wait_reply(6030,"\"apply\":\"immediate\"");
+    assert(!strcmp(last_key,"runtime_bpr_enable"));
+    rx("@6031 GET bpr runtime_enable\r\n");wait_reply(6031,"\"value\":\"0\"");
+    rx("@6032 SET bpr threshold 15\r\n");wait_reply(6032,"UNKNOWN_PARAMETER");
+    rx("@6033 GET bpr threshold\r\n");wait_reply(6033,"UNKNOWN_PARAMETER");
     rx("@6020 SET liveview runtime_skip_frames 1\r\n");wait_reply(6020,"UNKNOWN_PARAMETER");
     rx("@6021 GET liveview runtime_skip_frames\r\n");wait_reply(6021,"UNKNOWN_PARAMETER");
     rx("@152 SET liveview sensor_fps 60\r\n");wait_reply(152,"UNKNOWN_PARAMETER");
@@ -452,7 +461,11 @@ def main():
             if kind == 1:
                 replies[request] = json.loads(data)
         schema = replies[101]["settings"]
+        assert next(s for s in schema if s["key"] == "bpr_correction")["scope"] == "static"
         assert len(schema) == 34 and sum(item["persistent"] for item in schema) == 32
+        assert {item["key"] for item in schema if item["key"].startswith(("bpr_", "runtime_bpr_"))} == {
+            "bpr_correction", "runtime_bpr_enable",
+        }
         for request in (102, 6000):
             assert "GET liveview performance" not in replies[request]["commands"]
         retired_modules = {"spatial_mean", "temporal_basic", "temporal_motion"}

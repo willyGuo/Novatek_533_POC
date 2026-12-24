@@ -5,6 +5,7 @@
 #include <errno.h>
 #include "hdal.h"
 #include "Pipeline/liveview.h"
+#include "Correction/BPR/bpr_table.h"
 
 static int fail_rename, shutter_closed;
 static int host_rename(const char *a, const char *b)
@@ -89,7 +90,14 @@ UINT32 nuc_correction_generation(void) { return 1; }
 UINT32 tdc_correction_generation(void) { return 1; }
 static void liveview_update_temperature_tables_locked(UINT64 *next)
 { ++temp_updates; *next=1; }
-static void liveview_sleep_ms(UINT32 ms) { (void)ms; }
+static UINT32 gfx_elapsed, elapsed_ms, wait_closed, wait_open;
+static int shutter_outlier, fail_diagnostic;
+static UINT64 liveview_get_time_ms(void) { return 1000 + elapsed_ms; }
+static void liveview_sleep_ms(UINT32 ms)
+{
+    if (shutter_closed) wait_closed += ms;
+    else wait_open += ms;
+}
 static int gpio_shutter_open(void)
 {
     ++open_calls;
@@ -107,6 +115,7 @@ static int hd_videocap_pull_out_buf(int path, HD_VIDEO_FRAME *f, int timeout)
     for (size_t i=0; i<PIXELS; ++i)
         raw_frame[i]=(raw_constant>=0 ? raw_constant : shutter_closed ? (i%2 ? 795 : 805) : (i%2 ? 1010 : 990))
             + (vary_raw ? pulled : 0);
+    if (shutter_closed && shutter_outlier) raw_frame[17]=shutter_outlier;
     if (padded_rows) {
         for (UINT32 y=RAW_SIZE_H; y--;) {
             UINT16 *row=raw_frame+y*(RAW_SIZE_W+3U);
@@ -156,23 +165,13 @@ static int raw_cpu_read_close(VIDEO_LIVEVIEW *stream, const RAW_CPU_READ *read)
     mapped=0;
     return HD_OK;
 }
-static int bpr_active, bpr_calls;
-static int bpr_cpu_active(void) { return bpr_active; }
-static void bpr_apply(volatile uint16_t *data, unsigned stride)
-{
-    (void)data; (void)stride;
-    assert(0 && "FFC copies must not repair a previously patched VCAP frame twice");
-}
-static int liveview_apply_bpr(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *frame)
-{
-    (void)stream;
-    assert(held && !mapped);
-    ++bpr_calls;
-    ((UINT16 *)frame->phy_addr[0])[0]=1400;
-    return HD_OK;
-}
 static int liveview_run_ffc_gfx_test(VIDEO_LIVEVIEW *s, UINT32 stride)
-{ (void)s; (void)stride; return 0; }
+{
+    (void)s; (void)stride;
+    assert(!shutter_closed && !held);
+    elapsed_ms += gfx_elapsed;
+    return fail_diagnostic ? -1 : 0;
+}
 static int liveview_cap_pull(VIDEO_LIVEVIEW *s, HD_VIDEO_FRAME *f, int timeout)
 { return hd_videocap_pull_out_buf(s->cap_path,f,timeout); }
 static int liveview_cap_release(VIDEO_LIVEVIEW *s)
@@ -188,7 +187,6 @@ static struct { int running; } g_liveview;
 static int g_ffc_test_pending, g_ffc_test_running, g_ffc_test_result;
 static int g_ffc_enable_after_test, g_ffc_test_worker_active;
 static LIVEVIEW_FFC_RAW_CAPTURE *g_ffc_test_capture;
-static UINT64 liveview_get_time_ms(void) { return 1000; }
 void liveview_set_shutter_close_wait_ms(unsigned int ms) { g_shutter_close_wait_ms=ms; }
 static void reset_capture(VIDEO_LIVEVIEW *stream);
 #include FFC_CONTROL_SOURCE
@@ -200,7 +198,7 @@ static void test_ffc_controls(VIDEO_LIVEVIEW *stream, UINT64 *next)
     assert(liveview_set_ffc_enabled(1)==2 && g_ffc_test_pending && g_ffc_enable_after_test==1);
     assert(!ffc_is_enabled());
     assert(liveview_set_ffc_enabled(0)==0 && g_ffc_enable_after_test==-1);
-    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)==0);
+    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H, NULL)==0);
     liveview_finish_ffc_test(0);
     assert(!ffc_is_enabled() && !g_ffc_test_pending && !g_ffc_enable_after_test);
     assert(liveview_set_ffc_enabled(1)==0 && ffc_is_enabled());
@@ -266,6 +264,8 @@ static void reset_capture(VIDEO_LIVEVIEW *stream)
 {
     assert(!held);
     pulled=released=drained=open_calls=close_calls=reads=temp_updates=0;
+    elapsed_ms=gfx_elapsed=wait_closed=wait_open=0;
+    shutter_outlier=fail_diagnostic=0;
     fail_pull=fail_nuc=fail_read=fail_open=stop_at=0;
     shutter_closed=0; stream->stop_requested=0;
     running_stream=stream;
@@ -321,17 +321,17 @@ static void test_ffc_zero_offset_planes(void)
         nuc_frame[i] = i % 2 ? 65535 : 0;
     }
     scratch[0] = 101;
-    assert(ffc_shading_calibrate(raw_frame, scratch, 0) == 0);
+    assert(ffc_shading_calibrate(raw_frame, scratch, 0, NULL) == 0);
     ffc_set_shading_input_mode(1, 0);
     ffc_set_shading_enabled(0);
-    assert(ffc_update_table_from_raw((UINTPTR)scratch, stride, 0, 0, RAW_SIZE_W, RAW_SIZE_H) == 0);
+    assert(ffc_update_table_from_raw((UINTPTR)scratch, stride, 0, 0, RAW_SIZE_W, RAW_SIZE_H, NULL) == 0);
 
     for (int i = 0; i < 5; ++i) {
         if (i == 1) ffc_set_shading_enabled(1); /* Shading cancels the sole positive offset. */
         if (i == 2) in.ph[0] = 0; /* Still materialize the usual output descriptor. */
         if (i == 3) {
             in.ph[0] = RAW_SIZE_H;
-            assert(ffc_update_table_from_raw((UINTPTR)raw_frame, stride, 0, 0, RAW_SIZE_W, RAW_SIZE_H) == 0);
+            assert(ffc_update_table_from_raw((UINTPTR)raw_frame, stride, 0, 0, RAW_SIZE_W, RAW_SIZE_H, NULL) == 0);
         }
         if (i == 4) ffc_set_shading_enabled(0);
         nuc_frame[0] = i == 3 ? 65535 : 0;
@@ -357,12 +357,12 @@ static void test_ffc_zero_offset_planes(void)
     assert(!g_shading_base);
     in.loff[0] = 4 * sizeof(UINT16);
     in.ph[0] = 1;
-    assert(ffc_update_table_from_raw((UINTPTR)scratch, in.loff[0], 0, 0, 4, 1) == 0);
+    assert(ffc_update_table_from_raw((UINTPTR)scratch, in.loff[0], 0, 0, 4, 1, NULL) == 0);
     gfx_calls = 0;
     assert(ffc_apply(&in, &result, (UINTPTR)plus, (UINTPTR)minus, (UINTPTR)intermediate,
         (UINTPTR)out, 2, 4, 1, NULL, 0, 0) == HD_OK);
     assert(gfx_calls == 1 && out[0] == 99);
-    assert(ffc_update_table_from_raw((UINTPTR)raw_frame, in.loff[0], 0, 0, 4, 1) == 0);
+    assert(ffc_update_table_from_raw((UINTPTR)raw_frame, in.loff[0], 0, 0, 4, 1, NULL) == 0);
     gfx_calls = 0;
     assert(ffc_apply(&in, &result, (UINTPTR)plus, (UINTPTR)minus, (UINTPTR)intermediate,
         (UINTPTR)out, 2, 4, 1, NULL, 0, 0) == HD_OK);
@@ -382,13 +382,13 @@ int main(void)
         raw_frame[i]=i%2 ? 1010 : 990;
         scratch[i]=i%2 ? 795 : 805;
     }
-    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)==0);
+    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H, NULL)==0);
     ffc_set_shading_input_mode(1,0);
-    assert(ffc_shading_calibrate(raw_frame,scratch,0)==0);
+    assert(ffc_shading_calibrate(raw_frame,scratch,0, NULL)==0);
     assert(g_shading_correction[0]==-15 && g_shading_correction[1]==15);
     test_shading_upload();
-    assert(ffc_shading_calibrate(raw_frame,scratch,0)==0);
-    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)==0);
+    assert(ffc_shading_calibrate(raw_frame,scratch,0, NULL)==0);
+    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H, NULL)==0);
     ffc_set_shading_input_mode(1,0);
     ffc_set_shading_enabled(1);
     for (int repeat=0; repeat<3; ++repeat) {
@@ -418,13 +418,13 @@ int main(void)
     ffc_set_shading_input_mode(1,0); apply(raw_frame);
     assert(out[0]==1000 && ffc_shading_is_active());
     for (size_t i=0; i<PIXELS; ++i) scratch[i]=i%2 ? 65535 : 0;
-    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)==0);
+    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H, NULL)==0);
     assert(!ffc_shading_is_active()); /* Whole-image fallback for base+C overflow. */
     assert(plus[1]==32767 && minus[0]==32767);
     ffc_set_shading_enabled(0);
     for (size_t i=0; i<PIXELS; ++i) { scratch[i]=65535; raw_frame[i]=40000; }
     scratch[0]=0;
-    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)==0);
+    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H, NULL)==0);
     apply(raw_frame);
     assert(minus[0]==32768 && out[0]==65535);
     assert(ffc_compare_gfx_samples((UINTPTR)raw_frame,(UINTPTR)out,RAW_SIZE_W*2,
@@ -432,10 +432,10 @@ int main(void)
     ffc_set_shading_enabled(1);
     for (size_t i=0; i<PIXELS; ++i) { raw_frame[i]=i%2 ? 1010 : 990; scratch[i]=i%2 ? 795 : 805; }
     fail_rename=1;
-    assert(ffc_shading_calibrate(raw_frame,scratch,0)<0);
+    assert(ffc_shading_calibrate(raw_frame,scratch,0, NULL)<0);
     assert(g_shading_correction[0]==-15);
     raw_frame[0]=0; scratch[0]=65535;
-    assert(ffc_shading_calibrate(raw_frame,scratch,0)<0);
+    assert(ffc_shading_calibrate(raw_frame,scratch,0, NULL)<0);
     assert(g_shading_correction[0]==-15); /* Invalid C is never published. */
     ffc_bind_runtime((UINTPTR)plus,(UINTPTR)minus,(UINT32)BYTES);
     assert(ffc_shading_is_ready()); /* Failed save retained previous disk table. */
@@ -470,6 +470,7 @@ int main(void)
     assert(liveview_run_shading_calibration(&stream,&next)==0);
     assert(!shutter_closed && !held && pulled==released && reads==64);
     assert(open_calls==2 && close_calls==1 && temp_updates==1);
+    assert(pulled==64+3*2 && drained==9); /* Three drains, no extra blocking pulls. */
     assert(ffc_shading_is_ready() && g_weighted_history_generation==weighted_generation+1);
     assert(g_shading_correction[0]==-15 && g_shading_correction[1]==15);
     assert(plus[0]==0 && minus[0]==10 && plus[1]==10 && minus[1]==0);
@@ -498,7 +499,10 @@ int main(void)
     reset_capture(&stream);
     assert(liveview_run_shutter_calibration_cycle(&stream,&next,0,0,NULL)==0);
     assert(!held && !shutter_closed && pulled==released && reads==4);
+    assert(pulled==4+2*2 && drained==6);
     reset_capture(&stream);
+    g_shutter_close_wait_ms=200;
+    gfx_elapsed=50;
     vary_raw=1;
     LIVEVIEW_FFC_RAW_CAPTURE diagnostic={.frame_bytes=BYTES};
     diagnostic.frames=malloc(2U*LIVEVIEW_FFC_RAW_COUNT*BYTES);
@@ -506,6 +510,7 @@ int main(void)
     assert(liveview_run_shutter_calibration_cycle(&stream,&next,1,0,&diagnostic)==0);
     assert(diagnostic.count==4 && diagnostic.shutter_reopened && !shutter_closed);
     assert(pulled==released && reads==8);
+    assert(pulled==8 && wait_open==150 && wait_closed==200);
     unsigned sum=0;
     for (unsigned i=0; i<diagnostic.count; ++i) {
         UINT16 *original=(UINT16 *)(diagnostic.frames+2*i*BYTES);
@@ -535,19 +540,84 @@ int main(void)
     puts("PASS: exact four original and pre-FFC samples, matching timestamps, reopen and average");
     padded_rows=0; nuc_enabled=1;
     reset_capture(&stream);
-    bpr_active=1;
-    assert(liveview_capture_ffc_average(&stream,0,scratch,NULL)==0);
-    assert(bpr_calls==32 && pulled==released && scratch[0]==1420);
-    bpr_active=0;
-    puts("PASS: CPU BPR before NUC for every FFC shading sample");
+    raw_constant=800; shutter_outlier=2800; gfx_elapsed=220;
+    assert(liveview_run_shutter_calibration_cycle(&stream,&next,1,0,NULL)==0);
+    assert(!wait_open && wait_closed==200 && drained==6);
+    assert(bpr_cpu_active() && scratch[17]==2820 && scratch[16]==820);
+    bpr_apply(scratch,RAW_SIZE_W);
+    assert(scratch[17]==820);
+    reset_capture(&stream);
+    shutter_outlier=2800;
+    assert(liveview_run_shutter_calibration_cycle(&stream,&next,1,0,NULL)==0);
+    assert(scratch[17]==2820 && bpr_cpu_active()); /* Not hidden by the preceding plan. */
+    reset_capture(&stream);
+    fail_open=1;
+    assert(liveview_run_shutter_calibration_cycle(&stream,&next,1,0,NULL)<0 && bpr_cpu_active());
+    reset_capture(&stream);
+    fail_diagnostic=1;
+    assert(liveview_run_shutter_calibration_cycle(&stream,&next,1,0,NULL)<0 && bpr_cpu_active());
+    reset_capture(&stream);
+    fail_pull=4;
+    assert(liveview_run_shutter_calibration_cycle(&stream,&next,0,0,NULL)<0);
+    assert(!shutter_closed && !held && open_calls==1 && bpr_cpu_active());
+    reset_capture(&stream);
+    assert(liveview_run_shutter_calibration_cycle(&stream,&next,0,0,NULL)==0);
+    assert(!bpr_cpu_active());
+    reset_capture(&stream);
+    fail_pull=7; /* post-open drain fails after the entire sample set */
+    shutter_outlier=2800;
+    assert(liveview_run_shutter_calibration_cycle(&stream,&next,0,0,NULL)<0);
+    assert(!bpr_cpu_active() && !held && !shutter_closed);
+    assert(!bpr_set_enabled(0)); /* Dynamic-only Shading still excludes the outlier. */
+    reset_capture(&stream);
+    shutter_outlier=2800;
+    assert(liveview_run_shading_calibration(&stream,&next)==0);
+    assert(drained==9 && pulled==70 && reads==64 && bpr_cpu_active());
+    assert(g_shading_correction[17]==0 && g_shading_correction[18]==0);
+    assert(!bpr_set_enabled(1));
+    bpr_set_runtime_enabled(0);
+    assert(!bpr_cpu_active() && bpr_is_enabled());
+    reset_capture(&stream);
+    shutter_outlier=2800;
+    assert(liveview_run_shutter_calibration_cycle(&stream,&next,0,0,NULL)==0);
+    assert(!bpr_cpu_active() && ffc_table_is_ready() && !shutter_closed);
+    assert(!bpr_set_enabled(0));
+    bpr_set_runtime_enabled(1);
+    assert(!bpr_cpu_active());
+    reset_capture(&stream);
+    shutter_outlier=100; /* Including one low point would floor the mean from 820 to 819. */
+    assert(liveview_run_shutter_calibration_cycle(&stream,&next,0,0,NULL)==0);
+    assert(bpr_cpu_active() && g_shading_base[16]==0 && g_shading_base[17]==-700);
+    g_liveview.running=1;
+    UINT64 deadline=0;
+    assert(!liveview_set_ffc_enabled(0) && !ffc_is_enabled());
+    assert(!liveview_prepare_shutter_interval(&deadline) && !deadline);
+    assert(bpr_runtime_is_enabled() && bpr_cpu_active() && !bpr_is_enabled());
+    scratch[16]=800; scratch[17]=100; scratch[18]=840;
+    bpr_apply(scratch,RAW_SIZE_W);
+    assert(scratch[17]==820);
+    assert(!liveview_set_ffc_enabled(1) && ffc_is_enabled() && bpr_cpu_active());
+    assert(!liveview_prepare_shutter_interval(&deadline) && deadline);
+    g_liveview.running=0;
+    puts("PASS: runtime-only FFC and Shading exclusions, dynamic repairs persist through FFC off/on");
+    reset_capture(&stream);
+    assert(liveview_run_shutter_calibration_cycle(&stream,&next,0,0,NULL)==0);
+    assert(!bpr_set_enabled(1) && !bpr_cpu_active()); /* Latest FFC found no dynamic points. */
+    bpr_clear_table();
+    puts("PASS: drain only, reopen before processing, overlap wait, refresh raw dynamic mask on success");
     padded_rows=1;
     reset_capture(&stream); raw_constant=65535; nuc_enabled=0;
     memset(scratch,0x5a,BYTES);
-    assert(liveview_capture_ffc_average(&stream,0,NULL,NULL)==0);
+    assert(liveview_run_shutter_calibration_cycle(&stream,&next,0,0,NULL)==0);
     for (size_t i=0; i<PIXELS; ++i) assert(scratch[i]==0x5a5a && plus[i]==0 && minus[i]==0);
     reset_capture(&stream);
-    assert(liveview_capture_ffc_average(&stream,0,scratch,NULL)==0);
-    for (size_t i=0; i<PIXELS; ++i) assert(scratch[i]==65535);
+    UINT32 *sum32=liveview_collect_ffc_sum(&stream,32,NULL);
+    assert(sum32);
+    UINT16 *mean32=liveview_ffc_average(sum32,32);
+    assert(mean32);
+    for (size_t i=0; i<PIXELS; ++i) assert(mean32[i]==65535);
+    free(sum32);
+    free(mean32);
     assert(pulled==released && reads==32);
     padded_rows=0; raw_constant=-1; nuc_enabled=1;
     puts("PASS: 4/32-frame UINT32 averages retain full UINT16 without RAW14 saturation");
@@ -556,7 +626,7 @@ int main(void)
     assert(ffc_apply(&in,&result,(UINTPTR)plus,(UINTPTR)minus,(UINTPTR)intermediate,
         (UINTPTR)out,(UINTPTR)out,RAW_SIZE_W,RAW_SIZE_H,NULL,0,0)==-7 && gfx_calls==1);
     ffc_set_upstream_state(1,0,1,1,0);
-    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)==0);
+    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H, NULL)==0);
     const FFC_FRAME_STATE ready = ffc_set_shading_input_mode(1, 0);
     assert(ready.table_ready);
     const FFC_FRAME_STATE prepared = ffc_prepare_live_frame(1,0,1,2,0);
@@ -564,30 +634,30 @@ int main(void)
     const FFC_FRAME_STATE invalidated = ffc_prepare_live_frame(1,0,2,2,0);
     assert(!invalidated.table_ready && ffc_refresh_is_required());
     assert(invalidated.table_generation != ready.table_generation);
-    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)==0);
+    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H, NULL)==0);
     assert(ffc_table_is_ready() && !ffc_refresh_is_required());
     ffc_set_shutter_interval_sec(0);
     assert(ffc_get_shutter_interval_sec()==0);
     ffc_set_startup_enabled(0); assert(!ffc_is_startup_enabled());
     ffc_set_startup_enabled(1); assert(ffc_is_startup_enabled());
     assert(liveview_poll_corrections(&next));
-    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)==0);
+    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H, NULL)==0);
     assert(!liveview_poll_corrections(&next));
     test_ffc_controls(&stream,&next);
     fail_cache_after = 2;
-    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)<0);
+    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H, NULL)<0);
     assert(!ffc_table_is_ready() && ffc_refresh_is_required());
     gfx_calls=0;
     assert(ffc_apply(&in,&result,(UINTPTR)plus,(UINTPTR)minus,(UINTPTR)intermediate,
         (UINTPTR)out,(UINTPTR)out,RAW_SIZE_W,RAW_SIZE_H,NULL,0,0)<0 && !gfx_calls);
-    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)==0);
+    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H, NULL)==0);
     ffc_set_shading_enabled(!ffc_is_shading_enabled());
     assert(g_shading_dirty);
     fail_cache_after = 2;
     assert(ffc_apply(&in,&result,(UINTPTR)plus,(UINTPTR)minus,(UINTPTR)intermediate,
         (UINTPTR)out,(UINTPTR)out,RAW_SIZE_W,RAW_SIZE_H,NULL,0,0)<0 && !gfx_calls);
     assert(!ffc_table_is_ready() && !ffc_shading_is_active() && ffc_refresh_is_required());
-    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H)==0);
+    assert(ffc_update_table_from_raw((UINTPTR)scratch,RAW_SIZE_W*2,0,0,RAW_SIZE_W,RAW_SIZE_H, NULL)==0);
     assert(ffc_table_is_ready() && !ffc_refresh_is_required());
     puts("PASS: partial FFC cache sync blocks GFX until both planes are synchronized");
     test_ffc_zero_offset_planes();

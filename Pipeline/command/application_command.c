@@ -41,7 +41,7 @@ const VCOM_APP_SETTING vcom_app_settings[] = {
     {"percentile_linear", "temporal_previous_percent", "agc_histogram_p1_p99_temporal_previous_percent"},
     {"percentile_linear", "minimum_span_dn", "agc_histogram_p1_p99_minimum_span_dn"},
     {"bpr", "enable", "bpr_correction"},
-    {"bpr", "threshold", "bpr_threshold"},
+    {"bpr", "runtime_enable", "runtime_bpr_enable"},
     {"nuc", "enable", "nuc_correction"},
     {"ffc", "enable", "ffc_correction"},
     {"ffc", "startup_enable", "ffc_startup_enable"},
