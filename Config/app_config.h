@@ -19,6 +19,7 @@ const char *app_config_path(void);
 /* Validate FPS and sensor overrides before replacing the CFG. */
 int app_config_install_file(const char *temporary);
 int app_config_load(void);
+unsigned app_config_temporal_nr_strength(void);
 int app_config_save(void);
 /* -1 means keep the sensor's initialized value. */
 int app_config_startup_sensor(ATTO_SENSOR_FIELD field);

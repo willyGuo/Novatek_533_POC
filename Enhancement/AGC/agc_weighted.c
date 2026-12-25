@@ -822,34 +822,30 @@ static int apply_lut(const uint16_t *input, size_t input_stride,
     return 0;
 }
 
-/* Specialize the pixel loop for its two callers. The ordinary path has
- * no job-copy pointer arithmetic or branch inside the loop. */
-/* Display-only Mode 4, strength 90. Keep history in Q4 RAW coordinates
- * so a new ISP offset or gain never changes the meaning of an old sample.
- * For a difference of 1.5..5.5 DN the current weight rises from 69/256
- * to unity. Larger changes bypass the accumulator completely. */
-enum { NR_STILL = 24, NR_MOTION = 88, NR_CURRENT = 69, NR_HISTORY = 256 - NR_CURRENT };
+/* Display-only Mode 4, with history in Q4 DN before tone offset/gain.
+ * Between 1.5 and 5.5 DN, ramp the current weight up to 256/256. */
+enum { NR_STILL = 24, NR_MOTION = 88 };
 
-static inline uint16_t display_temporal_q4(unsigned current, unsigned old)
+static inline uint16_t display_temporal_q4(unsigned current, unsigned old, unsigned history_q8)
 {
     int diff = (int)current - (int)old;
     unsigned delta = (unsigned)abs(diff);
     if (delta > NR_MOTION) delta = NR_MOTION;
     unsigned ramp = delta > NR_STILL ? delta - NR_STILL : 0;
-    unsigned weight = NR_CURRENT + ((NR_HISTORY * ramp) >> 6);
+    unsigned weight = (256U - history_q8) + ((history_q8 * ramp) >> 6);
     int residual = (int)(delta - ((delta * weight + 128U) >> 8));
     return (uint16_t)((int)current + (diff > 0 ? -residual : residual));
 }
 
 #ifdef AGC_WEIGHTED_TONE_NEON
-static inline uint16x8_t display_temporal_q4x8(uint16x8_t current, uint16x8_t old)
+static inline uint16x8_t display_temporal_q4x8(uint16x8_t current, uint16x8_t old, unsigned history_q8)
 {
     /* Compute the residual from current. Clipping delta at 88 makes the
      * residual zero for motion and bounds the product to 88 * 256. */
     uint16x8_t delta = vminq_u16(vabdq_u16(current, old), vdupq_n_u16(NR_MOTION));
     uint16x8_t ramp = vqsubq_u16(delta, vdupq_n_u16(NR_STILL));
-    uint16x8_t weight = vaddq_u16(vdupq_n_u16(NR_CURRENT),
-        vshrq_n_u16(vmulq_n_u16(ramp, NR_HISTORY), 6));
+    uint16x8_t weight = vaddq_u16(vdupq_n_u16(256U - history_q8),
+        vshrq_n_u16(vmulq_n_u16(ramp, (uint16_t)history_q8), 6));
     uint16x8_t residual = vsubq_u16(delta, vrshrq_n_u16(vmulq_u16(delta, weight), 8));
     return vbslq_u16(vcgtq_u16(current, old), vsubq_u16(current, residual),
         vaddq_u16(current, residual));
@@ -858,7 +854,7 @@ static inline uint16x8_t display_temporal_q4x8(uint16x8_t current, uint16x8_t ol
 
 static inline __attribute__((always_inline)) int weighted_prepare_tone_u12(const uint16_t *input,
     size_t input_stride, uint16_t *output, uint32_t width, uint32_t height,
-    const AGC_WEIGHTED_TONE *tone, uint16_t *job_input, uint16_t *history, int valid, int filtered_job, int input_q3)
+    const AGC_WEIGHTED_TONE *tone, uint16_t *job_input, uint16_t *history, int valid, unsigned history_q8, int input_q3)
 {
     if (!output || !tone || tone->input_offset_dn > 4095U || tone->input_gain_shift > 11U ||
         !weighted_frame_layout_valid(input, input_stride, width, height) ||
@@ -886,14 +882,12 @@ static inline __attribute__((always_inline)) int weighted_prepare_tone_u12(const
             uint16x8_t pixels = input_q3 ?
                 vshlq_n_u16(vminq_u16(raw, vdupq_n_u16(4095U << 3)), 1) :
                 vshlq_n_u16(vminq_u16(raw, vdupq_n_u16(4095)), 4);
-            if (input_q3 && job_row && !filtered_job) raw = vrshrq_n_u16(pixels, 4);
+            /* Statistics and exports stay independent of display NR. */
+            if (job_row) vst1q_u16(job_row + x, input_q3 ? vrshrq_n_u16(pixels, 4) : raw);
             if (prev) {
-                if (valid) pixels = display_temporal_q4x8(pixels, vld1q_u16(prev + x));
+                if (valid) pixels = display_temporal_q4x8(pixels, vld1q_u16(prev + x), history_q8);
                 vst1q_u16(prev + x, pixels);
             }
-            /* Statistics use rounded RAW12 before tone offset/gain. Keep
-             * the full Q4 sample for both history and display. */
-            if (job_row) vst1q_u16(job_row + x, filtered_job ? vrshrq_n_u16(pixels, 4) : raw);
             pixels = vqsubq_u16(pixels, offsets);
             vst1q_u16(dst + x, vminq_u16(vqshlq_u16(pixels, shifts), packed_limits));
         }
@@ -903,12 +897,11 @@ static inline __attribute__((always_inline)) int weighted_prepare_tone_u12(const
             uint16_t pixel = input_q3 ?
                 (uint16_t)((raw > 32760U ? 32760U : raw) << 1) :
                 (uint16_t)((raw > 4095U ? 4095U : raw) << 4);
-            if (input_q3 && job_row && !filtered_job) raw = (uint16_t)((pixel + 8U) >> 4);
+            if (job_row) job_row[x] = input_q3 ? (uint16_t)((pixel + 8U) >> 4) : raw;
             if (prev) {
-                if (valid) pixel = display_temporal_q4(pixel, prev[x]);
+                if (valid) pixel = display_temporal_q4(pixel, prev[x], history_q8);
                 prev[x] = pixel;
             }
-            if (job_row) job_row[x] = filtered_job ? (uint16_t)((pixel + 8U) >> 4) : raw;
             uint32_t dn = pixel > offset ? pixel - offset : 0;
             uint32_t packed = dn << shift;
             dst[x] = (uint16_t)(packed > packed_limit ? packed_limit : packed);
@@ -1322,6 +1315,7 @@ struct AGC_WEIGHTED_WORKER {
     /* RAW thread only. */
     int active_valid;
     int display_valid;
+    unsigned nr_history_q8;
     int input_q3;
     AGC_MODE previous_mode;
     AGC_LUT_PARAMS previous_params;
@@ -1485,6 +1479,7 @@ AGC_WEIGHTED_WORKER *agc_weighted_worker_start(uint32_t width, uint32_t height)
         return NULL;
     AGC_WEIGHTED_WORKER *worker = calloc(1, sizeof(*worker) + (size_t)pixels * 2U * sizeof(uint16_t));
     if (!worker) return NULL;
+    agc_lut_set_temporal_nr(worker, TEMPORAL_NR_DEFAULT);
     worker->width = width;
     worker->height = height;
     if (pthread_mutex_init(&worker->lock, NULL) != 0)
@@ -1528,15 +1523,40 @@ void agc_lut_worker_clear(AGC_WEIGHTED_WORKER *worker)
     agc_weighted_worker_reset(worker);
 }
 
+void agc_lut_set_temporal_nr(AGC_WEIGHTED_WORKER *worker, unsigned level)
+{
+    /* int13 Mode 4 amounts 0/30/60/90. Compute the Q8 weight once per frame. */
+    if (!worker || level > TEMPORAL_NR_HIGH) return;
+    unsigned history_q8 = (level * 30U * 208U + 50U) / 100U;
+    if (worker->nr_history_q8 != history_q8) {
+        worker->nr_history_q8 = history_q8;
+        worker->display_valid = 0;
+    }
+}
+
 static inline int pack_display(AGC_WEIGHTED_WORKER *worker, const uint16_t *input,
     size_t stride, uint16_t *output, const AGC_WEIGHTED_TONE *tone, uint16_t *job)
 {
-    uint16_t *history = worker->input + (size_t)worker->width * worker->height;
+    uint16_t *history = worker->nr_history_q8 ?
+        worker->input + (size_t)worker->width * worker->height : NULL;
     int status = weighted_prepare_tone_u12(input, stride, output, worker->width,
         worker->height, tone, job, history, worker->display_valid,
-        worker->display_valid && worker->previous_mode == AGC_MODE_WEIGHTED, worker->input_q3);
-    worker->display_valid = status == 0;
+        worker->nr_history_q8, worker->input_q3);
+    worker->display_valid = history && status == 0;
     return status;
+}
+
+int agc_pack_unmapped_preview(AGC_WEIGHTED_WORKER *worker, const uint16_t *input,
+    size_t stride, uint16_t *output, int input_q3)
+{
+    static const AGC_WEIGHTED_TONE identity = {0};
+    if (!worker) return -1;
+    if (worker->previous_mode != AGC_MODE_OFF || worker->input_q3 != input_q3) {
+        agc_lut_worker_clear(worker);
+        worker->previous_mode = AGC_MODE_OFF;
+        worker->input_q3 = input_q3;
+    }
+    return pack_display(worker, input, stride, output, &identity, NULL);
 }
 
 int agc_lut_pack_preview(AGC_WEIGHTED_WORKER *worker, const uint16_t *input,
@@ -1596,10 +1616,8 @@ int agc_lut_worker_update_frame(AGC_WEIGHTED_WORKER *worker, const uint16_t *inp
         /* Keep one job in flight. Busy frames reuse the last usable LUT. */
         if (status == 0 && worker->job_state == AGC_LUT_IDLE) {
             worker->job_input = worker->input;
-            /* A raw loan is equivalent only before display NR has history
-             * or when the histogram mode explicitly needs unfiltered input. */
-            int filtered = params && worker->display_valid && preview && preview->pixels && *lut;
-            if (!input_q3 && !filtered && preview && preview->lend_input && stride == worker->width * sizeof(*input)) {
+            /* Both modes can borrow an unfiltered, packed RAW12 plane. */
+            if (!input_q3 && preview && preview->lend_input && stride == worker->width * sizeof(*input)) {
                 /* The caller applies the current LUT after we release this lock.
                  * Both threads only read the completed DMA plane. */
                 worker->job_input = input;

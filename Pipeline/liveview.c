@@ -2218,8 +2218,17 @@ static int liveview_prepare_agc_lut(
 		.input_q3 = stream->corrected_q3,
 		.lend_input = !capture_raw && read.correction && !stream->cap_lease.held
 	};
-	int status = agc_lut_worker_update_frame(stream->agc_weighted_worker, read.data, read.stride,
-		params, histogram_params, lut, &preview);
+	const int use_lut = params || histogram_params;
+	int status;
+	if (use_lut) {
+		status = agc_lut_worker_update_frame(stream->agc_weighted_worker, read.data, read.stride,
+			params, histogram_params, lut, &preview);
+	} else {
+		/* AGC Off with display NR. No LUT job or AGC export for this path. */
+		status = agc_pack_unmapped_preview(stream->agc_weighted_worker, read.data,
+			read.stride, preview.pixels, preview.input_q3);
+		preview.ready = status == 0;
+	}
 	if (preview.borrowed) {
 		/* A new job can start only after the previous worker read ended.
 		 * Rotate immediately, even if no LUT is ready or packing fails. */
@@ -2227,7 +2236,7 @@ static int liveview_prepare_agc_lut(
 		stream->thermal_lut_source = *read.correction;
 		*read.correction = previous;
 	}
-	if (status == 0 && !*lut)
+	if (status == 0 && use_lut && !*lut)
 		status = 1; /* The initial LUT is still being built. */
 	if (status == 0 && capture_raw) {
 		uint16_t *capture = (uint16_t *)stream->thermal_agc_histogram_p1_p99_out_va;
@@ -2706,7 +2715,12 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
     snapshot_final_frame = current_frame;
     AGC_MODE agc_mode = agc_mode_get();
     const int agc_enabled = agc_mode != AGC_MODE_OFF;
-    if (agc_enabled) {
+    /* Snapshot one preset for the whole frame. A calibration frame must never
+     * seed the history used by the next live preview. */
+    const unsigned nr = manual_calibration || bpr_bypassed ?
+        TEMPORAL_NR_OFF : app_config_temporal_nr_strength();
+    agc_lut_set_temporal_nr(p_stream0->agc_weighted_worker, nr);
+    if (agc_enabled || nr) {
         unsigned generation = __atomic_load_n(&g_weighted_history_generation, __ATOMIC_RELAXED);
         unsigned tag = (unsigned)tdc_active |
             ((unsigned)nuc_enabled << 1) |
@@ -2750,23 +2764,24 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 	}
 
 	if (sample) times[2] = raw_profile_us();
-	if (agc_enabled) {
+	if (agc_enabled || nr) {
 		if (weighted_enabled) {
 			agc_weighted_get_params(&weighted_params);
-		} else {
+		} else if (agc_enabled) {
 			agc_histogram_p1_p99_get_params(&histogram_params);
 		}
-		const int capture_agc = (capture_stages & 4U) != 0;
+		const int capture_agc = agc_enabled && (capture_stages & 4U) != 0;
 
 		agc_status = liveview_prepare_agc_lut(p_stream0, current_frame, bpr_active,
 			&agc_histogram_p1_p99_video_frame, raw_slot, &mul16_video_frame,
 			capture_agc, weighted_enabled ? &weighted_params : NULL,
-			weighted_enabled ? NULL : &histogram_params, &agc_lut);
+			agc_mode == AGC_MODE_HISTOGRAM_P1_P99 ? &histogram_params : NULL, &agc_lut);
 		if (agc_status > 0) {
 			goto release_vcap_frame;
 		}
 		if (agc_status < 0) {
-			liveview_recover_agc_failure(p_stream0);
+			if (agc_enabled) liveview_recover_agc_failure(p_stream0);
+			else liveview_request_fault_stop(p_stream0, 0);
 			goto release_vcap_frame;
 		}
 		if (capture_agc)

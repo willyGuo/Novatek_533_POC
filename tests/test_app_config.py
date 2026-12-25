@@ -111,8 +111,24 @@ int main(void) {
     assert(!host_tdc_sensor_enable && !host_tdc_lens_enable);
     assert(app_config_startup_sensor(ATTO_GSK)==-1);
     assert(g_app_config.histogram_p1_p99.temporal_previous_percent==90);
+    assert(app_config_temporal_nr_strength()==3);
+    for (unsigned level=0;level<4;++level) {
+        char text[2]={(char)('0'+level),0}, saved[12];
+        assert(!app_config_set_remote("temporal_nr_strength",text));
+        assert(app_config_temporal_nr_strength()==level);
+        assert(!app_config_load() && app_config_temporal_nr_strength()==level);
+        assert(!app_config_get_text("temporal_nr_strength",saved,sizeof(saved)) && !strcmp(saved,text));
+    }
+    assert(app_config_set_remote("temporal_nr_strength","4")<0);
+    assert(app_config_set_remote("temporal_nr_strength","-1")<0);
+    assert(app_config_set_remote("temporal_nr_strength","1.5")<0);
+    assert(app_config_set_remote("temporal_nr_threshold_low","1")<0);
+    assert(app_config_temporal_nr_strength()==3);
+    load_profile("temporal_nr_strength=0\n");
+    assert(app_config_temporal_nr_strength()==0);
     assert(bpr_runtime_is_enabled());
     load_profile("bpr_correction=1\nruntime_bpr_enable=0\n");
+    assert(app_config_temporal_nr_strength()==3); /* Legacy profile. */
     assert(bpr_is_enabled() && !bpr_runtime_is_enabled());
     load_profile("bpr_correction=0\n");
     assert(bpr_runtime_is_enabled()); /* Legacy profile, after a previous off setting. */
@@ -275,6 +291,8 @@ int main(void) {
     assert(app_config_liveview_menu_run()<0 && g_app_config.fps==30);
     assert(app_config_liveview_menu_run()<0 && g_app_config.fps==30);
     assert(app_config_liveview_menu_run()==0 && g_app_config.fps==60 && host_fps==30);
+    assert(!app_config_liveview_menu_run() && app_config_temporal_nr_strength()==2);
+    assert(!app_config_load() && app_config_temporal_nr_strength()==2);
     assert(app_config_load()==0 && host_fps==60);
     assert(app_config_set_remote("fps","45")<0 && g_app_config.fps==60 && host_fps==60);
     load_profile("fps=45\n");
@@ -354,12 +372,16 @@ int main(void) {
     assert(app_config_load()==0);
     assert(!memcmp(&old_histogram,&g_app_config.histogram_p1_p99,sizeof(old_histogram)));
     char value_text[48];
-    assert(app_config_setting_count()==32);
+    assert(app_config_setting_count()==33);
     const APP_CONFIG_SETTING *fps_setting=NULL;
     unsigned required_settings=0;
     for (size_t i=0; i<app_config_setting_count(); ++i) {
         const APP_CONFIG_SETTING *setting=app_config_setting(i);
         assert(strcmp(setting->key,"sensor_fps"));
+        if (!strcmp(setting->key,"temporal_nr_strength")) {
+            assert(!strcmp(setting->group,"Display") && !strcmp(setting->apply,"frame"));
+            assert(setting->minimum==0 && setting->maximum==3 && setting->step==1);
+        }
         if (!strcmp(setting->key,"runtime_bpr_enable")) {
             assert(!strcmp(setting->group,"BPR") && !strcmp(setting->apply,"immediate"));
             assert(setting->minimum==0 && setting->maximum==1 && setting->step==1);
@@ -496,6 +518,9 @@ int main(void) {
         assert(fputs(bad_sensor[i],invalid)!=EOF && !fclose(invalid));
         assert(app_config_install_file(staged)==APP_CONFIG_INVALID_SENSOR && !g_app_config_uploaded);
     }
+    FILE *bad_nr=fopen(staged,"wb");assert(bad_nr);
+    assert(fputs("temporal_nr_strength=90\n",bad_nr)!=EOF);
+    assert(!fclose(bad_nr) && app_config_install_file(staged)<0 && !g_app_config_uploaded);
     FILE *bad_runtime=fopen(staged,"wb");assert(bad_runtime);
     assert(fputs("runtime_bpr_enable=2\n",bad_runtime)!=EOF);
     assert(!fclose(bad_runtime) && app_config_install_file(staged)<0 && !g_app_config_uploaded);
@@ -556,7 +581,7 @@ int main(void) {
     assert(g_app_config.fps==30 && host_fps==30);
     puts("PASS: application CFG migrates once, remote SET replaces values, and restart prefers new path");
     puts("PASS: whole-file CFG upload, byte-exact backup, protection until restart and normal CFG loading");
-    puts("PASS: 32 persistent Virtual COM settings, retired keys ignored on load and omitted on save");
+    puts("PASS: 33 persistent Virtual COM settings, retired keys ignored on load and omitted on save");
     puts("PASS: legacy sensor_fps loads safely, is omitted on save and is unavailable for GET or SET");
     puts("PASS: startup FFC deferred, interval/wait/FFC immediate and Histogram cross-field bounds");
     puts("PASS: previous RAW filter keys ignored, Histogram smoothing preserved across save and reload");
@@ -612,7 +637,7 @@ def main():
                        env=env, check=True)
         # Reject 61 and 45 before selecting 60.
         sensor_input = b"w\n0123\n2\ns\nA0\n3\nw\n0273\n4\ns\n3\ns\n6\nr\nq\n"
-        subprocess.run([str(exe)], input=sensor_input + b"1\n61\n0\n1\n45\n0\n1\n60\n0\n1\n0\n2\n0\n0\n6\n0\n7\n1.5\n8\n4.8\n9\n1\n10\n150\n0\n", env=env, check=True)
+        subprocess.run([str(exe)], input=sensor_input + b"1\n61\n0\n1\n45\n0\n1\n60\n0\n3\n2\n0\n1\n0\n2\n0\n0\n6\n0\n7\n1.5\n8\n4.8\n9\n1\n10\n150\n0\n", env=env, check=True)
 
 
 if __name__ == "__main__":

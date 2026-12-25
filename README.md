@@ -214,7 +214,9 @@ VCAP RAW
   |-> Original export (optional CPU BPR on the copy)
   -> optional TDC -> optional NUC -> optional FFC (including Shading)
   -> optional CPU BPR -> Corrected RAW
-  -> AGC Off (GFX x16 or Q3 x2) / AGC On (ISP Tone Curve)
+  |-> RAW export and AGC statistics (before Temporal NR)
+  -> display Q4 + optional Temporal NR
+  -> AGC Off (identity) / AGC On (ISP Tone Curve)
   -> VideoProc RAWCAP
      -> UVC inactive: release YUV
      -> UVC active: optional VPE Mirror -> optional Pseudo Color -> JPEG -> UVC
@@ -242,7 +244,7 @@ CFG Setting
 
 所有手動調整的持久化參數都集中在這裡。目前應用 CFG 路徑為 `/mnt/userdata/tiffany_thermal.cfg`。各項設定依選單提示即時套用或在 Liveview Restart 後生效。舊版 CFG 中未識別的欄位會略過，下次儲存時只寫入目前支援的項目。所有 on/off 項目都會再要求明確輸入 `0: off` 或 `1: on`，不會直接反轉目前設定。
 
-- `Liveview setting` 提供輸出幀率（30 或 60 FPS）與 startup skip frames。
+- `Liveview setting` 提供輸出幀率（30 或 60 FPS）、startup skip frames 與 Temporal NR。
 - `BPR setting` 可分別開關 Static BPR 與 Runtime BPR。
 - `Shutter / FFC setting` 提供 FFC 開關、週期性 FFC 間隔與關快門等待時間。
 - `NUC setting`：固定兩點 NUC enable；開關會立即套用。
@@ -297,6 +299,7 @@ agc_histogram_p1_p99_enable=0
 |---|---|
 | `fps` | APP 抽幀目標及 UVC 幀率，可設 `30` 或 `60`，預設 `30`，開機或重啟 Liveview 時生效。若裝置上的 CFG 寫入無效幀率，會提示並採用 30 FPS |
 | `startup_skip_frames` | 每次 Liveview Start／Restart 後先跳過的 frame 數，預設 `30` |
+| `temporal_nr_strength` | 預覽時間降噪。0 Off、1 Low、2 Medium、3 High（預設），下一幀套用 |
 | `sensor_gsk` | `off` 或 `0x0000–0x03FF` |
 | `sensor_gfid` | `off` 或 `0x0018–0x00DD` |
 | `sensor_tint` | `off` 或 `0x000A–0x05D6`（兩種輸出幀率相同）。超過 `0x0273` 可能降低實際幀率 |
@@ -471,7 +474,7 @@ Liveview 啟動後，UART 選 `5. Run TDC GFX Diagnostic`，或由 Virtual COM �
 表格並列推算值 `Pred RAW` 和從輸出緩衝區實際讀回的 `GFX RAW`，兩者相等且 CPU 檢查一致時顯示 `PASS`。
 Toolkit 的 **Serial Terminal → Sensor & Lens** 也可透過 `GET sensor temperature`、`GET sensor vtemp` 和 `GET lens temperature` 分別讀取 ADC、VTEMP_D 和鏡頭溫度。
 
-Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 32 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
+Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 33 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
 
 ## FFC 與黑體／快門 Correction
 
@@ -727,11 +730,22 @@ GET weighted_mapping adaptive_gain_max
 
 Weighted Mapping 與 Percentile Linear 每張處理影格都會嘗試提交 RAW12 LUT 計算。背景空閒時提交當前影格，忙碌時沿用最近完成的 LUT。ISP 模式在影格邊界成對切換 Tone Curve 和對應的 RAW 展開範圍。首次啟用時等到第一份可用結果才輸出 AGC 影格。校正或 LUT 演算法參數變更時，沿用目前的 LUT 到新結果可用。載入舊 CFG 時會略過已移除的兩個更新間隔欄位。
 
-Weighted Mapping 預覽建立時間降噪歷史後，在打包 RAWALL 的同一次掃描中，將展開前的 Q4 像素以 `(Q4 + 8) >> 4` 四捨五入為 RAW12，寫入既有的 Worker 工作區供直方圖、細節及亮度統計使用。每次提交 640×480 影格多寫 614400 bytes，沒有額外的整幀掃描。Worker 忙碌時僅更新顯示歷史，不覆寫計算中的資料。首次建表、重設後無歷史時及 Percentile Linear 模式仍用未降噪輸入，可借用已完成的校正緩衝區。暫時映射的 VCAP 及預留 RAW 匯出時不借用。
+Weighted Mapping 與 Percentile Linear 都從時間降噪前的影像取得直方圖、細節及亮度統計。Q3 只在統計副本上四捨五入成 RAW12。背景執行緒可借用已完成且連續的原生 RAW12 校正緩衝區。若需要匯出、仍持有 VCAP、輸入為 Q3 或行尾有填充，則複製統計資料。背景執行緒忙碌時仍逐幀更新預覽。
 
 Histogram P1/P99 與 Weighted Mapping 共用動態 RAW 輸入展開。背景執行緒依當次直方圖完整範圍選擇偏移與 2 的次方倍率，預留範圍變動空間，並比較該倍率及其一半倍率的擬合誤差。令 `u=clamp((顯示降噪後的 DN-offset)*gain,0,4095)`，硬體節點 X 的目標值來自 `CPU_LUT(offset+X/gain)`，小數位置使用線性插值。每幀以 `u*16` 寫入 RAWALL，×16 為固定格式倍率。全範圍或常數輸入可維持 offset=0、gain=1。
 
-Weighted 與 Histogram 預覽固定使用 Mode 4 時間降噪（強度 90）。RAW 執行緒在打包時保留一張 Q4 歷史，640×480 額外使用 600 KiB。歷史使用展開前的像素座標，切換曲線不需換算。首次或重設後直接沿用當幀。令 d 為兩幀間當前值與歷史值的絕對差（Q4），當幀權重為 `(69 + floor(187 × clamp(d−24,0,64)/64))/256`，逐像素將差值乘權重並四捨五入後更新歷史。變化達 5.5 DN 即使用當前像素，低溫差移動可能有短暫拖影。FFC 換表、AGC 模式切換及 Worker 歷史重設會清除有效標記。AGC Off、Percentile Linear 的統計、原始與校正 RAW 不套用這一層降噪。AGC Output RAW 仍直接將完整 LUT 套在未降噪的校正像素上，Weighted 的 LUT 會受降噪後統計影響。
+**Temporal NR** 在顯示端使用 Mode 4 自適應時間降噪。用 **Serial Terminal → Device Settings → Display → Temporal NR**，勾選 **Enable Temporal NR** 或直接選擇 **Strength**，按 **Write** 保存。UART 在 **CFG Setting → Liveview setting → 3. Temporal NR**。兩者共用 `temporal_nr_strength`，選 Off 即關閉。舊 CFG 未指定時使用 High。
+
+| 選項 | CFG | 內部強度 | 靜止區歷史權重 | 用途 |
+|---|---:|---:|---:|---|
+| Off | 0 | 0 | 0% | 檢查未經此層處理的預覽 |
+| Low | 1 | 30 | 24.22% | 移動或平移時優先跟隨變化 |
+| Medium | 2 | 60 | 48.83% | 兼顧動態與靜態畫面 |
+| High | 3 | 90 | 73.05% | 延續原有強度，適合固定場景 |
+
+RAW 執行緒沿用 640×480 的一張 Q4 歷史（600 KiB），在展開與映射前逐像素更新。差異不超過 1.5 DN 時使用表中歷史權重，之後逐步減少，達 5.5 DN 時直接使用新值。切換檔位、AGC 模式或校正表後，先用當幀重新建立歷史。手動校正與 BPR 校正擷取期間停用此濾波。
+
+時間降噪可用於 Weighted Mapping、Percentile Linear 及 AGC Off。AGC 和 Temporal NR 都關閉時沿用 GFX 縮放。Original、Corrected、AGC Output 匯出及 AGC 統計都不套用這一層降噪。ISP 3DNR 與 Percentile Linear 的映射上下限平滑仍各自控制。驗證效果時，固定 ISP 設定，以 UVC 預覽比較靜態區閃爍及低對比移動拖影。
 
 背景執行緒在展開座標上以直方圖加權擬合左側 65 點及右側 17 點，並為 P1／P99 黑白端各增加相當於 25% 圖素數的擬合權重。節點以受約束區塊最佳化維持單調性、0～4095 輸出範圍及原始 RAW DN 定義的 Gain Limit。偏移、倍率與曲線作為同一份 LUT 結果發布，RAW worker 等上一張完成後才寫曲線與提交下一張。ARM NEON 可用時一次處理 8 個像素，不增加整張影像搬移或逐像素 CPU LUT 查表。Gamma 控制流程維持原樣。背景結果沿用期間，超出展開範圍的像素會飽和至曲線端點。
 
@@ -815,7 +829,7 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 - `Pipeline/liveview.c`：在 frame 仍有效時複製 RAW，背景傳送，等待 PC 存檔 ACK。
 - CDC 與 UVC 同時開啟。Liveview Restart 會讓 COM 重新列舉，須在 PC 重新連線。
 
-Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 32 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 BPR 壞點表重載，以及 TDC 操作指引、重載與讀溫。
+Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 33 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 BPR 壞點表重載，以及 TDC 操作指引、重載與讀溫。
 
 Toolkit **File Transfer** 支援原樣上傳 Application CFG 與 ISP CFG，目的地對應上表。韌體校驗完整檔案後替換並保留上一版 `.bak`。收到 Saved 後執行 Liveview Restart 套用。
 

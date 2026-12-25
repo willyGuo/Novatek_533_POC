@@ -96,6 +96,16 @@ int agc_weighted_apply_lut_u12(const uint16_t *input, size_t input_stride,
 int agc_weighted_prepare_tone_u12(const uint16_t *input, size_t input_stride,
     uint16_t *output, uint32_t width, uint32_t height, const AGC_WEIGHTED_TONE *tone);
 
+typedef enum {
+    TEMPORAL_NR_OFF, TEMPORAL_NR_LOW, TEMPORAL_NR_MEDIUM, TEMPORAL_NR_HIGH
+} TEMPORAL_NR_LEVEL;
+#define TEMPORAL_NR_DEFAULT TEMPORAL_NR_HIGH
+
+/* Only the RAW producer changes the level, at a frame boundary. */
+void agc_lut_set_temporal_nr(AGC_WEIGHTED_WORKER *worker, unsigned level);
+/* AGC Off uses the same Q4 temporal history and an identity tone. */
+int agc_pack_unmapped_preview(AGC_WEIGHTED_WORKER *worker, const uint16_t *input,
+    size_t stride, uint16_t *output, int input_q3);
 AGC_WEIGHTED_WORKER *agc_weighted_worker_start(uint32_t width, uint32_t height);
 /* RAW thread only. Advance display NR exactly once when the job-copy pass
  * did not already pack this frame. Never use the result for RAW export. */
@@ -113,8 +123,8 @@ void agc_lut_worker_clear(AGC_WEIGHTED_WORKER *worker);
  * The returned LUT remains usable until the next call on the RAW thread.
  * Supply one set of AGC parameters. An optional ISP
  * preview can be filled in the same pass as a new job's input copy.
- * With display history, Weighted uses rounded, denoised RAW12 before
- * normalization. Histogram and calls without preview use raw input.
+ * Both AGC modes take their statistics from unfiltered input (Q3 rounded
+ * to RAW12). Only the display uses the temporal history.
  * Keep the packed preview separate from input. If ready is false and a
  * LUT is available, the caller must pack the preview. */
 int agc_lut_worker_update_frame(AGC_WEIGHTED_WORKER *worker, const uint16_t *input,

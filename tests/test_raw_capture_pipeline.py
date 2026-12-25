@@ -322,6 +322,18 @@ int main(void) {
     assert(scaled[0][0] == base + (4U << lut->tone.input_gain_shift));
     assert(scaled[0][0] != expected_tone_pixel(3001U, &lut->tone));
     puts("PASS: Percentile Linear reuses the background worker and matches CPU RAW12 capture");
+    /* AGC Off packs Q4 using the same slot/cache path. No retrieval of an old LUT
+     * and no writing of the last exported AGC buffer. */
+    uint16_t saved_capture[RAW_SIZE_H][RAW_SIZE_W];
+    memcpy(saved_capture,mapped,sizeof(mapped));
+    lut=NULL;
+    for (int i=0; i<2; ++i) {
+        corrected[0][0]=3000+i;
+        assert(!liveview_prepare_agc_lut(&stream,&corr,0,&agc,&slot,&rawall_input,0,NULL,NULL,&lut));
+        assert(!lut && scaled[0][0]==48000+i*4 && corrected[0][0]==3000+i);
+        assert(rawall_input.blk==slot.blk && to_device_buffer==scaled && to_device_size==SNAPSHOT_FRAME_BYTES);
+    }
+    assert(!memcmp(saved_capture,mapped,sizeof(mapped)));
     agc_weighted_worker_stop(stream.agc_weighted_worker);
     assert(!maps && !unmaps && from_device > 0);
     from_device=0;
@@ -409,7 +421,10 @@ int main(void) {
             uint16_t *pixels = (uint16_t *)plane->va;
             for (unsigned j = 0; j < RAW_SIZE_W * RAW_SIZE_H; ++j) pixels[j] = 1000 + i*10 + j;
             int status = -1;
-            int loan = !weighted || i < 2;
+            /* Both modes can lend the unfiltered plane even with display history.
+             * A held VCAP lease (pending snapshot) forces the copy path. */
+            int loan = i % 3 != 2;
+            stream.cap_lease.held = !loan;
             int patched = i % 2;
             int reads = from_device, writes = to_device;
             if (patched) {

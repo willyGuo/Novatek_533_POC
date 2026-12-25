@@ -13,7 +13,7 @@ from test_virtual_com import HARNESS, ROOT, TDC_DIAGNOSTIC_SOURCE
 
 CONFIG = r'''
 #include "Pipeline/command/application_command.h"
-#define CFG_SETTING_COUNT 32
+#define CFG_SETTING_COUNT 33
 static APP_CONFIG_SETTING fixture_settings[CFG_SETTING_COUNT];
 static char fixture_values[CFG_SETTING_COUNT][48], last_key[128];
 static int gamma_enabled;
@@ -62,6 +62,8 @@ int main(int argc,char **argv)
             fixture_settings[i]=(APP_CONFIG_SETTING){vcom_app_settings[i].key,"TDC","immediate",-40,125,0.1};
         if (!strcmp(vcom_app_settings[i].key,"tdc_sensor_enable") || !strcmp(vcom_app_settings[i].key,"tdc_lens_enable"))
             fixture_settings[i]=(APP_CONFIG_SETTING){vcom_app_settings[i].key,"TDC","immediate",0,1,1};
+        if (!strcmp(vcom_app_settings[i].key,"temporal_nr_strength"))
+            fixture_settings[i]=(APP_CONFIG_SETTING){vcom_app_settings[i].key,"Display","frame",0,3,1};
         if (!strcmp(vcom_app_settings[i].module,"bpr"))
             fixture_settings[i]=(APP_CONFIG_SETTING){vcom_app_settings[i].key,"BPR","immediate",0,1,1};
         strcpy(fixture_values[i],"1");
@@ -472,7 +474,9 @@ def main():
                 replies[request] = json.loads(data)
         schema = replies[101]["settings"]
         assert next(s for s in schema if s["key"] == "bpr_correction")["scope"] == "static"
-        assert len(schema) == 34 and sum(item["persistent"] for item in schema) == 32
+        assert len(schema) == 35 and sum(item["persistent"] for item in schema) == 33
+        nr = next(item for item in schema if item["key"] == "temporal_nr_strength")
+        assert (nr["module"],nr["parameter"],nr["min"],nr["max"],nr["apply"]) == ("liveview","temporal_nr_strength",0,3,"frame")
         assert {item["key"] for item in schema if item["key"].startswith(("bpr_", "runtime_bpr_"))} == {
             "bpr_correction", "runtime_bpr_enable",
         }

@@ -45,6 +45,7 @@ typedef struct {
 	unsigned int fps;
 	int liveview_mirror;
 	int pseudo_color_mode;
+	int temporal_nr_strength;
 	unsigned int startup_skip_frames;
 	int sensor[ATTO_SENSOR_COUNT];
 	int nuc_correction;
@@ -80,6 +81,22 @@ static void cfg_lock(void) { pthread_once(&g_config_once,cfg_init_mutex); pthrea
 static void cfg_unlock(void) { pthread_mutex_unlock(&g_config_lock); }
 
 static APP_CONFIG_VALUES g_app_config;
+
+/* Publish a single preset after a successful save. The RAW producer never
+ * takes the CFG lock or observes a half-updated enable/strength pair. */
+static unsigned temporal_nr_strength = TEMPORAL_NR_DEFAULT;
+static const char *const temporal_nr_names[] = {"Off", "Low", "Medium", "High"};
+
+unsigned app_config_temporal_nr_strength(void)
+{
+	return __atomic_load_n(&temporal_nr_strength, __ATOMIC_RELAXED);
+}
+
+static void cfg_apply_temporal_nr(const APP_CONFIG_VALUES *config)
+{
+	__atomic_store_n(&temporal_nr_strength, (unsigned)config->temporal_nr_strength, __ATOMIC_RELAXED);
+}
+
 /* Prevent a menu save from replacing an uploaded file with pre-restart values. */
 static int g_app_config_uploaded;
 
@@ -175,6 +192,7 @@ static void cfg_initialize_from_runtime(void)
 	g_app_config.fps = liveview_get_fps();
 	g_app_config.liveview_mirror = liveview_get_mirror();
 	g_app_config.pseudo_color_mode = pseudo_get_mode();
+	g_app_config.temporal_nr_strength = (int)app_config_temporal_nr_strength();
 	g_app_config.startup_skip_frames =
 		liveview_get_startup_skip_frames();
 	g_app_config.nuc_correction = nuc_is_enabled();
@@ -347,6 +365,10 @@ static int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char
 	} else if (strcmp(key, "pseudo_color_mode") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0 || int_value < 0 || int_value > 3) return -1;
 		config->pseudo_color_mode = (int)int_value;
+	} else if (strcmp(key, "temporal_nr_strength") == 0) {
+		if (cfg_parse_long(value, &int_value) || int_value < 0 || int_value > TEMPORAL_NR_HIGH)
+			return -1;
+		config->temporal_nr_strength = (int)int_value;
 	} else if (strcmp(key, "startup_skip_frames") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0 || int_value < 0) return -1;
 		config->startup_skip_frames = (unsigned int)int_value;
@@ -430,6 +452,7 @@ static int cfg_apply_runtime(const APP_CONFIG_VALUES *config)
 		apply_result = -1;
 	}
 	liveview_set_mirror(config->liveview_mirror);
+	cfg_apply_temporal_nr(config);
 	if (pseudo_set_mode(config->pseudo_color_mode) != 0) apply_result = -1;
 	liveview_set_startup_skip_frames(config->startup_skip_frames);
 
@@ -468,6 +491,7 @@ static int app_config_load_impl(void)
 	cfg_initialize_from_runtime();
 	cfg_reset_sensor_overrides(&g_app_config);
 	loaded_config = g_app_config;
+	loaded_config.temporal_nr_strength = TEMPORAL_NR_DEFAULT;
 	loaded_config.runtime_bpr_enable = 1; /* Older profiles used detection on every FFC. */
 
 	int copied = config_file_copy_if_missing(APP_CONFIG_LEGACY_PATH, APP_CONFIG_PATH);
@@ -489,6 +513,7 @@ static int app_config_load_impl(void)
 		/* A restart can still have the previous file's TDC switches in memory. */
 		g_app_config.tdc_sensor_enable = 0;
 		g_app_config.tdc_lens_enable = 0;
+		g_app_config.temporal_nr_strength = TEMPORAL_NR_DEFAULT;
 		g_app_config.runtime_bpr_enable = 1;
 		if (app_config_save() != 0) {
 			return -1;
@@ -591,6 +616,8 @@ static int app_config_get_int_impl(const char *key, int *value)
 		*value = g_app_config.liveview_mirror;
 	} else if (strcmp(key, "pseudo_color_mode") == 0) {
 		*value = g_app_config.pseudo_color_mode;
+	} else if (strcmp(key, "temporal_nr_strength") == 0) {
+		*value = g_app_config.temporal_nr_strength;
 	} else if (strcmp(key, "startup_skip_frames") == 0) {
 		*value = (int)g_app_config.startup_skip_frames;
 	} else if (strcmp(key, "nuc_correction") == 0) {
@@ -719,6 +746,10 @@ static int app_config_update_text_impl(const char *key, const char *value_text)
     } else if (strncmp(key, "agc_weighted_", 13) == 0) {
         if (agc_weighted_set_params(&g_app_config.weighted)) return -1;
         printf("Weighted parameters saved; apply on next Weighted frame\n");
+    } else if (!strcmp(key, "temporal_nr_strength")) {
+        cfg_apply_temporal_nr(&g_app_config);
+        printf("Temporal NR saved as %s. Applies on the next frame.\n",
+               temporal_nr_names[g_app_config.temporal_nr_strength]);
     } else if (strcmp(key, "pseudo_color_mode") == 0) {
         ret = pseudo_request_mode(g_app_config.pseudo_color_mode);
         if (ret != 0) return ret;
@@ -757,6 +788,8 @@ static int app_config_show_file(void)
 
 	printf("4. %-31s = %d (%s)\n", "pseudo_color_mode",
 	       view.pseudo_color_mode, pseudo_mode_name(view.pseudo_color_mode));
+	printf("5. %-31s = %d (%s)\n", "temporal_nr_strength",
+	       view.temporal_nr_strength, temporal_nr_names[view.temporal_nr_strength]);
 	printf("\n[BPR]\n");
 	printf("1. %-31s = %d (%s)\n", "bpr_correction",
 	       view.bpr_correction,
@@ -895,6 +928,7 @@ static int app_config_liveview_menu_run(void)
 		printf("Liveview setting\n");
 		printf("1. Output FPS (30 or 60)\n");
 		printf("2. Startup skip frames\n");
+		printf("3. Temporal NR (%s)\n", temporal_nr_names[view.temporal_nr_strength]);
 		printf("0. Back\n");
 		printf("----------------------------------------\n");
 		printf("runtime: fps=%u, startup skip=%u\n",
@@ -914,6 +948,10 @@ static int app_config_liveview_menu_run(void)
 				"startup_skip_frames",
 				(int)view.startup_skip_frames,
 				0, INT_MAX, "");
+			break;
+		case 3:
+			ret = app_config_prompt_int("Temporal NR [0 Off, 1 Low, 2 Medium, 3 High]",
+				"temporal_nr_strength", view.temporal_nr_strength, 0, TEMPORAL_NR_HIGH, "");
 			break;
 		case 0:
 		case -1:
@@ -1414,6 +1452,7 @@ static int app_config_save_impl(void)
 	fprintf(fp, "fps=%u\n", g_app_config.fps);
 	fprintf(fp, "liveview_mirror=%d\n", g_app_config.liveview_mirror);
 	fprintf(fp, "pseudo_color_mode=%d\n", g_app_config.pseudo_color_mode);
+	fprintf(fp, "temporal_nr_strength=%d\n", g_app_config.temporal_nr_strength);
 
 	fprintf(fp, "startup_skip_frames=%u\n",
 		g_app_config.startup_skip_frames);
@@ -1593,6 +1632,7 @@ int app_config_update_text(const char *key,const char *value)
 static const APP_CONFIG_SETTING config_settings[] = {
     {"liveview_mirror","Display","restart",0,1,1},
     {"pseudo_color_mode","Display","frame",0,3,1},
+    {"temporal_nr_strength","Display","frame",0,3,1},
     {"fps","Liveview","restart",LIVEVIEW_MIN_UVC_FPS,LIVEVIEW_MAX_UVC_FPS,30},
     {"startup_skip_frames","Liveview","restart",0,2147483647,1},
     {"nuc_correction","NUC","immediate",0,1,1},
@@ -1676,7 +1716,7 @@ static int cfg_validate_upload(const char *path)
 			fclose(fp);
 			return APP_CONFIG_INVALID_SENSOR;
 		}
-		if ((!strcmp(key, "runtime_bpr_enable") ||
+		if ((!strcmp(key, "runtime_bpr_enable") || !strcmp(key, "temporal_nr_strength") ||
 		     !strncmp(key, "agc_weighted_adaptive_gain_", sizeof("agc_weighted_adaptive_gain_") - 1)) &&
 		    cfg_store_pair(&candidate, key, value) < 0) {
 			fclose(fp);

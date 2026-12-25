@@ -174,6 +174,7 @@ static void test_tone_preview(AGC_MODE mode)
     assert(pthread_cond_init(&w->ready, NULL) == 0);
     w->width = 2;
     w->height = 1;
+    agc_lut_set_temporal_nr(w,TEMPORAL_NR_HIGH);
     AGC_WEIGHTED_PARAMS p = AGC_WEIGHTED_DEFAULT_PARAMS;
     AGC_HISTOGRAM_P1_P99_PARAMS h = AGC_HISTOGRAM_P1_P99_DEFAULT_PARAMS;
     w->previous_mode = mode;
@@ -212,19 +213,13 @@ static void test_tone_preview(AGC_MODE mode)
     assert(rawall[0] == (100*16 + 4)*2);
     w->job_state = AGC_LUT_IDLE;
     assert(UPDATE() == 0 && preview.ready);
-    assert(w->input[0] == (mode == AGC_MODE_WEIGHTED ? 200 : 201));
-    assert(w->input[1] == (mode == AGC_MODE_WEIGHTED ? 4095 : 4096));
+    assert(w->input[0] == 201 && w->input[1] == 4096); /* Both collect unfiltered statistics. */
     assert(rawall[0] == (100*16 + 7)*2);
     w->job_state = AGC_LUT_IDLE;
     preview.lend_input = 1;
     assert(UPDATE() == 0);
-    if (mode == AGC_MODE_WEIGHTED) {
-        assert(!preview.borrowed && preview.ready && w->job_input == w->input);
-        assert(w->input[0] == 201); /* +9/16 rounds up, before offset and gain */
-    } else {
-        assert(preview.borrowed && !preview.ready && w->job_input == input);
-        assert(!agc_lut_pack_preview(w, input, sizeof(input), rawall, &lut->tone));
-    }
+    assert(preview.borrowed && !preview.ready && w->job_input == input);
+    assert(!agc_lut_pack_preview(w, input, sizeof(input), rawall, &lut->tone));
     assert(rawall[0] == (100*16 + 9)*2);
     assert(input[0] == 201 && input[1] == 4096 && rawall[2] == 0x7654);
 
@@ -473,6 +468,53 @@ static void test_weighted_cdf(void)
     assert(lut[0] == 0 && lut[1] == 1638 && lut[2] == 3393 && lut[3] == 4095);
 }
 
+static void test_temporal_presets(void)
+{
+    /* int13 scalar reference in Q4. Include both sides of each threshold,
+     * camera motion, both signs, a padded row and a non-vector tail. */
+    const unsigned current[] = {256,194,131,69};
+    const unsigned delta[] = {0,2,8,16,22,24,26,48,56,86,88,90,320};
+    enum { W = 13, H = 2, P = 16 };
+    AGC_WEIGHTED_WORKER *w = agc_weighted_worker_start(W, H);
+    assert(w);
+    uint16_t raw[H][P], out[H*W], before[H][P];
+    for (int level = 3; level >= 0; --level) {
+        agc_lut_set_temporal_nr(w, level);
+        assert(!w->display_valid);
+        for (unsigned y=0;y<H;++y)
+            for (unsigned x=0;x<P;++x)
+                raw[y][x] = x<W ? 8000 : 0xdead;
+        assert(!agc_pack_unmapped_preview(w,raw[0],sizeof(raw[0]),out,1));
+        for (unsigned i=0;i<W*H;++i) assert(out[i]==16000);
+        for (unsigned x=0;x<W;++x) {
+            raw[0][x]+=delta[x]/2;
+            raw[1][x]-=delta[x]/2;
+        }
+        memcpy(before,raw,sizeof raw);
+        agc_lut_set_temporal_nr(w, level); /* Same level must retain history. */
+        assert(!agc_pack_unmapped_preview(w,raw[0],sizeof(raw[0]),out,1));
+        for (unsigned x=0;x<W;++x) {
+            unsigned d=delta[x], r=d<=24 ? 0 : d>=88 ? 64 : d-24;
+            unsigned k=current[level]+((256-current[level])*r)/64;
+            unsigned step=(d*k+128)/256;
+            assert(out[x]==16000+step && out[W+x]==16000-step);
+        }
+        assert(w->display_valid == (level != 0) && !memcmp(before,raw,sizeof raw));
+    }
+    agc_lut_set_temporal_nr(w,TEMPORAL_NR_HIGH);
+    assert(!agc_pack_unmapped_preview(w,raw[0],sizeof(raw[0]),out,1));
+    assert(out[3]==16016);
+    agc_lut_set_temporal_nr(w,TEMPORAL_NR_OFF);
+    raw[0][3]=8000;
+    assert(!agc_pack_unmapped_preview(w,raw[0],sizeof(raw[0]),out,1) && out[3]==16000);
+    agc_lut_set_temporal_nr(w,TEMPORAL_NR_MEDIUM);
+    assert(!agc_pack_unmapped_preview(w,raw[0],sizeof(raw[0]),out,1) && out[3]==16000);
+    raw[0][3]=1001;
+    assert(!agc_pack_unmapped_preview(w,raw[0],sizeof(raw[0]),out,0) && out[3]==16016);
+    agc_weighted_worker_stop(w);
+    puts("PASS: temporal Off/Low/Medium/High, Q3/RAW12, AGC Off, reseeding and motion thresholds");
+}
+
 static void test_display_nr(void)
 {
     enum { W = 19, H = 3, PITCH = 23 };
@@ -492,7 +534,6 @@ static void test_display_nr(void)
             input[i/W][i%W] = i == 0 ? UINT16_MAX : i == 1 ? 0 :
                 2000 + (frame*(i%9+1) + i)%13;
         memcpy(original, input, sizeof(input));
-        int seeded = w->display_valid;
         assert(!pack_display(w, input[0], sizeof(input[0]), out, &tone, w->input));
         assert(!memcmp(input, original, sizeof(input)) && out[W*H] == 0xdead);
         for (unsigned i = 0; i < W*H; ++i) {
@@ -506,14 +547,14 @@ static void test_display_nr(void)
             ref[i] = (!frame || frame==37 || frame==94) ? q :
                 ref[i] + (delta < 0 ? -step : step);
             assert(w->input[W*H+i] == ref[i]);
-            assert(w->input[i] == (seeded ? (ref[i]+8)/16 : raw));
+            assert(w->input[i] == raw);
             int v = ref[i] - 16*tone.input_offset_dn;
             unsigned packed = v > 0 ? (unsigned)v << tone.input_gain_shift : 0;
             assert(out[i] == (packed > 65520 ? 65520 : packed));
         }
     }
     agc_weighted_worker_stop(w);
-    puts("PASS: 160 frames of display NR and rounded Weighted stats, motion, reset, offsets and padded RAW");
+    puts("PASS: 160 frames of display NR and independent Weighted stats, motion, reset, offsets and padded RAW");
 }
 
 static void test_live_adaptive_endpoints(void)
@@ -572,6 +613,7 @@ static void test_warm_curve(void)
 int main(void)
 {
     test_warm_curve();
+    test_temporal_presets();
     test_display_nr();
     test_brightness();
     test_brightness_deadband();
