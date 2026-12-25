@@ -60,7 +60,7 @@ make
 /usr/bin/Tiffany_thermal_533
 ```
 
-目前固定 ATTO640、640x480、pipeline ID 0，不接受 sensor 數字參數。FPS 與略過張數由 `/mnt/userdata/tiffany_thermal.cfg` 載入。
+目前固定 ATTO640、648×480 接收、640×480 影像輸出、pipeline ID 0，不接受 sensor 數字參數。FPS 與略過張數由 `/mnt/userdata/tiffany_thermal.cfg` 載入。
 
 ### SDK 開機啟動與 UART 選單
 
@@ -423,6 +423,27 @@ K/B 與聯合校正使用暫存檔、備份和 `.nuc.pending` 記錄更新進度
 
 舊 sensor_temp/point1..point5 與 blackbody_temp 檔案不再使用，也不會自動刪除或轉換。更新後請重新執行兩點校正，或準備與此 Q7／additive-B 格式相符的 K_q7.bin/B_x8.bin。NUC CFG 只保留 nuc_correction，已移除溫度點與切表週期；舊 CFG 的這些 key 會被略過，重新儲存時不再輸出。
 
+## VTEMP_D 數位感測器溫度
+
+在 **Serial Terminal → Sensor & Lens → VTEMP_D (°C)** 按 **Read**，或在 UART 選 **6. TDC → 6. Show Sensor Temperature (VTEMP_D)**。數值為 ATTO640 本身的溫度估計。Sensor ADC、Lens、TDC 校正和補償仍使用原有來源。
+
+### 部署
+
+將 `Driver/sen_atto640.c` 同步到 SDK 的 `code/hdal/ext_devices/sensor/sen_atto640/sen_atto640.c`，重建 `nvt_sen_atto640.ko`，和支援 VTEMP_D 的 APP 一起打包到 rootfs。30 與 60 FPS 兩種模式都固定接收 648×480，不需要額外的模組參數。若先前在 `S10_SysInit2` 加過接收寬度參數，請移除該參數並保留其他設定。ATTO640 載入行如下。
+
+```sh
+modprobe nvt_sen_atto640 sen_cfg_path=/mnt/app/sensor/sen_atto640_533.cfg
+```
+
+更新後重新開機，在驅動模式訊息確認 `RX 648x480`，再於 Liveview 啟動後用 `GET sensor vtemp` 確認讀值。若仍載入舊版 640 欄驅動，APP 可保留影像，但無法取得 VTEMP_D。
+
+### 資料與驗證
+
+- APP 在抽幀前讀取 60 FPS 的 `CTL_SEN_MODE_2`。接收端每行保留 640 個有效像素和 8 個行間時脈。TDC、NUC、FFC 依實際行距讀取，UVC 與 RAW 維持 640×480，每張 RAW16 為 614,400 bytes。
+- 每行只採用時脈 5–8。每幀最多 1,920 筆，排除超出 12-bit 的值。有效樣本至少 100 筆，兩端各去掉 10%，捨棄全低與滿刻度的結果。每幀平均值乘 16 後四捨五入為 Q4。
+- 依 int13 換算，`°C = 355.65 − 0.00684 × mean(Q4)`。例如 12-bit 均值 2800 對應 Q4 44800，換算 49.2180 °C。此例不代表實測精度。只使用未滿一秒、最近最多 30 個有效幀，至少需要 4 幀。停止 Liveview 會清除讀值。
+- 上板分別選 30 和 60 FPS，檢查 `GET sensor vtemp`、ADC 與 Lens，並確認重啟 Liveview、FFC、未開 UVC 預覽時的讀值。比對各校正組合的 Original／Corrected RAW、UVC 畫面行對齊與實際 FPS。通訊格式見[個別溫度](docs/application_command_api.md#個別溫度)。
+
 ## TDC
 
 在 Toolkit 的 **Serial Terminal → Calibration → Calibrate TDC** 選擇 **Sensor** 或 **Lens**。
@@ -448,7 +469,7 @@ UART 的 TDC 選單提供 **Calibrate TDC (Toolkit)** 操作指引、**Reload TD
 Liveview 啟動後，UART 選 `5. Run TDC GFX Diagnostic`，或由 Virtual COM 執行 `GET tdc diagnostic`。
 診斷以固定的 25.0°C 參考溫度和 10 組虛擬係數驗證 CPU 漂移與整數補償，再將虛擬 RAW 和校正量送入 TDC 的 GFX 加減流程。
 表格並列推算值 `Pred RAW` 和從輸出緩衝區實際讀回的 `GFX RAW`，兩者相等且 CPU 檢查一致時顯示 `PASS`。
-Toolkit 的 **Serial Terminal → Sensor & Lens** 也可透過 `GET sensor temperature` 和 `GET lens temperature` 個別讀取溫度。
+Toolkit 的 **Serial Terminal → Sensor & Lens** 也可透過 `GET sensor temperature`、`GET sensor vtemp` 和 `GET lens temperature` 分別讀取 ADC、VTEMP_D 和鏡頭溫度。
 
 Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 32 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
 
@@ -575,6 +596,7 @@ python tests/test_raw_capture_pipeline.py
 python tests/test_raw_stop_cleanup.py
 python tests/test_pipeline_initialization.py
 python tests/test_atto640_modes.py --sdk <SDK_ROOT>
+python tests/test_vtemp_capture.py
 python tests/test_thermal_buffers.py
 python tests/test_bpr_reload.py
 python tests/test_pseudo_color.py

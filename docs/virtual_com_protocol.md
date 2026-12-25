@@ -36,12 +36,13 @@ RAW owner copies a valid frame → fixed RAM capture slot
 
 ## Application Command API 2
 
-韌體使用 Application Command API 2，HELLO 回報 Sensor／Lens 各自的溫度讀取能力，封包使用 Framing v1。完整指令、32 項 CFG 參數對照和操作說明見 [Application Command API 2](application_command_api.md)。
+韌體使用 Application Command API 2，HELLO 分別回報 Sensor ADC、VTEMP_D 與 Lens 的讀取能力（`sensor_temperature`、`sensor_vtemp`、`lens_temperature`），封包使用 Framing v1。完整指令、32 項 CFG 參數對照和操作說明見 [Application Command API 2](application_command_api.md)。
 
 ```text
 GET weighted_mapping clip_limit
 SET percentile_linear percentile_low 1
 GET sensor temperature
+GET sensor vtemp
 GET lens temperature
 EXEC nuc CAPTURE LOW
 EXEC raw RECORD corrected 30

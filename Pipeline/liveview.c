@@ -15,6 +15,7 @@
 #include "liveview.h"
 #include "menu.h"
 #include "frame_lease.h"
+#include "vtemp_capture.h"
 #include "command/virtual_com.h"
 #include "../ISP/Pseudo/pseudo.h"
 #include "../ISP/VPE/vpe_mirror.h"
@@ -100,15 +101,11 @@
 #error "FFC averaging currently supports exactly 4 frames"
 #endif
 
-/* Requested ATTO640 active resolution used to select the sensor mode. */
+/* Active image size stays fixed even when VCAP also receives VTEMP_D. */
 #define SENSOR_MODE_W           640
 #define SENSOR_MODE_H           480
 
-/*
- * This port expects the ATTO640 VCAP driver to return the active image. It
- * expects dim=640x480 and loff=1280 bytes, with no dummy columns or
- * rows in the frame handed to this pipeline.
- */
+_Static_assert(SENSOR_MODE_W == VTEMP_ACTIVE_WIDTH, "Incorrect VTEMP_D tail offset");
 #define RAW_SIZE_W              SENSOR_MODE_W
 #define RAW_SIZE_H              SENSOR_MODE_H
 #define RAW_SCALE_PLANE_BYTES   (RAW_SIZE_W * RAW_SIZE_H)
@@ -116,7 +113,7 @@
 #define VDO_SIZE_W      RAW_SIZE_W
 #define VDO_SIZE_H      RAW_SIZE_H
 
-/* The complete VCAP frame is also the 640x480 active image. */
+/* Active columns begin at the left edge of each VCAP row. */
 #define RAW_ACTIVE_X            0
 #define RAW_ACTIVE_Y            0
 #define RAW_ACTIVE_W            RAW_SIZE_W
@@ -215,12 +212,14 @@ static HD_COMMON_MEM_POOL_INFO common_pool(UINT32 bytes, UINT32 count)
 	};
 }
 
+#define VCAP_BLOCK_BYTES (DBGINFO_BUFSIZE() \
+	+ VDO_CA_BUF_SIZE(CA_WIN_NUM_W, CA_WIN_NUM_H) \
+	+ VDO_LA_BUF_SIZE(LA_WIN_NUM_W, LA_WIN_NUM_H) \
+	+ VDO_RAW_BUFSIZE(VTEMP_POOL_WIDTH, RAW_SIZE_H, CAP_OUT_FMT))
+
 static HD_RESULT mem_init(void)
 {
-	const UINT32 raw_bytes = DBGINFO_BUFSIZE()
-		+ VDO_CA_BUF_SIZE(CA_WIN_NUM_W, CA_WIN_NUM_H)
-		+ VDO_LA_BUF_SIZE(LA_WIN_NUM_W, LA_WIN_NUM_H)
-		+ VDO_RAW_BUFSIZE(RAW_SIZE_W, RAW_SIZE_H, CAP_OUT_FMT);
+	const UINT32 raw_bytes = VCAP_BLOCK_BYTES;
 	const UINT32 yuv_bytes = DBGINFO_BUFSIZE()
 		+ VDO_YUV_BUFSIZE(RAW_ACTIVE_W, RAW_ACTIVE_H, HD_VIDEO_PXLFMT_YUV420);
 
@@ -863,11 +862,23 @@ static void liveview_request_shutter_fault_stop(VIDEO_LIVEVIEW *stream)
 	liveview_request_fault_stop(stream, 1);
 }
 
+static HD_RESULT liveview_cap_release(VIDEO_LIVEVIEW *stream);
+
 static HD_RESULT liveview_cap_pull(VIDEO_LIVEVIEW *stream,
 	HD_VIDEO_FRAME *frame, INT32 wait_ms)
 {
-	return frame_lease_pull(&stream->cap_lease, hd_videocap_pull_out_buf,
+	HD_RESULT ret = frame_lease_pull(&stream->cap_lease, hd_videocap_pull_out_buf,
 		stream->cap_path, frame, wait_ms);
+	if (ret != HD_OK) return ret;
+	/* Sample before preview rate limiting, calibration or early VCAP release. */
+	if (vtemp_capture_frame(frame, VCAP_BLOCK_BYTES) != HD_OK) {
+		printf("Invalid VCAP frame %ux%u, line offset %u\n",
+		       (unsigned)frame->dim.w, (unsigned)frame->dim.h, (unsigned)frame->loff[0]);
+		(void)liveview_cap_release(stream);
+		liveview_request_fault_stop(stream, 0);
+		return HD_ERR_NG;
+	}
+	return HD_OK;
 }
 
 static HD_RESULT liveview_cap_release(VIDEO_LIVEVIEW *stream)
@@ -3409,6 +3420,8 @@ static HD_RESULT liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)
 		ctx->proc_thread_created = 0;
 		stream[0].proc_thread_id = 0;
 	}
+	ret = vtemp_capture_stop();
+	if (ret != HD_OK) { printf("VTEMP_D unmap failed=%d; retry Stop\n", ret); goto failed; }
     ret = uvc_output_stop(&stream[0].uvc_output);
     if (ret != HD_OK) { printf("UVC output stop failed=%d; retry Stop\n", ret); goto failed; }
 	ret = vpe_mirror_stop();

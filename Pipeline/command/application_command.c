@@ -167,6 +167,7 @@ void vcom_app_parse(char *body,VCOM_APP_COMMAND *out)
         out->kind=VCOM_APP_TDC_DIAGNOSTIC;
     else if (!writing && !strcmp(out->module,"liveview") && !strcmp(out->parameter,"tone_curve"))
         out->kind=VCOM_APP_TONE_CURVE;
+    else if (!writing && !strcmp(out->parameter,"vtemp") && !strcmp(out->module,"sensor")) out->kind=VCOM_APP_SENSOR_VTEMP;
     else if (!writing && !strcmp(out->parameter,"temperature") && !strcmp(out->module,"sensor")) out->kind=VCOM_APP_SENSOR_TEMPERATURE;
     else if (!writing && !strcmp(out->parameter,"temperature") && !strcmp(out->module,"lens")) out->kind=VCOM_APP_LENS_TEMPERATURE;
     else if (!strcmp(out->module,"sensor")) {

@@ -88,7 +88,8 @@ static HD_RESULT vendor_gfx_grph_trigger(int id, VENDOR_GFX_GRPH_TRIGGER_PARAM *
         int plane = dual ? planes[minus][i] : single[i];
         UINTPTR address = mock_gfx_buffer ? (UINTPTR)mock_gfx_buffer + plane * width * height * 2
                                         : mock_runtime_planes[plane];
-        assert(p->images[i].img_id == i && p->images[i].lineoffset == width * 2);
+        unsigned row_bytes = !mock_gfx_buffer && plane == 0 ? 24U : width * 2;
+        assert(p->images[i].img_id == i && p->images[i].lineoffset == row_bytes);
         assert(p->images[i].dram_addr == address);
     }
     if (!minus && mock_gfx_fault == 2)
@@ -97,7 +98,8 @@ static HD_RESULT vendor_gfx_grph_trigger(int id, VENDOR_GFX_GRPH_TRIGGER_PARAM *
     const UINT16 *b = (const UINT16 *)p->images[1].dram_addr;
     UINT16 *dst = (UINT16 *)p->images[2].dram_addr;
     for (unsigned i = 0; i < width * height; ++i) {
-        int value = minus ? a[i] - b[i] : a[i] + b[i];
+        unsigned src = (i / width) * (p->images[0].lineoffset / 2) + i % width;
+        int value = minus ? a[src] - b[i] : a[src] + b[i];
         dst[i] = (UINT16)(value < 0 ? 0 : value > 65535 ? 65535 : value);
     }
     if (!minus && mock_gfx_fault == 1)
@@ -150,7 +152,7 @@ typedef int HD_RESULT;
 #define TDC_FILE_DCC "DCC_value.bin"
 #define TDC_FILE_LC "LC_value.bin"
 typedef UINTPTR HD_COMMON_MEM_VB_BLK;
-typedef struct { UINTPTR phy_addr[1]; HD_COMMON_MEM_VB_BLK blk; } HD_VIDEO_FRAME;
+typedef struct { UINTPTR phy_addr[1]; HD_COMMON_MEM_VB_BLK blk; UINT32 loff[1], ph[1]; } HD_VIDEO_FRAME;
 #define HD_COMMON_MEM_VB_INVALID_BLK ((HD_COMMON_MEM_VB_BLK)-1)
 #define HD_COMMON_MEM_COMMON_POOL 1
 #define HD_COMMON_MEM_MEM_TYPE_CACHE 1
@@ -249,8 +251,11 @@ static void assert_gfx_correction(unsigned expected_bank, unsigned ops, UINT16 f
 {
     UINT16 raw[TDC_RAW_PIXELS] = {2000, 2000, 1, 65534, 0, 65535, 3, 65534};
     UINT16 result[TDC_RAW_PIXELS] = {0};
-    HD_VIDEO_FRAME input = {{(UINTPTR)raw}, 1}, output;
-    mock_runtime_planes[0] = (UINTPTR)raw;
+    UINT16 padded[24] = {0};
+    memcpy(padded, raw, 8);
+    memcpy(padded + 12, raw + 4, 8);
+    HD_VIDEO_FRAME input = {{(UINTPTR)padded}, 1, {24}, {2}}, output;
+    mock_runtime_planes[0] = (UINTPTR)padded;
     mock_runtime_planes[1] = g_tdc.correction[expected_bank].pa;
     mock_runtime_planes[2] = mock_runtime_planes[1] + TDC_RAW_BYTES;
     mock_runtime_planes[3] = g_tdc.scratch.pa;
@@ -259,6 +264,7 @@ static void assert_gfx_correction(unsigned expected_bank, unsigned ops, UINT16 f
     mock_gfx_phase = 1;
     assert(tdc_apply(&input, &output, (UINTPTR)result, 2, 4, 2) == HD_OK);
     assert(mock_gfx_phase == 1 + !!(ops & TDC_OP_SUBTRACT) + !!(ops & TDC_OP_ADD));
+    assert(output.loff[0] == (ops ? 8 : 24) && output.ph[0] == 2);
     if (!ops) {
         assert(output.phy_addr[0] == input.phy_addr[0] && output.blk == input.blk && result[0] == 0);
     } else {

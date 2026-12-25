@@ -157,9 +157,10 @@ int tdc_menu_run(void)
 		printf("TDC menu\n");
 		printf("1. Calibrate TDC (Toolkit)\n");
 		printf("2. Reload TDC tables\n");
-		printf("3. Show Current Sensor Temperature\n");
+		printf("3. Show Sensor Temperature (ADC)\n");
 		printf("4. Show Current Lens Temperature\n");
 		printf("5. Run TDC GFX Diagnostic\n");
+		printf("6. Show Sensor Temperature (VTEMP_D)\n");
 		printf("0. Back\n");
 		liveview_control_lock();
 		printf("runtime: %s, Sensor table=%s, Lens table=%s, interval=%u sec\n",
@@ -179,6 +180,15 @@ int tdc_menu_run(void)
 		case 3: tdc_show_sensor_temperature(); break;
 		case 4: tdc_show_lens_temperature(); break;
 		case 5: tdc_print_diagnostic(); break;
+		case 6: {
+			VTEMP_D_READING reading;
+			if (vtemp_d_read(&reading) == 0)
+				printf("VTEMP_D = %.4f C (%u frames, age %u ms)\n",
+				       (double)reading.celsius, reading.frames, reading.age_ms);
+			else
+				puts("VTEMP_D unavailable. Check Liveview and the 648x480 ATTO640 driver.");
+			break;
+		}
 		case 0:
 		case -1: return 0;
 		case MENU_OPTION_REFRESH: break;
@@ -718,7 +728,8 @@ const char *tdc_install_table(const char *temporary, int sensor_table, int runni
 
 
 static HD_RESULT tdc_apply_gfx(UINTPTR raw_pa, UINTPTR positive_pa, UINTPTR negative_pa,
-                               UINTPTR scratch_pa, UINTPTR out_pa, UINT32 raw_width, UINT32 raw_height)
+                               UINTPTR scratch_pa, UINTPTR out_pa, UINT32 raw_width, UINT32 raw_height,
+                               UINT32 raw_stride)
 {
 	VENDOR_GFX_GRPH_TRIGGER_PARAM param = {0};
 	param.format = VENDOR_GFX_GRPH_FORMAT_16BITS;
@@ -727,7 +738,7 @@ static HD_RESULT tdc_apply_gfx(UINTPTR raw_pa, UINTPTR positive_pa, UINTPTR nega
 
 	param.images[0].img_id = VENDOR_GFX_GRPH_IMG_ID_A;
 	param.images[0].dram_addr = raw_pa;
-	param.images[0].lineoffset = raw_width * 2;
+	param.images[0].lineoffset = raw_stride;
 	param.images[0].width = raw_width * 2;
 	param.images[0].height = raw_height;
 	param.images[1].img_id = VENDOR_GFX_GRPH_IMG_ID_B;
@@ -750,6 +761,7 @@ static HD_RESULT tdc_apply_gfx(UINTPTR raw_pa, UINTPTR positive_pa, UINTPTR nega
 	if (negative_pa) {
 		param.command = VENDOR_GFX_GRPH_CMD_PLUS_SHF;
 		param.images[0].dram_addr = positive_pa ? scratch_pa : raw_pa;
+		if (positive_pa) param.images[0].lineoffset = raw_width * 2;
 		param.images[1].dram_addr = negative_pa;
 		param.images[2].dram_addr = out_pa;
 		HD_RESULT ret = vendor_gfx_grph_trigger(0, &param);
@@ -793,7 +805,7 @@ const char *tdc_run_diagnostic(TDC_DIAGNOSTIC *result)
 		error = "TDC_DIAGNOSTIC_CACHE_FAILED";
 	else if (tdc_apply_gfx(pa, pa + TDC_DIAG_PLANE_BYTES, pa + 2U * TDC_DIAG_PLANE_BYTES,
 	                       pa + 3U * TDC_DIAG_PLANE_BYTES, pa + 4U * TDC_DIAG_PLANE_BYTES,
-	                       TDC_RAW_WIDTH, TDC_DIAG_HEIGHT) != HD_OK)
+	                       TDC_RAW_WIDTH, TDC_DIAG_HEIGHT, TDC_RAW_WIDTH * 2U) != HD_OK)
 		error = "TDC_DIAGNOSTIC_GFX_FAILED";
 	else if (hd_common_mem_cache_sync(output, TDC_DIAG_PLANE_BYTES, HD_COMMON_MEM_DMA_FROM_DEVICE) != HD_OK)
 		error = "TDC_DIAGNOSTIC_CACHE_FAILED";
@@ -844,12 +856,14 @@ HD_RESULT tdc_apply(HD_VIDEO_FRAME *in_frame,
 	UINTPTR positive_pa = (ops & TDC_OP_SUBTRACT) ? correction_pa : 0;
 	UINTPTR negative_pa = (ops & TDC_OP_ADD) ? correction_pa + TDC_RAW_BYTES : 0;
 	HD_RESULT ret = tdc_apply_gfx(in_frame->phy_addr[0], positive_pa, negative_pa,
-	                              g_tdc.scratch.pa, out_pa, raw_width, raw_height);
+	                              g_tdc.scratch.pa, out_pa, raw_width, raw_height, in_frame->loff[0]);
 	if (ret != HD_OK)
 		return ret;
 
 	memcpy(out_frame, in_frame, sizeof(*out_frame));
 	out_frame->phy_addr[0] = out_pa;
 	out_frame->blk = out_blk;
+	out_frame->loff[0] = raw_width * 2;
+	out_frame->ph[0] = raw_height;
 	return HD_OK;
 }

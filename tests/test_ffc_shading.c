@@ -352,6 +352,30 @@ static void test_ffc_zero_offset_planes(void)
         (UINTPTR)out, 2, RAW_SIZE_W, RAW_SIZE_H, NULL, 0, 0) == HD_OK);
     assert(gfx_calls == 1 && out[0] == 101 && out[1] == 65535);
 
+    /* Direct VCAP -> FFC with the 648 receiver, no upstream NUC or TDC.
+       Check both the single and the dual pass with a non-image tail. */
+    static UINT16 wide[RAW_SIZE_H][RAW_SIZE_W + 8];
+    for (unsigned y=0; y<RAW_SIZE_H; ++y) {
+        memcpy(wide[y], nuc_frame + y * RAW_SIZE_W, stride);
+        for (unsigned x=RAW_SIZE_W; x<RAW_SIZE_W+8; ++x) wide[y][x] = 2800;
+    }
+    in.phy_addr[0] = (UINTPTR)wide;
+    in.loff[0] = sizeof(wide[0]);
+    assert(ffc_apply(&in, &result, (UINTPTR)plus, (UINTPTR)minus, (UINTPTR)intermediate,
+        (UINTPTR)out, 2, RAW_SIZE_W, RAW_SIZE_H, NULL, 0, 0) == HD_OK);
+    assert(result.loff[0] == stride && out[0] == 101);
+    assert(!memcmp(out+1, nuc_frame+1, BYTES-sizeof(UINT16)));
+    ffc_set_shading_enabled(0);
+    scratch[0] = 101;
+    scratch[1] = 99;
+    assert(ffc_update_table_from_raw((UINTPTR)scratch, stride, 0, 0, RAW_SIZE_W, RAW_SIZE_H, NULL) == 0);
+    gfx_calls = 0;
+    assert(ffc_apply(&in, &result, (UINTPTR)plus, (UINTPTR)minus, (UINTPTR)intermediate,
+        (UINTPTR)out, 2, RAW_SIZE_W, RAW_SIZE_H, NULL, 0, 0) == HD_OK);
+    assert(gfx_calls == 2 && out[0] == 99 && out[1] == 65535);
+    assert(!memcmp(out+2, nuc_frame+2, BYTES-2*sizeof(UINT16)));
+    scratch[1] = 100;
+    in.phy_addr[0] = (UINTPTR)nuc_frame;
     /* A layout without a shading base still tracks zero planes on table writes. */
     ffc_bind_runtime((UINTPTR)plus, (UINTPTR)minus, 4 * sizeof(UINT16));
     assert(!g_shading_base);

@@ -20,7 +20,7 @@ typedef uint64_t UINT64;
 typedef uintptr_t UINTPTR;
 typedef uintptr_t HD_COMMON_MEM_VB_BLK;
 typedef int HD_RESULT;
-typedef struct { UINTPTR phy_addr[3]; HD_COMMON_MEM_VB_BLK blk; } HD_VIDEO_FRAME;
+typedef struct { UINTPTR phy_addr[3]; HD_COMMON_MEM_VB_BLK blk; UINT32 loff[3], ph[3]; } HD_VIDEO_FRAME;
 #define HD_OK 0
 #define FALSE 0
 static int fail_cache_after;
@@ -106,7 +106,7 @@ static void test_nuc_gfx(void)
 {
     const UINTPTR raw = 0x1000, gain = 0x2000, positive = 0x3000, negative = 0x4000;
     const UINTPTR scaled = 0x5000, subtracted = 0x6000, corrected = 0x7000;
-    HD_VIDEO_FRAME input = {.phy_addr = {raw}, .blk = 1};
+    HD_VIDEO_FRAME input = {.phy_addr = {raw}, .blk = 1, .loff = {1344}};
     for (fail_gfx_at = 0; fail_gfx_at <= 4; ++fail_gfx_at) {
         HD_VIDEO_FRAME output = {0};
         gfx_count = 0;
@@ -118,6 +118,9 @@ static void test_nuc_gfx(void)
             continue;
         }
         assert(result == HD_OK && gfx_count == 4);
+        assert(output.loff[0] == 1280 && output.ph[0] == 480);
+        for (unsigned i = 0; i < 4; ++i)
+            assert(gfx_requests[i].images[0].lineoffset == (i < 2 ? 1344 : 1280));
         assert(output.phy_addr[0] == corrected && output.blk == 2);
         const VENDOR_GFX_GRPH_TRIGGER_PARAM *setup = &gfx_requests[0];
         assert(setup->command == VENDOR_GFX_GRPH_CMD_MULTIPLY_DIV);
@@ -148,7 +151,7 @@ static void test_nuc_zero_offset_planes(void)
     const UINT16 gains[] = {128, 128, 128, 128};
     UINT16 offsets[4] = {0}, plus[4], minus[4];
     UINT8 k[4];
-    HD_VIDEO_FRAME input = {.phy_addr = {raw}, .blk = 1}, output = {0};
+    HD_VIDEO_FRAME input = {.phy_addr = {raw}, .blk = 1, .loff = {1280}}, output = {0};
     const int offset_cases[][2] = {{0, 0}, {17, 0}, {0, -32768}, {17, -32768}, {0, 0}};
     nuc_bind_runtime((UINTPTR)k, (UINTPTR)plus, (UINTPTR)minus, sizeof(offsets), NULL);
     fail_gfx_at = 0;

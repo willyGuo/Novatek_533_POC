@@ -78,16 +78,25 @@ SET percentile_linear percentile_high 99
 
 ```text
 GET sensor temperature
+GET sensor vtemp
 GET lens temperature
 ```
 
-兩條指令各自只呼叫對應的讀取函式，不依賴 TDC enable。HELLO 的 `sensor_temperature:true`、`lens_temperature:true` 分別代表支援。成功回覆：
+三條指令分別讀取 Sensor ADC、VTEMP_D 與 Lens，均不依賴 TDC 開關。HELLO 分別回報 `sensor_temperature`、`sensor_vtemp`、`lens_temperature`。這些旗標代表韌體支援指令，讀值是否有效以各次回覆為準。以下為 ADC 回覆範例。
 
 ```json
 {"ok":true,"module":"sensor","parameter":"temperature","value":31.1250,"unit":"C"}
 ```
 
-失敗或非有限值回覆 `ok:false`，error 為 `SENSOR_TEMPERATURE_READ_FAILED` 或 `LENS_TEMPERATURE_READ_FAILED`。Toolkit 只更新該通道的數值或失敗狀態，顯示 °C 小數四位。沒有合併溫度指令；先前的 `TDC TEMPERATURE` 已移除。
+ADC 和 Lens 讀取失敗或得到非有限值時，回覆 `ok:false`，錯誤分別是 `SENSOR_TEMPERATURE_READ_FAILED` 和 `LENS_TEMPERATURE_READ_FAILED`。
+
+`GET sensor vtemp` 只讀取 Liveview 最近一秒內最多 30 個有效幀的 VTEMP_D 平均溫度。`frames` 是參與平均的幀數，`age_ms` 是最近有效幀距今的毫秒數。下例為模擬值。
+
+```json
+{"ok":true,"module":"sensor","parameter":"vtemp","value":49.2180,"unit":"C","frames":30,"age_ms":12}
+```
+
+ATTO640 驅動固定接收 648 欄，每行最後 8 欄包含 VTEMP_D 資料。Liveview 停止、使用舊版 640 欄驅動或有效幀少於 4 幀時回覆 `VTEMP_UNAVAILABLE`。不以 ADC 代替 VTEMP_D，也不改變 TDC 的溫度來源。Toolkit 只更新本次讀取的通道，以 °C 顯示到小數四位。
 
 ## ATTO640 感測器暫存器
 

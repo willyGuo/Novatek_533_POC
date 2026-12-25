@@ -87,8 +87,10 @@ static void check_mode(CTL_SEN_MODE mode, UINT32 rate, UINT32 mclk, UINT32 pclk)
     sen_get_mode_para_atto640(&para);
     assert(basic.mode == mode && basic.dft_fps == rate && basic.frame_num == 1);
     assert(basic.if_type == CTL_SEN_IF_TYPE_PARALLEL && basic.mode_type == CTL_SEN_MODE_THERMAL);
-    assert(basic.valid_size.w == 640 && basic.valid_size.h == 480);
-    assert(basic.act_size[0].w == 640 && basic.act_size[0].h == 480);
+    /* Both rates must include all eight VTEMP_D clocks without a module option. */
+    assert(basic.valid_size.w == 648 && basic.valid_size.h == 480);
+    assert(basic.act_size[0].w == 648 && basic.act_size[0].h == 480);
+    assert(basic.crp_size.w == 648 && basic.crp_size.h == 480);
     assert(speed.mode == mode && speed.mclk == mclk && speed.pclk == pclk);
     assert(para.mode == mode && thermal.mode == mode && thermal.two_byte_r_shift == 1);
     assert(thermal.rx_mode == CTL_SEN_THERMAL_RX_DECODE_MODE_DVP_14BIT);
@@ -135,7 +137,7 @@ int main(void)
     sen_get_speed_atto640(0, &power);
     assert(power.mode == CTL_SEN_MODE_1 && power.mclk == 38383838);
     check_mode(CTL_SEN_MODE_1, 3000, 38383838, 9595960);
-    puts("PASS: ATTO640 30/60/30 mode, interframe, interline, clocks, Gain/GSK and failed I2C transition");
+    puts("PASS: ATTO640 648x480 RX at 30/60/30 fps, interframe, interline, clocks, Gain/GSK and failed I2C transition");
 }
 """
 
@@ -156,13 +158,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix="atto640_modes_") as directory:
         tmp = Path(directory)
         for name, content in (("linux/gpio.h", KERNEL_STUBS), ("plat/gpio.h", ""),
-                              ("isp_api.h", ""), ("test.c", TEST)):
+                              ("isp_api.h", ""), ("sen_i2c.c", ""), ("test.c", TEST)):
             path = tmp / name
             path.parent.mkdir(exist_ok=True)
             path.write_text(content, encoding="utf-8")
         exe = tmp / "test.exe"
         subprocess.run([cc, "-std=gnu11", "-O2", "-D__LINUX_USER__", "-D__LINUX", "-D__linux__",
-                        "-D_VOS_LIBC_STDIO_H_", "-I" + str(tmp),
+                        "-D_VOS_LIBC_STDIO_H_", "-I" + str(tmp), "-I" + str(Path(__file__).resolve().parents[1] / "Driver"),
                         *["-I" + str(sdk / item) for item in includes],
                         str(tmp / "test.c"), "-o", str(exe)], check=True, env=env)
         subprocess.run([str(exe)], check=True, env=env)

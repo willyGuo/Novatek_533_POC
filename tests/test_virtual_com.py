@@ -23,6 +23,13 @@ HARNESS = r'''
 #include "Pipeline/command/cfg_upload.h"
 #include "Pipeline/command/dfu_update.h"
 #include "Pipeline/liveview.h"
+#include "Device/SensorTemp/sensor_temp.h"
+static int vtemp_failure;
+int vtemp_d_read(VTEMP_D_READING *out) {
+    if (vtemp_failure) return -1;
+    *out = (VTEMP_D_READING){.celsius=49.218f, .frames=30, .age_ms=12};
+    return 0;
+}
 
 #include "Config/app_config.h"
 #include "Config/config_file.h"

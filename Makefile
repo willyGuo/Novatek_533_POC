@@ -50,6 +50,7 @@ SRC += \
 	Config/config_file.c \
 	Config/hardware_config.c \
 	Pipeline/liveview.c \
+	Pipeline/vtemp_capture.c \
 	ISP/Pseudo/pseudo.c \
 	ISP/VPE/vpe_mirror.c \
 	Pipeline/UVC/uvc_output.c \

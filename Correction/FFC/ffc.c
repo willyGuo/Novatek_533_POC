@@ -857,7 +857,7 @@ HD_RESULT ffc_apply(HD_VIDEO_FRAME *in_frame,
 	offset.property[0].id = VENDOR_GFX_GRPH_PROPERTY_ID_NORMAL;
 	offset.images[0].img_id = VENDOR_GFX_GRPH_IMG_ID_A;
 	offset.images[0].dram_addr = in_frame->phy_addr[0];
-	offset.images[0].lineoffset = stride;
+	offset.images[0].lineoffset = in_frame->loff[0];
 	offset.images[0].width = stride;
 	offset.images[0].height = raw_height;
 	offset.images[1].img_id = VENDOR_GFX_GRPH_IMG_ID_B;
@@ -875,6 +875,7 @@ HD_RESULT ffc_apply(HD_VIDEO_FRAME *in_frame,
 			VENDOR_GFX_GRPH_TRIGGER_PARAM combine = offset;
 			combine.command = VENDOR_GFX_GRPH_CMD_PLUS_SHF;
 			combine.images[0].dram_addr = nuc_minus_pa;
+			combine.images[0].lineoffset = stride;
 			combine.images[1].dram_addr = b_plus_pa;
 			combine.images[2].dram_addr = combined_pa;
 			ret = vendor_gfx_grph_trigger(0, &combine);
@@ -903,6 +904,7 @@ HD_RESULT ffc_apply(HD_VIDEO_FRAME *in_frame,
 	if (add_offset) {
 		offset.command = VENDOR_GFX_GRPH_CMD_PLUS_SHF;
 		offset.images[0].dram_addr = subtract_offset ? ffc_interval_pa : in_frame->phy_addr[0];
+		if (subtract_offset) offset.images[0].lineoffset = stride;
 		offset.images[1].dram_addr = b_minus_pa;
 		offset.images[2].dram_addr = out_pa;
 		ret = vendor_gfx_grph_trigger(0, &offset);

@@ -33,6 +33,7 @@ typedef struct { HD_COMMON_MEM_POOL_INFO pool_info[5]; } HD_COMMON_MEM_INIT_CONF
 #define VDO_RAW_BUFSIZE(w,h,fmt) ((w)*(h)*2U)
 #define VDO_YUV_BUFSIZE(w,h,fmt) ((w)*(h)*3U/2U)
 #define TDC_TABLE_BYTES 128
+#define VTEMP_POOL_WIDTH 672U
 #define RAW_SIZE_W 8U
 #define RAW_SIZE_H 4U
 #define RAW_ACTIVE_W RAW_SIZE_W
@@ -50,6 +51,7 @@ static int fails(unsigned stage) { return fail_stage == stage && next == fail_bl
 static int hd_common_mem_init(const HD_COMMON_MEM_INIT_CONFIG *cfg) {
     assert(VCAP_OUTPUT_DEPTH == 3 && COUNT == 16);
     assert(cfg->pool_info[0].blk_cnt == COUNT + 2U + VCAP_OUTPUT_DEPTH);
+    assert(cfg->pool_info[0].blk_size == 32 + 4 + 4 + VTEMP_POOL_WIDTH * RAW_SIZE_H * 2U);
     assert(cfg->pool_info[1].blk_cnt == 8);
     assert(cfg->pool_info[2].blk_cnt == 5);
     for (unsigned i = 0; i < 5; ++i) {

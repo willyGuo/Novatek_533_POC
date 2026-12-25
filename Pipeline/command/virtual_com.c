@@ -558,7 +558,7 @@ static void execute_hello(uint32_t id)
         "\"nuc_bpr_calibration\":true,\"ffc_raw_capture\":true,"
         "\"bpr_capture\":true,\"tdc_raw_calibration\":true,\"tdc_capture_component\":true,\"table_upload\":true,"
         "\"bpr_crc_retry\":true,\"nuc_crc_retry\":true,\"calibration_file_retry\":true,"
-        "\"sensor_temperature\":true,\"lens_temperature\":true,"
+        "\"sensor_temperature\":true,\"lens_temperature\":true,\"sensor_vtemp\":true,"
         "\"cfg_upload\":true,\"file_download\":true,\"cfg_chunk\":%u,\"cfg_max_bytes\":%u,"
         "\"cfg_targets\":{\"app_cfg\":\"%s\",\"isp_cfg\":\"%s\"},"
         "\"table_targets\":{\"dpc\":\"%s\",\"nuc_kb_x8\":\"%s\",\"ffc_shading\":\"%s\","
@@ -728,7 +728,7 @@ static const char *const app_read_commands[] = {
     "GET system status", "GET liveview status", "GET nuc status", "GET tdc status", "GET ffc status", "GET raw status",
     "GET tdc diagnostic", "GET liveview tone_curve",
     "GET gamma enable", "SET gamma enable <value>", "GET shutter state", "SET shutter state <value>",
-    "GET sensor temperature", "GET lens temperature",
+    "GET sensor temperature", "GET sensor vtemp", "GET lens temperature",
 };
 static const char *const app_file_commands[] = {
     "FILE BEGIN <type> <size> <crc32>", "FILE DATA <upload_id> <sequence> <hex>", "FILE END <upload_id>",
@@ -937,6 +937,16 @@ runtime_reply:
         snprintf(json, sizeof(json), "{\"ok\":true,\"module\":\"sensor\",\"parameter\":\"%s\","
                  "\"value\":\"0x%04X\",\"apply\":\"%s\",\"persistent\":%s}", cmd.parameter, (unsigned)current,
                  writing ? "immediate" : "runtime_only", writing ? "true" : "false");
+        break;
+    }
+    case VCOM_APP_SENSOR_VTEMP: {
+        VTEMP_D_READING reading;
+        if (vtemp_d_read(&reading) != 0) {
+            error_response(id,"VTEMP_UNAVAILABLE");return;
+        }
+        snprintf(json,sizeof(json),"{\"ok\":true,\"module\":\"sensor\",\"parameter\":\"vtemp\","
+                 "\"value\":%.4f,\"unit\":\"C\",\"frames\":%u,\"age_ms\":%u}",
+                 (double)reading.celsius,reading.frames,reading.age_ms);
         break;
     }
     case VCOM_APP_SENSOR_TEMPERATURE:

@@ -861,7 +861,7 @@ HD_RESULT nuc_apply(HD_VIDEO_FRAME *in_frame,
 
 	param_mul.images[0].img_id = VENDOR_GFX_GRPH_IMG_ID_A;
 	param_mul.images[0].dram_addr = in_frame->phy_addr[0];
-	param_mul.images[0].lineoffset = raw_width * 2;
+	param_mul.images[0].lineoffset = in_frame->loff[0];
 	param_mul.images[0].width = raw_width;
 	param_mul.images[0].height = 1;
 
@@ -933,6 +933,8 @@ HD_RESULT nuc_apply(HD_VIDEO_FRAME *in_frame,
 	*out_frame = *in_frame;
 	out_frame->phy_addr[0] = out_pa;
 	out_frame->blk = out_blk;
+	out_frame->loff[0] = raw_width * 2;
+	out_frame->ph[0] = raw_height;
 
 	return HD_OK;
 }

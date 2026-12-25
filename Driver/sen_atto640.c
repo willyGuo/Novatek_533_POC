@@ -151,7 +151,9 @@ static CTL_SENDRV_I2C i2c = {
 	}
 };
 
-/* The two fixed rates share the same 640x480 parallel pixel format. */
+/* Both rates receive 640 image pixels and eight VTEMP_D interline clocks per row. */
+#define ATTO640_RX_WIDTH 648U
+
 static const struct {
 	UINT32 fps_x100;
 	CTL_SENDRV_GET_SPEED_PARAM speed;
@@ -168,9 +170,9 @@ static const CTL_SENDRV_GET_MODE_BASIC_PARAM atto640_format = {
 	.stpix = CTL_SEN_STPIX_Y_ONLY,
 	.pixel_depth = CTL_SEN_PIXDEPTH_12BIT,
 	.fmt = CTL_SEN_FMT_POGRESSIVE,
-	.valid_size = {640, 480},
-	.act_size = {{0, 0, 640, 480}},
-	.crp_size = {640, 480},
+	.valid_size = {ATTO640_RX_WIDTH, 480},
+	.act_size = {{0, 0, ATTO640_RX_WIDTH, 480}},
+	.crp_size = {ATTO640_RX_WIDTH, 480},
 	.signal_info = {0, 100, 0, 100},
 	.ratio_h_v = CTL_SEN_RATIO(5,4),
 	.gain = {1000, 1000},
@@ -503,8 +505,9 @@ static ER sen_chg_mode_atto640(CTL_SEN_ID id, CTL_SENDRV_CHGMODE_OBJ chgmode_obj
 
 	cur_sen_mode[id] = chgmode_obj.mode;
 	cur_fps[id] = fps;
-	DBG_WRN("ATTO640 mode index %u, %u fps, MCLK %u Hz\r\n",
-		(UINT32)chgmode_obj.mode, fps / 100, atto640_modes[chgmode_obj.mode].speed.mclk);
+	DBG_WRN("ATTO640 mode index %u, %u fps, MCLK %u Hz, RX %ux%u\r\n",
+		(UINT32)chgmode_obj.mode, fps / 100, atto640_modes[chgmode_obj.mode].speed.mclk,
+		(UINT32)atto640_format.valid_size.w, (UINT32)atto640_format.valid_size.h);
 	return E_OK;
 }
 

@@ -73,6 +73,16 @@ int main(int argc,char **argv)
     assert(strstr(reply,"\"sensor_temperature\":true") && strstr(reply,"\"lens_temperature\":true"));
     assert(strstr(reply,"\"tdc_raw_calibration\":true") && strstr(reply,"\"tdc_sensor\":"));
     assert(strstr(reply,"\"tdc_capture_component\":true"));
+    assert(strstr(reply,"\"sensor_vtemp\":true"));
+    rx("@760 LIST sensor commands\r\n");wait_reply(760,"GET sensor vtemp");
+    rx("@761 GET sensor vtemp\r\n");wait_reply(761,"\"value\":49.2180");
+    assert(strstr(reply,"\"parameter\":\"vtemp\"") && strstr(reply,"\"unit\":\"C\""));
+    assert(strstr(reply,"\"frames\":30") && strstr(reply,"\"age_ms\":12"));
+    vtemp_failure=1;
+    rx("@762 GET sensor vtemp\r\n");wait_reply(762,"VTEMP_UNAVAILABLE");
+    assert(!strstr(reply,"\"value\"") && !sensor_reads && !lens_reads);
+    rx("@763 SET sensor vtemp 1\r\n");wait_reply(763,"UNKNOWN_PARAMETER");
+    rx("@764 GET sensor vtemp extra\r\n");wait_reply(764,"BAD_REQUEST");
     rx("@170 LIST tdc commands\r\n");wait_reply(170,"EXEC tdc CAPTURE");
     assert(!strstr(reply,"EXEC tdc CAPTURE <LOW|HIGH>"));
     assert(strstr(reply,"GET tdc diagnostic"));

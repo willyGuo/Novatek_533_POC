@@ -14,6 +14,7 @@ PREFIX = r'''
 #include <stdio.h>
 #include <string.h>
 #include "Pipeline/frame_lease.h"
+static HD_RESULT vtemp_capture_stop(void) { return HD_OK; }
 typedef struct { int unused; } UVC_OUTPUT;
 typedef struct {
     int stop_requested;
