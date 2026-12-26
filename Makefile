@@ -44,37 +44,68 @@ EXTRA_LDFLAGS = \
 SRC += \
 	main.c \
 	app.c \
-	Pipeline/menu.c \
-	Pipeline/menu_input.c \
 	Config/app_config.c \
+	Config/config_apply.c \
+	Config/config_defaults.c \
 	Config/config_file.c \
+	Config/config_schema.c \
 	Config/hardware_config.c \
-	Pipeline/liveview.c \
-	Pipeline/vtemp_capture.c \
-	ISP/Pseudo/pseudo.c \
-	ISP/VPE/vpe_mirror.c \
-	Pipeline/UVC/uvc_output.c \
-	Pipeline/command/command.c \
-	Pipeline/command/vcom_protocol.c \
-	Pipeline/command/virtual_com.c \
-	Pipeline/command/application_command.c \
-	Pipeline/command/cfg_upload.c \
-	Pipeline/command/dfu_update.c \
-	Driver/CDC/cdc.c \
+	Control/API/application_command.c \
+	Control/API/liveview_control.c \
+	Control/FirmwareUpdate/dfu_update.c \
+	Control/Menu/config_menu.c \
+	Control/Menu/isp_menu.c \
+	Control/Menu/liveview_menu.c \
+	Control/Menu/menu.c \
+	Control/Menu/menu_input.c \
+	Control/Menu/sensor_menu.c \
+	Control/Menu/videoproc_menu.c \
+	Control/VirtualCOM/cfg_upload.c \
+	Control/VirtualCOM/command.c \
+	Control/VirtualCOM/command_json.c \
+	Control/VirtualCOM/vcom_protocol.c \
+	Control/VirtualCOM/virtual_com.c \
 	Correction/BPR/bpr.c \
 	Correction/BPR/bpr_cpu.c \
-	Correction/NUC/nuc.c \
 	Correction/FFC/ffc.c \
+	Correction/NUC/nuc.c \
 	Correction/TDC/tdc.c \
-	Enhancement/AGC/agc_mode.c \
-	Enhancement/AGC/agc_histogram_p1_p99.c \
-	Enhancement/AGC/agc_weighted.c \
-	Enhancement/Gamma/gamma.c \
-	ISP/menu.c \
-	ISP/videoproc/videoproc_isp.c \
+	Device/Sensor/ATTO640/atto640_register.c \
+	Device/SensorTemp/sensor_temp.c \
+	Device/SensorTemp/vtemp_d.c \
+	Device/Shutter/shutter.c \
+	Driver/CDC/cdc.c \
 	Driver/GPIO/gpio_control.c \
 	Driver/I2C/i2c.c \
-	Device/SensorTemp/sensor_temp.c
+	Enhancement/AGC/agc_histogram_p1_p99.c \
+	Enhancement/AGC/agc_lut_worker.c \
+	Enhancement/AGC/agc_mode.c \
+	Enhancement/AGC/agc_tone_fit.c \
+	Enhancement/AGC/agc_weighted.c \
+	Enhancement/Gamma/gamma.c \
+	Enhancement/Noise/temporal_nr.c \
+	Enhancement/Preview/preview_pack.c \
+	ISP/Pseudo/pseudo.c \
+	ISP/VPE/vpe_mirror.c \
+	Pipeline/Buffer/buffer_pool.c \
+	Pipeline/Buffer/frame_sync.c \
+	Pipeline/Buffer/raw_buffer.c \
+	Pipeline/Buffer/thermal_buffer.c \
+	Pipeline/Calibration/calibration_control.c \
+	Pipeline/Calibration/ffc_sequence.c \
+	Pipeline/Diagnostics/pipeline_profile.c \
+	Pipeline/Export/raw_transfer.c \
+	Pipeline/Export/recording.c \
+	Pipeline/Export/snapshot.c \
+	Pipeline/Input/atto640_input.c \
+	Pipeline/Input/video_capture.c \
+	Pipeline/Output/DSI/dsi_output.c \
+	Pipeline/Output/UVC/uvc_output.c \
+	Pipeline/Output/output_route.c \
+	Pipeline/Processing/display_pipeline.c \
+	Pipeline/Processing/raw_pipeline.c \
+	Pipeline/Processing/tone_control.c \
+	Pipeline/liveview.c
 
 ###############################################################################
 # rtos Makefile                                                               #

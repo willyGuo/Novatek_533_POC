@@ -4,7 +4,7 @@
 
 **結論**　模式 C 對分離的溫度群改善最大。Weighted 雙峰的 ISP P1～P99 跨度由 27.13 提升至 201.64 Gray，同一背景的時間雜訊由 1.683 增至 1.696 Gray。低溫差的兩個群若重疊，重新分配沒有剩餘容量，B 和 C 的結果相同。實際感測器畫質、曝光變化和板端時序仍需另行驗證。
 
-[42 組彙總](adaptive_gain.csv) · [504 幀原始量測](adaptive_gain_frames.csv) · [測試程式](../../tests/adaptive_gain_checks.py)
+[42 組彙總](adaptive_gain.csv) · [504 幀原始量測](adaptive_gain_frames.csv) · [測試程式](../../tests/unit/adaptive_gain_checks.py)
 
 ## 測試方法
 
@@ -108,6 +108,6 @@
 
 ```powershell
 $env:AGC_REPORT_DIR = "$env:TEMP/NT533_weighted"
-python tests/test_weighted_mapping.py
+python tests/unit/test_weighted_mapping.py
 Remove-Item Env:AGC_REPORT_DIR
 ```

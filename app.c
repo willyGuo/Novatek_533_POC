@@ -2,11 +2,11 @@
 
 #include "Driver/I2C/i2c.h"
 #include "Correction/NUC/nuc_files.h"
-#include "Pipeline/menu.h"
+#include "Control/Menu/menu.h"
 #include "Pipeline/liveview.h"
-#include "Pipeline/command/virtual_com.h"
+#include "Control/VirtualCOM/virtual_com.h"
 
-static const char g_app_version[] = "v4.4.16";
+static const char g_app_version[] = "v4.4.17";
 
 const char *app_get_version(void)
 {

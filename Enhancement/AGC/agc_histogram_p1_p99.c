@@ -1,5 +1,5 @@
 #include "agc_histogram_p1_p99.h"
-#include "../../Pipeline/menu.h"
+#include "../../Control/Menu/menu.h"
 
 #include <stdio.h>
 #include <string.h>

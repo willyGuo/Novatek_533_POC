@@ -9,5 +9,8 @@ HD_RESULT vpe_mirror_stop(void);
 /* A separate output stays reserved until the caller retires its JPEG. */
 HD_RESULT vpe_mirror_process(HD_VIDEO_FRAME *input, HD_VIDEO_FRAME **output,
  int *separate_output);
+/* Mark a submitted mirror block for return to the VB pool after JPEG.
+ * VideoOut may still hold a reference when the next mirror starts. */
+void vpe_mirror_mark_displayed(const HD_VIDEO_FRAME *output);
 HD_RESULT vpe_mirror_release(HD_VIDEO_FRAME *output);
 #endif

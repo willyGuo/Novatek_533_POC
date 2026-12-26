@@ -1,5 +1,5 @@
 #include "ffc.h"
-#include "../../Pipeline/menu.h"
+#include "../../Control/Menu/menu.h"
 #include "ffc_shading_math.h"
 #include "../NUC/nuc.h"
 #include "../../Config/config_file.h"

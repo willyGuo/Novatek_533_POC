@@ -13,30 +13,41 @@
 
 ## 目錄與模組
 
-目前 `Makefile` 實際編譯以下來源：
+[架構與修改指南](docs/architecture.md) 說明影格流向、資源歸還與設定更新。APP 編譯清單見 `Makefile` 的 `SRC`，Sensor 驅動由 SDK 另行建置。
 
 ```text
-Tiffany_thermal/
-├─ main.c                         程式入口
-├─ app.c                          app 初始化、主選單與結束流程
-├─ Makefile
-├─ Pipeline/
-│  ├─ menu.c                     主選單
-│  └─ liveview.c                 HDAL、ISP、VCAP、NUC、FFC 與輸出 pipeline
-├─ Config/
-│  └─ app_config.c               tiffany_thermal.cfg 讀寫
-├─ Correction/
-│  ├─ BPR/bpr.c                  停用並確認硬體 DPC
-│  ├─ BPR/bpr_cpu.c              靜態表載入、動態壞點偵測與 CPU 補點
-│  ├─ NUC/nuc.c                  NUC K/B table 校正、載入與套用
-│  └─ FFC/ffc.c                  shutter offset table 產生與套用
+Novatek_533_POC/
+├─ main.c、app.c                  程式入口與服務啟停
+├─ Config/                        設定檔讀寫、預設值、驗證與套用
+│  └─ Profiles/                   預設範本與 WeightedMapping 測試組合
+├─ Control/
+│  ├─ Menu/                       UART 主選單、Liveview、Sensor、CFG 與 ISP 選單
+│  ├─ API/                        指令對照、Liveview 狀態與硬體操作
+│  ├─ VirtualCOM/                 指令分流、封包、JSON 回覆與 CFG 上傳
+│  └─ FirmwareUpdate/             DFU 更新
+├─ Correction/                    BPR、NUC、FFC 與 TDC 校正
 ├─ Enhancement/
-│  └─ Gamma/gamma.c              ISP Gamma 設定與 LUT 載入
-└─ Driver/GPIO/
-   └─ gpio_control.c             shutter GPIO 控制
+│  ├─ AGC/                        Histogram、Weighted Mapping、LUT 更新與曲線擬合
+│  ├─ Gamma/                      ISP Gamma 設定與 LUT 載入
+│  ├─ Noise/                      時間降噪強度、歷史影格與像素運算
+│  └─ Preview/                    將校正影像打包為預覽輸入，融合時間降噪
+├─ Device/
+│  ├─ Sensor/ATTO640/             Sensor 暫存器讀寫
+│  ├─ SensorTemp/                 VTEMP_D 樣本篩選、平均與溫度換算
+│  └─ Shutter/                    快門控制、重試與狀態
+├─ Driver/                        GPIO、I2C、CDC 與 Sensor/ATTO640 核心驅動原始碼
+├─ ISP/                           VPE 鏡像與偽彩
+├─ Pipeline/
+│  ├─ liveview.c                  啟停、執行緒與異常清理
+│  ├─ Input/                      VCAP 取幀、648 欄輸入與 640 欄有效影像
+│  ├─ Buffer/                     記憶體池、RAW 映射、影格取得、歸還與同步
+│  ├─ Processing/                 RAW 處理、顯示流程與 Tone Curve 套用
+│  ├─ Calibration/                校正排程、快門時序與校正取樣
+│  ├─ Export/                     快照、連續錄影與共用 RAW 傳輸
+│  ├─ Diagnostics/                各階段耗時取樣
+│  └─ Output/                     output_route.c、UVC/ 與 DSI/
+└─ tests/                         unit、integration 與 mocks
 ```
-
-根目錄的舊版 `video_liveview_with_vcap_thermal.c` 不在目前 `Makefile` 的 `SRC` 中，不是整合版程式的 runtime owner；目前請以 `Pipeline/liveview.c` 為準。
 
 ## Build
 
@@ -45,7 +56,7 @@ Tiffany_thermal/
 ```sh
 cd ~/ns02302_linux_sdk/code/hdal/samples/Tiffany_thermal
 make clean
-make
+make all
 ```
 
 `Pipeline/liveview.c` 管理 ISP 啟停，並呼叫 `Correction/BPR/bpr.c` 停用硬體 DPC。
@@ -114,7 +125,7 @@ main()
        -> 釋放 runtime 資源
 ```
 
-Liveview 啟動期間由 `Pipeline/liveview.c` 負責：
+`Pipeline/liveview.c` 在啟停時協調下列資源，取幀與釋放細節由 `Pipeline/Input` 和 `Pipeline/Buffer` 負責。
 
 - `hd_common` 與 common memory pool
 - `hd_videocap`、`hd_videoproc`、`hd_videoout`
@@ -145,6 +156,31 @@ q. Quit
 各設定選單會更新 `/mnt/userdata/tiffany_thermal.cfg`，並在存檔後顯示各項設定的套用時機。
 
 ## Liveview
+
+### UVC 與 MIPI DSI TX
+
+請先更新 Toolkit 和板上的 APP。舊 CFG 缺少 `output_route` 時使用 UVC Only，已停用的舊鍵 `output_mode` 仍然忽略。
+
+在 Toolkit 的 **Serial Terminal → Device Settings**，將 **Group** 設為 **Liveview**，**Setting** 選 **Video Output**，選好 **Choice** 後按 **Write**。UART 可從 **CFG Setting → Liveview setting → 4. Video output** 操作。兩者使用相同設定。Liveview 運行中切換輸出不用重開機或重啟串流，停止時保存的設定會在下次啟動使用。
+
+| `output_route` | 模式 | 電腦 UVC 預覽 | LCD0 |
+|---|---|---|---|
+| 0 | UVC Only（預設） | 主機開啟預覽時送 MJPEG | 關閉 |
+| 1 | MIPI DSI Only | 暫停送出新影格 | 持續輸出 |
+| 2 | UVC + MIPI DSI | 主機開啟預覽時送 MJPEG | 持續輸出 |
+
+三種模式均保留 USB 列舉、Virtual COM、校正和 RAW 傳輸。切到 DSI Only 時，電腦的 UVC 播放器可能停在最後一幀或因逾時關閉預覽。切回 UVC 後若播放器已結束串流，重新開啟預覽即可。`fps` 和鏡像設定仍依原規則重啟 Liveview 後生效。
+
+**板端條件**　參考程式使用 IDE1 的 `HD_VIDEOOUT_0_CTRL`、`LCD_0` 與 640×480 NV12。`Driver/S10_SysInit2` 第 72–88 行已包含 IDE、DSI PHY、DSI、VideoOut、KFlow 和 `disp_ifdsi_lcd1_nt35510.ko`。對應 SDK 的 `code/hdal/ext_devices/panel/display_panel/disp_ifdsi_lcd1_nt35510/panel.c` 設定 640×480 RGB565 Video Mode。NV12 是送入 HDAL 的格式。線上時序、像素封包與接腳由板端面板驅動與 DTB 決定。若實際韌體未包含這些模組或對應 DTB，需先補齊板級設定。
+
+**上板檢查**
+
+1. 先讀 `GET liveview output_route`，記錄原設定。按 **Read** 或送 `GET liveview status` 核對目前輸出。
+2. 送 `SET liveview output_route 2`，開啟 UVC，確認兩端的方向、偽彩和熱影像一致。關閉電腦預覽，確認面板仍更新。
+3. 切到 `1`，確認只有面板收到新影像，Virtual COM 仍能回應。切回 `0` 檢查 UVC。分別測試 30／60 FPS、鏡像、FFC、重啟後的保存值及連續切換，測完恢復原設定。
+4. `output_route_active` 是目前路徑。`dsi_submitted` 和 `dsi_dropped` 記錄本次 Liveview 成功提交和失敗次數，`dsi_error` 是最近的 HDAL 結果。提交成功仍需檢查面板或接收端。切換時啟動面板失敗會拒絕寫入。開機啟動 DSI 失敗或連續 30 次送幀失敗會退回 UVC，保留原 CFG，可修復後再按 **Write** 重試。
+
+### 操作選單
 
 Liveview 在程式啟動時已完成初始化，RAW pipeline 在工作 thread 中執行。選單用來查看或控制整條 pipeline：
 
@@ -185,7 +221,7 @@ Shutter control
 
 APP 在 CPU BPR 和後續校正前釋放略過的影格。當來源低於目標幀率時，APP 保留收到的影格。手動校正、BPR 校正擷取與校正用 RAW 複製可直接取得影格，FFC 也獨立取像。實際 USB 預覽速度仍取決於感測器、影像處理和傳輸。
 
-`Driver/sen_atto640.c` 保留 30 FPS 的 `CTL_SEN_MODE_1` 和 60 FPS 的 `CTL_SEN_MODE_2`。板端需使用支援索引 1 的雙模式 `nvt_sen_atto640.ko`。兩種模式都使用 `0x0040=0x57` 和 GSK `0x167` 初始化。VCAP 啟動後、啟動 FFC 前，韌體依 CFG 套用 GSK、GFID、TINT、CINT。設定為 `off` 或未列出的欄位會保留初始化值。
+`Driver/Sensor/ATTO640/sen_atto640.c` 保留 30 FPS 的 `CTL_SEN_MODE_1` 和 60 FPS 的 `CTL_SEN_MODE_2`。板端需使用支援索引 1 的雙模式 `nvt_sen_atto640.ko`。兩種模式都使用 `0x0040=0x57` 和 GSK `0x167` 初始化。VCAP 啟動後、啟動 FFC 前，韌體依 CFG 套用 GSK、GFID、TINT、CINT。設定為 `off` 或未列出的欄位會保留初始化值。
 
 Toolkit 的 **Serial Terminal → Sensor & Lens** 提供各欄位的 **Read** 與 **Write**。Write 會回讀驗證並儲存 CFG。UART 主選單 `9` 可用 `1–4` 切換欄位，`r` 讀取、`w` 試寫、`s` 寫入並儲存。詳細位址與範例見[感測器指令說明](docs/application_command_api.md#atto640-感測器暫存器)。
 
@@ -218,8 +254,10 @@ VCAP RAW
   -> display Q4 + optional Temporal NR
   -> AGC Off (identity) / AGC On (ISP Tone Curve)
   -> VideoProc RAWCAP
-     -> UVC inactive: release YUV
-     -> UVC active: optional VPE Mirror -> optional Pseudo Color -> JPEG -> UVC
+     -> No active sink: release YUV
+     -> Optional VPE Mirror -> optional Pseudo Color -> NV12
+        |-> LCD0 / MIPI DSI TX (if selected)
+        |-> JPEG / UVC (if selected and streaming)
 ```
 
 Corrected RAW 直接作為 AGC 或顯示縮放的輸入。RAW worker 在運算前先為錄影預留傳輸緩衝區。上一張仍在傳送時，這一張只處理預覽並增加 `skipped`，省去額外的 AGC output RAW12 寫入。預留後若停止錄影或影格處理失敗，會取消預留。已送出的檔案仍等 PC 回 ACK 才計入 `saved`。
@@ -244,7 +282,7 @@ CFG Setting
 
 所有手動調整的持久化參數都集中在這裡。目前應用 CFG 路徑為 `/mnt/userdata/tiffany_thermal.cfg`。各項設定依選單提示即時套用或在 Liveview Restart 後生效。舊版 CFG 中未識別的欄位會略過，下次儲存時只寫入目前支援的項目。所有 on/off 項目都會再要求明確輸入 `0: off` 或 `1: on`，不會直接反轉目前設定。
 
-- `Liveview setting` 提供輸出幀率（30 或 60 FPS）、startup skip frames 與 Temporal NR。
+- `Liveview setting` 提供輸出幀率（30 或 60 FPS）、startup skip frames、Temporal NR 和 Video output。
 - `BPR setting` 可分別開關 Static BPR 與 Runtime BPR。
 - `Shutter / FFC setting` 提供 FFC 開關、週期性 FFC 間隔與關快門等待時間。
 - `NUC setting`：固定兩點 NUC enable；開關會立即套用。
@@ -266,7 +304,7 @@ CFG 固定在啟動與 Liveview Restart 時載入。若檔案不存在，程式�
 
 Liveview 啟動時，若 `/mnt/userdata/` 缺少 CFG，會先從舊的 `/mnt/app/isp/` 複製同名檔案，再從新路徑載入。既有的新檔優先。ISP CFG 裡的絕對路徑照原內容使用。
 
-專案內的預設參考檔位於 `Config/tiffany_thermal_default.cfg`，可複製到上述 target 路徑使用。
+專案內的預設參考檔位於 `Config/Profiles/tiffany_thermal_default.cfg`，可複製到上述 target 路徑使用。
 
 內容格式範例：
 
@@ -299,6 +337,7 @@ agc_histogram_p1_p99_enable=0
 |---|---|
 | `fps` | APP 抽幀目標及 UVC 幀率，可設 `30` 或 `60`，預設 `30`，開機或重啟 Liveview 時生效。若裝置上的 CFG 寫入無效幀率，會提示並採用 30 FPS |
 | `startup_skip_frames` | 每次 Liveview Start／Restart 後先跳過的 frame 數，預設 `30` |
+| `output_route` | 0 UVC Only（預設）、1 MIPI DSI Only、2 UVC + MIPI DSI。運行時可切換 |
 | `temporal_nr_strength` | 預覽時間降噪。0 Off、1 Low、2 Medium、3 High（預設），下一幀套用 |
 | `sensor_gsk` | `off` 或 `0x0000–0x03FF` |
 | `sensor_gfid` | `off` 或 `0x0018–0x00DD` |
@@ -428,11 +467,13 @@ K/B 與聯合校正使用暫存檔、備份和 `.nuc.pending` 記錄更新進度
 
 ## VTEMP_D 數位感測器溫度
 
+`Pipeline/Input/atto640_input.c` 以每列實際的位元組間距定位資料。每列 648 欄中，前 640 欄交給影像流程，略過接下來 4 欄，最後 4 欄交給 `Device/SensorTemp/vtemp_d.c`。溫度模組只保留統計結果，擷取執行緒結束後清空讀值。
+
 在 **Serial Terminal → Sensor & Lens → VTEMP_D (°C)** 按 **Read**，或在 UART 選 **6. TDC → 6. Show Sensor Temperature (VTEMP_D)**。數值為 ATTO640 本身的溫度估計。Sensor ADC、Lens、TDC 校正和補償仍使用原有來源。
 
 ### 部署
 
-將 `Driver/sen_atto640.c` 同步到 SDK 的 `code/hdal/ext_devices/sensor/sen_atto640/sen_atto640.c`，重建 `nvt_sen_atto640.ko`，和支援 VTEMP_D 的 APP 一起打包到 rootfs。30 與 60 FPS 兩種模式都固定接收 648×480，不需要額外的模組參數。若先前在 `S10_SysInit2` 加過接收寬度參數，請移除該參數並保留其他設定。ATTO640 載入行如下。
+將 `Driver/Sensor/ATTO640/sen_atto640.c` 同步到 SDK 的 `code/hdal/ext_devices/sensor/sen_atto640/sen_atto640.c`，重建 `nvt_sen_atto640.ko`，和支援 VTEMP_D 的 APP 一起打包到 rootfs。30 與 60 FPS 兩種模式都固定接收 648×480，不需要額外的模組參數。若先前在 `S10_SysInit2` 加過接收寬度參數，請移除該參數並保留其他設定。ATTO640 載入行如下。
 
 ```sh
 modprobe nvt_sen_atto640 sen_cfg_path=/mnt/app/sensor/sen_atto640_533.cfg
@@ -474,7 +515,7 @@ Liveview 啟動後，UART 選 `5. Run TDC GFX Diagnostic`，或由 Virtual COM �
 表格並列推算值 `Pred RAW` 和從輸出緩衝區實際讀回的 `GFX RAW`，兩者相等且 CPU 檢查一致時顯示 `PASS`。
 Toolkit 的 **Serial Terminal → Sensor & Lens** 也可透過 `GET sensor temperature`、`GET sensor vtemp` 和 `GET lens temperature` 分別讀取 ADC、VTEMP_D 和鏡頭溫度。
 
-Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 33 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
+Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 34 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
 
 ## FFC 與黑體／快門 Correction
 
@@ -523,7 +564,7 @@ Correction 需要 FFC、NUC 開啟，且 TDC 開關與校正時一致；不符�
 
 一般 FFC 仍平均四張；校正平均改用 UINT32 累加，保留校正後 UINT16 範圍。新增的常駐 base 與 correction 各約 600 KiB；32＋32 校正的動態偵測階段含兩張平均圖、累加值、差異圖、遮罩及直方圖，約 3.6 MiB 暫存，結束即釋放。一般 FFC base 只在 RAM 更新，僅 shading correction 保存成檔案。
 
-主機回歸：`python tests/test_ffc_shading.py`，涵蓋符號／均值、重複套用、模式限制、儲存失敗／損壞表、實際 worker 的 32＋32 擷取、快門過渡、frame 釋放與失敗回復。未代替目標 SDK build、板端快門與 GFX 驗證。
+主機回歸：`python tests/integration/test_ffc_shading.py`，涵蓋符號／均值、重複套用、模式限制、儲存失敗／損壞表、實際 worker 的 32＋32 擷取、快門過渡、frame 釋放與失敗回復。未代替目標 SDK build、板端快門與 GFX 驗證。
 
 ## VideoProc / ISP
 
@@ -543,23 +584,23 @@ VideoProc / ISP setting
 
 Weighted Mapping與 Histogram P1/P99 Linear 預覽固定使用 ISP Tone Curve。背景執行緒同步發布 4096 點 LUT、RAW 展開參數與 81 點曲線。首次結果完成前等待，後續沿用最新完成的結果。舊 CFG 的兩個 LUT 套用模式欄位會在載入時忽略，重新保存時移除。
 
-ISP 曲線擬合每輪先算好節點上下限，並略過可移動方向無法降低誤差的區段。搜尋從停止門檻起算，並以「梯度平方 ÷ 兩倍曲率」作為區段增益上限，只有可能勝出的區段才做除法；640×480 測試場景每條曲線的雙精度除法減少 72%～99%。節點內插使用固定的二進位倍率，取樣曲線的誤差為零時直接採用該曲線。`python -B tests/test_tone_fit_equivalence.py --benchmark` 以凍結的原始搜尋迴圈比對 527 組完整曲線（含 640×480 場景），並輸出主機耗時。板端 FPS 另以實機量測。
+ISP 曲線擬合每輪先算好節點上下限，並略過可移動方向無法降低誤差的區段。搜尋從停止門檻起算，並以「梯度平方 ÷ 兩倍曲率」作為區段增益上限，只有可能勝出的區段才做除法；640×480 測試場景每條曲線的雙精度除法減少 72%～99%。節點內插使用固定的二進位倍率，取樣曲線的誤差為零時直接採用該曲線。`python -B tests/unit/test_tone_fit_equivalence.py --benchmark` 以凍結的原始搜尋迴圈比對 527 組完整曲線（含 640×480 場景），並輸出主機耗時。板端 FPS 另以實機量測。
 
 RAW worker 使用兩個最終 RAWALL 輸入 buffer 交替送入 VideoProc。上一張由 RAWALL 讀取時，下一張可在另一個 buffer 完成校正、AGC 與輸入縮放；送出下一張前才等待上一張完成。RAWALL 同時最多一張已提交，沒有增加 SDK queue depth。只登記當前已提交影格的 timestamp。timestamp 為 0 時以非零 count 配對，兩者都為 0 的影格不提交。500 ms 內無法確認完成即停止 pipeline，pending buffer 保留至 VideoProc 成功停止後才清除及釋放。Stop 會喚醒等待並 join worker；AGC 模式切換及 FFC／手動校正先等待前張完成。額外的 RAW16 block 在 640×480 時有效影像為 614400 bytes。
 
 讀取 Tone Curve 與寫入 ISP 曲線、更新曲線版本及切換 AGC 模式共用同一把鎖，讀回的曲線與版本可相互對應。Histogram 與 Weighted 失敗時丟棄當張。RAWALL 前張完成後，先恢復 baseline ISP tone，成功才將 runtime AGC 設為 Off；CFG 不變。若 tone 恢復失敗，保留原 AGC 模式，下一張重試。UVC 只宣告實際可提供的 MJPEG 格式，不再宣告 H.264。
 
-VCAP／RAWALL frame 使用 `Pipeline/frame_lease.h` 保存持有狀態；釋放失敗保留原 descriptor，停止後再重試。UVC 使用兩個 2 MiB 傳輸 buffer。Encoder worker 複製後即可釋放 bitstream，USB worker 依序提交並等待完成。兩個 buffer 都在使用時跳過新到的預覽影格。USB 等待失敗時保留正在傳輸的 buffer 至 UVAC 關閉。Stop 先 join CDC、encoder 與 USB worker，再關閉 USB、釋放記憶體。清理尚未成功時，Start／Restart 會要求先重試 Stop。
+VCAP、VideoProc 和 VPE 鏡像流程使用 `Pipeline/Buffer/frame_lease.h` 記錄每張借用中的影格。歸還失敗時保留原始影格描述，供停止流程重試。UVC 使用兩個 2 MiB 傳輸 buffer。Encoder worker 複製後即可釋放 bitstream，USB worker 依序提交並等待完成。兩個 buffer 都在使用時跳過新到的預覽影格。USB 等待失敗時保留正在傳輸的 buffer 至 UVAC 關閉。Stop 先 join CDC、encoder 與 USB worker，再關閉 USB、釋放記憶體。清理尚未成功時，Start／Restart 會要求先重試 Stop。
 
-PC 沒有開啟 UVC 預覽時，顯示執行緒仍會核對 VideoProc 完成訊號、歸還 YUV 及回收已送入編碼器的 JPEG。新影格略過鏡像、偽彩及 JPEG 編碼。RAW、校正、Virtual COM 和錄影可持續運作。
+PC 沒有開啟 UVC 預覽時，顯示執行緒仍會核對 VideoProc 完成訊號、歸還 YUV 及回收已送入編碼器的 JPEG。選擇 UVC Only 時，新影格略過鏡像、偽彩及 JPEG 編碼。DSI 啟用時仍執行鏡像與偽彩並持續送至 LCD0。RAW、校正、Virtual COM 和錄影可持續運作。
 
 開啟預覽時，每個影格在鏡像處理前記下目前的 UVC session。JPEG 完成時核對 timestamp，複製和交付 USB 時核對 session。關閉再重開預覽會丟棄尚未交付的舊影格。每次最多一張 YUV 送入 JPEG，等待上限為 500 ms。逾時會停止管線並保留 YUV／VPE output，直到編碼器成功停止。實際 USB 重連、JPEG timestamp 和 FPS 仍需上板驗證。
 
-共用記憶體池配置 21 個 RAW block 與 8 個 YUV block。RAW 配置包含 14 個熱影像處理緩衝區、2 個 RAWALL 輸入位置，並依 SDK 平行擷取範例為 VCAP 預留 `2 + VCAP_OUTPUT_DEPTH` 個 block。輸出佇列深度為 3，因此 VCAP 預留 5 個 block。YUV 配置包含 2 個鏡像輸出位置，避免初始化早於讀取 CFG 時配置不足。
+共用記憶體池配置 21 個 RAW block 與 11 個 YUV block。RAW 配置包含 14 個熱影像處理緩衝區、2 個 RAWALL 輸入位置，並依 SDK 平行擷取範例為 VCAP 預留 `2 + VCAP_OUTPUT_DEPTH` 個 block。輸出佇列深度為 3，因此 VCAP 預留 5 個 block。YUV 配置包含 2 個鏡像輸出位置，以及預留給 VideoOut 的 3 個 block，額外影像空間約 1.32 MiB，另計 SDK metadata 與對齊。初始化早於讀取 CFG，因此所有模式均預留。
 
 停止時依序釋放資源。若模組、ISP、記憶體池或 HDAL common 釋放失敗，UART 會提示重試 Stop，並保留尚未完成的步驟。後續重試會略過已釋放的資源。
 
-開啟水平鏡像後，SoC 交替使用兩個 VPE 輸出緩衝區。VPE 可以在上一張 JPEG 編碼時準備下一張，同時最多一張 YUV 已送 JPEG。每個緩衝區在對應 JPEG 完成後才重用。Liveview Stop 先停編碼器，再關閉 VPE 並歸還緩衝區。
+開啟水平鏡像後，SoC 交替使用兩個 VPE 輸出緩衝區。VPE 可以在上一張 JPEG 編碼時準備下一張，同時最多一張 YUV 已送 JPEG。UVC Only 會在 JPEG 完成後重用原 block。若 VideoOut 也接受了此幀，APP 會在 JPEG 完成後歸還該 block 的引用，下次從 VB pool 重新取用，避免覆寫面板正在讀取的像素。Liveview Stop 先停編碼器和 VideoOut，再關閉 VPE 並歸還緩衝區。
 
 AGC、快照與錄影共用固定 RAW block 的既有映射。CPU 讀取硬體寫入的校正結果前執行 FROM_DEVICE cache 同步。CPU 完成 BPR 後先對校正輸出執行 TO_DEVICE 同步，再交給後續處理。寫好 VideoProc 輸入後也會執行 TO_DEVICE 同步。VCAP RAW 由持有該影格的 RAW worker 暫時映射。偽彩模式下，連續或共用頁面的 Y 與 UV 平面合併映射及快取同步，分離的平面分別處理。
 
@@ -591,44 +632,55 @@ Histogram 設定入口為 `2. CFG Setting -> 6. AGC setting -> 1. Histogram`：
 
 Histogram 的映射範圍為 RAW12。NUC 開啟時，32760 格代表 4095 DN。統計副本才會四捨五入到 RAW12，顯示分支保留小數到 Tone Curve，匯出 AGC Output 時在相鄰 LUT 點間做線性插值。P1/P99 時間平滑按 LUT 更新計算。預覽以 ISP 節點近似完整曲線，AGC Output RAW 使用完整 4096 點 LUT，Corrected RAW 保留 AGC 前的 UINT16 值。
 
-新增主機回歸：
+### 主機回歸
+
+在專案根目錄執行。需要 Python、主機端 GCC 及對應的 Novatek SDK 原始碼。`--sdk` 指向包含 `code/hdal` 的目錄，若使用預設開發目錄則可省略。加上 `--group unit` 或 `--group integration` 可分組執行。
+
+```sh
+python -B tests/run_tests.py --sdk <SDK_ROOT> --jobs 4
+```
+
+也可單獨執行下列測試。
 
 ```text
-python tests/test_raw_completion.py
-python tests/test_raw_capture_pipeline.py
-python tests/test_raw_stop_cleanup.py
-python tests/test_pipeline_initialization.py
-python tests/test_atto640_modes.py --sdk <SDK_ROOT>
-python tests/test_vtemp_capture.py
-python tests/test_thermal_buffers.py
-python tests/test_bpr_reload.py
-python tests/test_pseudo_color.py
-python tests/test_virtual_com_capture.py
-python tests/test_uvc_format.py
-python tests/test_uvc_failure_cleanup.py
-python tests/test_uvc_jpeg_completion.py
-python tests/test_ffc_shading.py
-python tests/test_histogram_controls.py
-python tests/test_app_config.py
-python tests/test_tdc_generation.py
+python tests/integration/test_raw_completion.py
+python tests/unit/test_dsi_output.py
+python tests/unit/test_temporal_nr.py
+python tests/unit/test_lut_worker.py
+python tests/integration/test_raw_capture_pipeline.py
+python tests/integration/test_raw_stop_cleanup.py
+python tests/integration/test_pipeline_initialization.py
+python tests/unit/test_atto640_modes.py --sdk <SDK_ROOT>
+python tests/integration/test_atto640_input.py
+python tests/integration/test_thermal_buffers.py
+python tests/integration/test_bpr_reload.py
+python tests/unit/test_pseudo_color.py
+python tests/integration/test_virtual_com_capture.py
+python tests/unit/test_uvc_format.py
+python tests/integration/test_uvc_failure_cleanup.py
+python tests/integration/test_uvc_jpeg_completion.py
+python tests/integration/test_ffc_shading.py
+python tests/unit/test_histogram_controls.py
+python tests/integration/test_app_config.py
+python tests/integration/test_tdc_generation.py
 ```
 
 涵蓋實際同步／控制函式、失敗清理、AGC 切換與 ISP 更新失敗、FFC 上游版本與啟動／週期行為、獨立 Histogram 數值、CFG 保存與 TDC 正負 correction 版本。目標 SDK build、RAWALL timestamp／count 傳遞、USB 拔插、快門與實際 FPS 仍需板端驗證。
 
 ## Weighted Mapping AGC（NT533 RAW12）
 
-ATTO640 的 60 FPS 畫質測試設定在 [Config/WeightedMapping](Config/WeightedMapping/)。這組完整 CFG 需透過 Toolkit File Transfer 分別上傳，收到 Saved 後執行 Liveview Restart。編譯韌體不會自動套用。
+ATTO640 的 60 FPS 畫質測試設定在 [Config/Profiles/WeightedMapping](Config/Profiles/WeightedMapping/)。這組完整 CFG 需透過 Toolkit File Transfer 分別上傳，收到 Saved 後執行 Liveview Restart。編譯韌體不會自動套用。
 
 | 檔案 | 用途 |
 |---|---|
-| [tiffany_thermal.cfg](Config/WeightedMapping/tiffany_thermal.cfg) | Application CFG。啟用 Weighted Mapping 與 ISP Tone Curve，Clip Limit 1.2、Adaptive Gain 1.4～5.0、LUT Redistribution 開啟。保留 60 FPS、鏡像、BPR、NUC、FFC、啟動 FFC 與兩路 TDC 關閉。 |
-| [isp_atto640_0.cfg](Config/WeightedMapping/isp_atto640_0.cfg) | ISP CFG。Gamma 0.7 採 input^(1/0.7)。LCE 中間亮度權重最高 24。Edge 48/48，thin_freq=12、robust_freq=1、平坦區門檻 24/80、str_flat=0、明確邊緣權重 str_edge=112。2DNR 的 filter_lut_b 恢復原曲線以減輕空間濾波，3DNR tnr_str=240,72,20。保留 Post Sharpen 2 的平坦區保護。 |
+| [tiffany_thermal.cfg](Config/Profiles/WeightedMapping/tiffany_thermal.cfg) | Application CFG。啟用 Weighted Mapping 與 ISP Tone Curve，Clip Limit 1.2、Adaptive Gain 1.4～5.0、LUT Redistribution 開啟。保留 60 FPS、鏡像、BPR、NUC、FFC、啟動 FFC 與兩路 TDC 關閉。 |
+| [isp_atto640_0.cfg](Config/Profiles/WeightedMapping/isp_atto640_0.cfg) | ISP CFG。Gamma 0.7 採 input^(1/0.7)。LCE 中間亮度權重最高 24。Edge 48/48，thin_freq=12、robust_freq=1、平坦區門檻 24/80、str_flat=0、明確邊緣權重 str_edge=112。2DNR 的 filter_lut_b 恢復原曲線以減輕空間濾波，3DNR tnr_str=240,72,20。保留 Post Sharpen 2 的平坦區保護。 |
 
-另提供 [Gamma 0.5](Config/WeightedMapping/isp_atto640_original_gamma_0_5.cfg) 與 [Gamma 1.5](Config/WeightedMapping/isp_atto640_original_gamma_1_5.cfg) 兩份完整 ISP CFG。兩份皆以 2026-12-14 16:41:16 下載的裝置原始設定為基準，只替換 `[GAMMA]` 的 129 點 `manual_lut`，公式為 `round(1023 × (i/128)^(1/Gamma))`。上傳任一份都會覆蓋裝置目前的 ISP 設定。
+另提供 [Gamma 0.5](Config/Profiles/WeightedMapping/isp_atto640_original_gamma_0_5.cfg) 與 [Gamma 1.5](Config/Profiles/WeightedMapping/isp_atto640_original_gamma_1_5.cfg) 兩份完整 ISP CFG。兩份皆以 2026-12-14 16:41:16 下載的裝置原始設定為基準，只替換 `[GAMMA]` 的 129 點 `manual_lut`，公式為 `round(1023 × (i/128)^(1/Gamma))`。上傳任一份都會覆蓋裝置目前的 ISP 設定。
 
 SoC 初始化同時在 VideoProc 的 ctrl_max.func 與 CTRL.func 設定 HD_VIDEOPROC_FUNC_3DNR，並以 HD_VIDEOPROC_0_OUT_0 為時間降噪參考。此變更需重建與部署 APP。ISP CFG 的開關仍控制 ISP 參數，實際作用、記憶體需求、移動拖影及 60 FPS 穩定性需上板確認。Post Sharpen 2 位於 H.26x 編碼端，MJPEG 預覽主要使用 Edge。匹配 SDK 不解析 NR_M 的 filter_lut 與 filter_blend_w，故本版僅調整有效的 filter_lut_b。
 
-另提供畫質處理全關對照版 [isp_atto640_all_off.cfg](Config/WeightedMapping/isp_atto640_all_off.cfg)，所有 enable 與 *_enable 均設為 0。請搭配 [tiffany_thermal_agc_off.cfg](Config/WeightedMapping/tiffany_thermal_agc_off.cfg) 關閉執行時 AGC，避免 Tone Curve 被重新套用。BPR、NUC、FFC 校正仍保留，CFA 模式與 CST 格式轉換沿用原設定。
+另提供畫質處理全關對照版 [isp_atto640_all_off.cfg](Config/Profiles/WeightedMapping/isp_atto640_all_off.cfg)，所有 enable 與 *_enable 均設為 0。請搭配 [tiffany_thermal_agc_off.cfg](Config/Profiles/WeightedMapping/tiffany_thermal_agc_off.cfg) 關閉執行時 AGC，避免 Tone Curve 被重新套用。BPR、NUC、FFC 校正仍保留，CFA 模式與 CST 格式轉換沿用原設定。
 
 這兩份檔案以 ATTO640 裝置下載的 CFG 為基準。上傳會替換整份設定，請先保存裝置現有兩份 CFG。建議先單獨套用 Application CFG，再加入 ISP CFG，比較相同場景下的天空顆粒、屋頂細線、窗框光暈及移動拖影。需要回復時上傳保存的 CFG 並重新啟動 Liveview。
 
@@ -734,7 +786,7 @@ Weighted Mapping 與 Percentile Linear 都從時間降噪前的影像取得直�
 
 Histogram P1/P99 與 Weighted Mapping 共用動態 RAW 輸入展開。背景執行緒依當次直方圖完整範圍選擇偏移與 2 的次方倍率，預留範圍變動空間，並比較該倍率及其一半倍率的擬合誤差。令 `u=clamp((顯示降噪後的 DN-offset)*gain,0,4095)`，硬體節點 X 的目標值來自 `CPU_LUT(offset+X/gain)`，小數位置使用線性插值。每幀以 `u*16` 寫入 RAWALL，×16 為固定格式倍率。全範圍或常數輸入可維持 offset=0、gain=1。
 
-**Temporal NR** 在顯示端使用 Mode 4 自適應時間降噪。用 **Serial Terminal → Device Settings → Display → Temporal NR**，勾選 **Enable Temporal NR** 或直接選擇 **Strength**，按 **Write** 保存。UART 在 **CFG Setting → Liveview setting → 3. Temporal NR**。兩者共用 `temporal_nr_strength`，選 Off 即關閉。舊 CFG 未指定時使用 High。
+**Temporal NR** 在顯示端使用 Mode 4 自適應時間降噪。在 Toolkit 的 **Serial Terminal → Device Settings → Group** 下拉選單中，選取 **Noise** 分類下的 **Temporal NR**。用 **Setting** 選擇 **Enable** 或 **Strength**，在 **Choice** 選好後按 **Write** 保存。若使用原版 Toolkit v1.9.14，請至 **Display → Temporal NR**。UART 在 **CFG Setting → Liveview setting → 3. Temporal NR**。兩者共用 `temporal_nr_strength`，選 Off 即關閉。舊 CFG 未指定時使用 High。
 
 | 選項 | CFG | 內部強度 | 靜止區歷史權重 | 用途 |
 |---|---:|---:|---:|---|
@@ -743,7 +795,9 @@ Histogram P1/P99 與 Weighted Mapping 共用動態 RAW 輸入展開。背景執�
 | Medium | 2 | 60 | 48.83% | 兼顧動態與靜態畫面 |
 | High | 3 | 90 | 73.05% | 延續原有強度，適合固定場景 |
 
-RAW 執行緒沿用 640×480 的一張 Q4 歷史（600 KiB），在展開與映射前逐像素更新。差異不超過 1.5 DN 時使用表中歷史權重，之後逐步減少，達 5.5 DN 時直接使用新值。切換檔位、AGC 模式或校正表後，先用當幀重新建立歷史。手動校正與 BPR 校正擷取期間停用此濾波。
+`Enhancement/Noise/` 管理一張 640×480 的 Q4 歷史影格（600 KiB）。RAW 執行緒在預覽打包時呼叫降噪函式，與偏移及增益轉換共用同一次像素掃描。AGC Off 時使用相同的降噪模組，無需提交 LUT 工作。
+
+差異不超過 1.5 DN 時使用表中歷史權重，之後逐步減少，達 5.5 DN 時直接使用新值。切換檔位、AGC 模式或校正表後，先用當幀重新建立歷史。手動校正與 BPR 校正擷取期間停用此濾波。
 
 時間降噪可用於 Weighted Mapping、Percentile Linear 及 AGC Off。AGC 和 Temporal NR 都關閉時沿用 GFX 縮放。Original、Corrected、AGC Output 匯出及 AGC 統計都不套用這一層降噪。ISP 3DNR 與 Percentile Linear 的映射上下限平滑仍各自控制。驗證效果時，固定 ISP 設定，以 UVC 預覽比較靜態區閃爍及低對比移動拖影。
 
@@ -757,7 +811,7 @@ Gain Limit 從黑點開始逐 DN 累加受限的灰階差，結果直接供 CPU 
 
 LUT 參數修改會保存至 CFG。調整未生效的增益參數時，背景建表會保留亮度參考與高溫區記憶。Histogram／Weighted／Off 可於 RAW frame 邊界切換，並同步 ISP Tone Curve 和清除演算法歷史。切換 AGC 時若 ISP 更新失敗，會保留原 runtime 模式。Weighted Mapping 預設關閉，可由選單或 CFG 啟用。`AGC output RAW` 截圖及錄影使用 CPU 完整 LUT 產生 RAW12。Corrected RAW 位於 AGC 之前。校正或快門操作會重設 Weighted 的亮度參考與高溫區記憶。
 
-用 `python tests/test_weighted_mapping.py` 逐點驗證 Weighted 的 4096 點 LUT，用 `python tests/test_removed_features.py` 驗證 CFG 與 AGC 互斥。實際影像和 FPS 需用目標 SDK 建置並上板確認。
+用 `python tests/unit/test_weighted_mapping.py` 逐點驗證 Weighted 的 4096 點 LUT，用 `python tests/integration/test_removed_features.py` 驗證 CFG 與 AGC 互斥。實際影像和 FPS 需用目標 SDK 建置並上板確認。
 
 ## Gamma
 
@@ -823,13 +877,13 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 ## USB Virtual COM 控制與 RAW 傳輸
 
 - `Driver/CDC/cdc.c/.h`：CDC class、DMA/cache、RX worker 與序列化 TX；Stop 先 abort/join RX 並等待 TX，再關閉 USB。
-- `Pipeline/command/command.c/.h` 使用 CRLF 分行，每行最多 1024 bytes。一般文字 echo 由 Virtual COM 回覆。
-- `Pipeline/command/vcom_protocol.c/.h`：獨立的長度、CRC32 與封包編碼。
-- `Pipeline/command/virtual_com.c/.h`：應用程式生命週期的命令 worker，透過既有 CFG／Liveview API 執行操作；獨立於 CDC RX，因此重啟不會讓 RX join 自己。
-- `Pipeline/liveview.c`：在 frame 仍有效時複製 RAW，背景傳送，等待 PC 存檔 ACK。
+- `Control/VirtualCOM/command.c/.h` 使用 CRLF 分行，每行最多 1024 bytes。一般文字 echo 由 Virtual COM 回覆。
+- `Control/VirtualCOM/vcom_protocol.c/.h`：獨立的長度、CRC32 與封包編碼。
+- `Control/VirtualCOM/virtual_com.c/.h`：應用程式生命週期的命令 worker，透過既有 CFG／Liveview API 執行操作；獨立於 CDC RX，因此重啟不會讓 RX join 自己。
+- `Pipeline/Export/` 在影格有效時複製 RAW，由 `raw_transfer.c` 的背景執行緒送出並等待 PC 保存確認。
 - CDC 與 UVC 同時開啟。Liveview Restart 會讓 COM 重新列舉，須在 PC 重新連線。
 
-Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 33 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 BPR 壞點表重載，以及 TDC 操作指引、重載與讀溫。
+Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 34 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 BPR 壞點表重載，以及 TDC 操作指引、重載與讀溫。
 
 Toolkit **File Transfer** 支援原樣上傳 Application CFG 與 ISP CFG，目的地對應上表。韌體校驗完整檔案後替換並保留上一版 `.bak`。收到 Saved 後執行 Liveview Restart 套用。
 

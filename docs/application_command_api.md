@@ -13,11 +13,12 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 
 ## 設定參數
 
-下表 33 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 33 項及 Gamma、快門兩項 runtime-only 設定，共 35 項。
+下表 34 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 34 項及 Gamma、快門兩項 runtime-only 設定，共 36 項。
 
 | Module | Parameter | CFG key | apply |
 |---|---|---|---|
 | `liveview` | `fps` | `fps` | `restart` |
+| `liveview` | `output_route` | `output_route` | `frame` |
 | `liveview` | `mirror` | `liveview_mirror` | `restart` |
 | `liveview` | `pseudo_color_mode` | `pseudo_color_mode` | `frame` |
 | `liveview` | `temporal_nr_strength` | `temporal_nr_strength` | `frame` |
@@ -52,6 +53,8 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 | `tdc` | `lens_reference_temperature_c` | `tdc_lens_reference_temperature_c` | `immediate` |
 
 `LIST bpr settings` 中的 `bpr_correction` 描述含 `"scope":"static"` 時，`bpr enable` 控制 Static BPR，`bpr runtime_enable` 控制 Runtime BPR 偵測與補點。兩者獨立。只補動態點時使用 `SET bpr enable 0` 與 `SET bpr runtime_enable 1`。若尚無動態表，需等一次成功的 FFC 或 Shading。單獨切換 `ffc enable` 不清除動態表。
+
+`SET liveview output_route 2` 啟用雙輸出，`1` 僅送 MIPI DSI，`0` 僅送 UVC。三種模式保留 CDC。`GET liveview output_route` 讀取 CFG 保存值。`GET liveview status` 的 `output_route_active` 回報目前路徑，請搭配 `liveview` 判斷是否運行。面板啟動失敗或連續 30 次送幀失敗時，運行路徑可能與保存值不同。`dsi_submitted` 是 HDAL 接受的影格數，`dsi_dropped` 是送幀失敗數，`dsi_error` 是最近的 HDAL 結果。
 
 `GET liveview temporal_nr_strength` 讀取預覽時間降噪。`SET liveview temporal_nr_strength 2` 設為 Medium，寫入 CFG 後於下一個處理幀套用。只接受整數 0 Off、1 Low、2 Medium、3 High。切換檔位時重新建立歷史。預設 High，關閉此項不會修改 ISP 3DNR。
 
@@ -144,7 +147,7 @@ SET sensor cint 0x0005
 | 指令 | 內容 |
 |---|---|
 | `GET system status` | 整體狀態與 firmware，包含目前 AGC 模式 |
-| `GET liveview status` | liveview、fps、liveview_mirror、pseudo_color_mode |
+| `GET liveview status` | liveview、fps、liveview_mirror、pseudo_color_mode、output_route_active、dsi_submitted、dsi_dropped、dsi_error |
 | `GET liveview tone_curve` | ISP API 讀回 Tone Curve 開關、模式、Y/V 混合及手動節點 |
 | `GET nuc status` | nuc_active、nuc_table_loaded、nuc_phase |
 | `GET tdc status` | tdc_active、sensor_active、lens_active、sensor_table_loaded、lens_table_loaded、interval_sec、sensor_reference_temperature_c、lens_reference_temperature_c、reference_update_pending |
@@ -250,8 +253,8 @@ FILE 指令仍需一般的非零 request ID。type 為 app_cfg／isp_cfg／dpc�
 
 Application 指令只有 GET／SET／EXEC／LIST 格式。舊版 GET key／SET key value、單獨的 LIST／HELP／STATUS，以及 GAMMA／SHUTTER／NUC／FFC／SNAPSHOT／RECORD／LIVEVIEW／FIRMWARE 入口均已移除，會回覆 `ok:false`。HELLO、FILE 及 ACK 為上節列出的特殊協定。
 
-- `Pipeline/command/application_command.c/.h` 提供 33 項設定對照、模組與 EXEC 註冊表，以及 Action／Module 解析。
-- `Pipeline/command/virtual_com.c` 依解析結果直接呼叫 CFG、runtime、狀態、溫度、RAW、校正與 DFU 功能，不重建或重新解析舊指令字串。
+- `Control/API/application_command.c/.h` 從 `Config/config_settings.def` 取得 34 項設定對照，並提供模組與 EXEC 註冊表，以及 Action／Module 解析。
+- `Control/VirtualCOM/virtual_com.c` 依解析結果直接呼叫 CFG、runtime、狀態、溫度、RAW、校正與 DFU 功能，不重建或重新解析舊指令字串。
 - PC 使用 API 2 指令，並讀取 HELLO 回覆的裝置能力。Framing v1 定義封包格式。
 
-主機驗證：`python -B tests/test_application_commands.py`、`python -B tests/test_virtual_com.py`、`python -B tests/test_app_config.py`。SDK build、燒錄與實機 USB／溫度驗證需另外執行。
+主機驗證：`python -B tests/integration/test_application_commands.py`、`python -B tests/integration/test_virtual_com.py`、`python -B tests/integration/test_app_config.py`。SDK build、燒錄與實機 USB／溫度驗證需另外執行。

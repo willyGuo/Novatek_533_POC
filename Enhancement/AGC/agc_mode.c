@@ -1,5 +1,5 @@
 #include "agc_mode.h"
-#include "../../Pipeline/menu.h"
+#include "../../Control/Menu/menu.h"
 
 #include <stdio.h>
 

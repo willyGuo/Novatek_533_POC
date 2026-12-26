@@ -2,13 +2,23 @@
 #define LIVEVIEW_H
 #include <stddef.h>
 #include <stdint.h>
-#include "../Driver/I2C/atto_sensor.h"
+#include "../Device/Sensor/ATTO640/atto640_register.h"
 #include "../Correction/TDC/tdc_diagnostic.h"
 
 /* Sensor timing is fixed. The configured FPS controls APP sampling and UVC. */
 #define LIVEVIEW_CAPTURE_FPS 60U
 #define LIVEVIEW_MIN_UVC_FPS 30U
 #define LIVEVIEW_MAX_UVC_FPS 60U
+
+typedef enum {
+    LIVEVIEW_OUTPUT_UVC = 0,
+    LIVEVIEW_OUTPUT_DSI = 1,
+    LIVEVIEW_OUTPUT_BOTH = 2
+} LIVEVIEW_OUTPUT_ROUTE;
+
+/* The host command and UART paths hold liveview_control_lock while updating CFG. */
+int liveview_set_output_route(int route);
+int liveview_get_output_route(void);
 
 static inline int liveview_fps_supported(long fps)
 {
@@ -72,6 +82,9 @@ typedef struct {
 } LIVEVIEW_FFC_RAW_CAPTURE;
 int liveview_remote_ffc_raw(LIVEVIEW_FFC_RAW_CAPTURE *capture);
 void liveview_release_ffc_raw(LIVEVIEW_FFC_RAW_CAPTURE *capture);
+int liveview_manual_calibration_busy(void);
+int liveview_shutter_calibrating(void);
+int liveview_manual_shutter_command(int open);
 int liveview_remote_shutter(int open);
 int liveview_remote_gamma(int enabled);
 int liveview_read_sensor(ATTO_SENSOR_FIELD field, uint16_t *value);

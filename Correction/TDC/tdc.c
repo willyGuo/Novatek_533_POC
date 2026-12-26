@@ -8,12 +8,13 @@
 #include <unistd.h>
 #endif
 #include "tdc.h"
-#include "../../Pipeline/menu.h"
+#include "../../Control/Menu/menu.h"
 #include "tdc_diagnostic.h"
 #include "tdc_files.h"
 #include "../../Config/config_file.h"
 #include "../../Pipeline/liveview.h"
 #include "../../Device/SensorTemp/sensor_temp.h"
+#include "../../Device/SensorTemp/vtemp_d.h"
 #include "vendor_gfx.h"
 
 

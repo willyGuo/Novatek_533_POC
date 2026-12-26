@@ -66,6 +66,7 @@ typedef struct {
     int lend_input;
     int borrowed;
     int input_q3; /* Corrected plane contains 1/8 DN, including FFC. */
+    struct TEMPORAL_NR *nr; /* Optional, owned by the RAW producer. */
 } AGC_ISP_PREVIEW;
 int agc_weighted_validate_params(const AGC_WEIGHTED_PARAMS *);
 void agc_weighted_get_params(AGC_WEIGHTED_PARAMS *);
@@ -96,21 +97,11 @@ int agc_weighted_apply_lut_u12(const uint16_t *input, size_t input_stride,
 int agc_weighted_prepare_tone_u12(const uint16_t *input, size_t input_stride,
     uint16_t *output, uint32_t width, uint32_t height, const AGC_WEIGHTED_TONE *tone);
 
-typedef enum {
-    TEMPORAL_NR_OFF, TEMPORAL_NR_LOW, TEMPORAL_NR_MEDIUM, TEMPORAL_NR_HIGH
-} TEMPORAL_NR_LEVEL;
-#define TEMPORAL_NR_DEFAULT TEMPORAL_NR_HIGH
-
-/* Only the RAW producer changes the level, at a frame boundary. */
-void agc_lut_set_temporal_nr(AGC_WEIGHTED_WORKER *worker, unsigned level);
-/* AGC Off uses the same Q4 temporal history and an identity tone. */
-int agc_pack_unmapped_preview(AGC_WEIGHTED_WORKER *worker, const uint16_t *input,
-    size_t stride, uint16_t *output, int input_q3);
 AGC_WEIGHTED_WORKER *agc_weighted_worker_start(uint32_t width, uint32_t height);
-/* RAW thread only. Advance display NR exactly once when the job-copy pass
- * did not already pack this frame. Never use the result for RAW export. */
-int agc_lut_pack_preview(AGC_WEIGHTED_WORKER *worker, const uint16_t *input,
-    size_t stride, uint16_t *output, const AGC_WEIGHTED_TONE *tone);
+/* Pack once if the job-copy pass did not produce a preview. NULL tone uses
+ * identity scaling for AGC Off and requires no background worker. */
+int agc_pack_preview(const uint16_t *input, size_t stride, uint32_t width, uint32_t height,
+    const AGC_WEIGHTED_TONE *tone, AGC_ISP_PREVIEW *preview);
 /* Stop and join the calculator after the RAW caller has exited. */
 void agc_weighted_worker_stop(AGC_WEIGHTED_WORKER *worker);
 /* The RAW thread owns reset/update and the returned LUT. Reset starts a new

@@ -1,6 +1,6 @@
 #include "vpe_mirror.h"
 #include "vendor_vpe.h"
-#include "../../Pipeline/frame_lease.h"
+#include "../../Pipeline/Buffer/frame_lease.h"
 #include <stdio.h>
 
 /* Device 0 remains RAWALL. Vendor VPE channel 0 is independent of RAW ISP id. */
@@ -9,7 +9,7 @@
 typedef struct {
  HD_COMMON_MEM_VB_BLK block;
  FRAME_LEASE output;
- int reserved;
+ int reserved, displayed;
 } VPE_MIRROR_SLOT;
 
 static HD_PATH_ID control, path;
@@ -74,7 +74,7 @@ HD_RESULT vpe_mirror_start(UINT32 width, UINT32 height, UINT32 buffer_size)
  if (ret != HD_OK) goto fail;
  vendor_ready = 1;
  step = "open device 1 control";
- ret = hd_videoproc_open(0, HD_VIDEOPROC_1_CTRL, &control);
+ ret = hd_videoproc_open(0, (HD_OUT_ID)HD_VIDEOPROC_1_CTRL, &control);
  if (ret != HD_OK) goto fail;
  cfg.pipe = HD_VIDEOPROC_PIPE_VPE;
  cfg.isp_id = MIRROR_VPE_ID;
@@ -140,7 +140,8 @@ HD_RESULT vpe_mirror_process(HD_VIDEO_FRAME *input, HD_VIDEO_FRAME **output,
  }
  if (!slot) return HD_ERR_NG;
 
- /* Keep both application references until Liveview Stop. */
+ /* UVC-only reuses the two blocks. A block handed to VideoOut must be
+  * obtained from the pool again after all consumers have released it. */
  if (!slot->block) {
   HD_COMMON_MEM_VB_BLK block =
    hd_common_mem_get_block(HD_COMMON_MEM_COMMON_POOL, output_size, DDR_ID0);
@@ -186,12 +187,28 @@ fail:
  return ret;
 }
 
+void vpe_mirror_mark_displayed(const HD_VIDEO_FRAME *output)
+{
+ for (unsigned int i = 0; i < VPE_MIRROR_BUFFER_COUNT; ++i) {
+  VPE_MIRROR_SLOT *slot = &output_slots[i];
+  if (output == &slot->output.frame && slot->reserved && output->blk == slot->block)
+   slot->displayed = 1;
+ }
+}
+
 HD_RESULT vpe_mirror_release(HD_VIDEO_FRAME *output)
 {
  for (unsigned int i = 0; i < VPE_MIRROR_BUFFER_COUNT; ++i) {
   VPE_MIRROR_SLOT *slot = &output_slots[i];
   if (output != &slot->output.frame || !slot->reserved) continue;
   HD_RESULT ret = frame_lease_release(&slot->output, hd_videoproc_release_out_buf, path);
+  if (ret == HD_OK && slot->displayed) {
+   ret = hd_common_mem_release_block(slot->block);
+   if (ret == HD_OK) {
+    slot->block = 0;
+    slot->displayed = 0;
+   }
+  }
   if (ret == HD_OK)
    slot->reserved = 0;
   else

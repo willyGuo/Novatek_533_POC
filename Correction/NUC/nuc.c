@@ -1,5 +1,5 @@
 #include "nuc.h"
-#include "../../Pipeline/menu.h"
+#include "../../Control/Menu/menu.h"
 #include "nuc_files.h"
 #include "../BPR/bpr_table.h"
 

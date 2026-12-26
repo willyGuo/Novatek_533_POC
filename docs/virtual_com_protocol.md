@@ -2,7 +2,7 @@
 
 ## 使用方式
 
-1. 使用 UVC output 模式啟動韌體；CDC 與 UVC 一起列舉，不需要先在 PC 開啟 UVC 視窗。
+1. 啟動韌體後，三種輸出模式均會列舉 CDC 與 UVC。連接 CDC 不需先開啟 UVC 預覽。
 2. 開啟 Toolkit 的 **Serial Terminal**，選擇 USB CDC COM，按 **Connect**。
 3. Toolkit 自動送 `HELLO` → `LIST system settings`／`GET system status`。Device Settings 依韌體回報的 schema 建立控制項。
 4. 選擇設定後按 **Write**。讀取 CFG 參數時，介面會顯示保存值和生效時機。`GET system status` 可查詢目前運行狀態。
@@ -30,19 +30,22 @@ RAW owner copies a valid frame → fixed RAM capture slot
                                saved count / event
 ```
 
-`Driver/CDC` 負責 USB、DMA/cache、接收執行緒與同步傳送。`Pipeline/command` 負責指令、封包與服務生命週期。RAW owner 不執行 USB 或磁碟寫入；只有來源仍有效時的 copy，最多一個 RAW job。單一快照預留三個 UINT16 RAM buffer，錄影共用 input copy buffer。
+`Driver/CDC` 負責 USB、DMA/cache、接收執行緒與同步傳送。`Control/VirtualCOM` 負責指令、封包與服務生命週期。`Pipeline/Export` 只在來源仍有效時複製資料，最多保留一個 RAW 工作。傳輸由背景執行緒執行。單一快照預留三個 UINT16 RAM buffer，錄影共用 input copy buffer。
 
 命令 worker 不屬於 CDC RX thread，所以 `EXEC liveview RESTART` 不會從 RX thread join 自己。PC 存檔 ACK 直接由 RX handler 處理，不排在 FFC 等較慢控制命令後面。TX frame 鎖保證 header／payload 不會被其他回覆插入；不同 frame 之間可以交錯傳送控制回覆。
 
 ## Application Command API 2
 
-韌體使用 Application Command API 2，HELLO 分別回報 Sensor ADC、VTEMP_D 與 Lens 的讀取能力（`sensor_temperature`、`sensor_vtemp`、`lens_temperature`），封包使用 Framing v1。完整指令、33 項 CFG 參數對照和操作說明見 [Application Command API 2](application_command_api.md)。
+韌體使用 Application Command API 2，HELLO 分別回報 Sensor ADC、VTEMP_D 與 Lens 的讀取能力（`sensor_temperature`、`sensor_vtemp`、`lens_temperature`），封包使用 Framing v1。完整指令、34 項 CFG 參數對照和操作說明見 [Application Command API 2](application_command_api.md)。
 
 ```text
 GET weighted_mapping clip_limit
 SET percentile_linear percentile_low 1
 GET sensor temperature
 GET sensor vtemp
+GET liveview output_route
+SET liveview output_route 2
+GET liveview status
 GET liveview temporal_nr_strength
 SET liveview temporal_nr_strength 2
 GET lens temperature
@@ -65,7 +68,7 @@ request_id 為非零 UINT32，由 PC 遞增；同時等待的要求最多 8 個�
 | 指令 | 行為 |
 |---|---|
 | `HELLO` | 回報 `protocol:1`、RAW 尺寸與位元格式、`chunk`、`link_session` 及裝置能力。每次重新連線時重新握手，結束舊 RAW session。 |
-| `LIST system settings` | 回傳全部 33 個 CFG 及 Gamma／快門兩個 runtime 設定，共 35 項。 |
+| `LIST system settings` | 回傳全部 34 個 CFG 及 Gamma／快門兩個 runtime 設定，共 36 項。 |
 | `GET <module> <parameter>` | 讀取設定或狀態。 |
 | `SET <module> <parameter> <value>` | 驗證、保存 CFG 或套用 runtime 控制，回覆 value、apply 與 persistent。 |
 | `EXEC <module> <operation> [arguments...]` | 直接執行 RAW 擷取、NUC、TDC、FFC、Liveview restart 或 DFU。完整名稱與參數見 [API 2 指令表](application_command_api.md)。 |
@@ -302,10 +305,10 @@ Histogram 與 Weighted enable 互斥；SET 後重新 LIST 取得連動的新值�
 
 ## 驗證邊界
 
-- `python tests/test_virtual_com.py`：實際 C service 的指令分流、CRC/chunk、PC ACK、早期 NACK、提前／缺少 ACK、斷線、舊 session、停止取消；另用 Python struct/zlib 驗證完整 614400-byte RAW。
-- `python tests/test_virtual_com_capture.py`：實際背景 writer thread、copy buffer、busy 跳幀、Stop 完成當前張、PC failure 不計數、三種階段。
-- `python tests/test_app_config.py` 驗證 33 項 CFG 設定、保存與回復、數值和跨欄位限制。
-- `python tests/test_cfg_upload.py`：上傳位元組一致性、上一版備份、CRC／序號與暫存清理。Toolkit 有同名測試，涵蓋兩種 CFG、進度、取消與逾時。
+- `python tests/integration/test_virtual_com.py`：實際 C service 的指令分流、CRC/chunk、PC ACK、早期 NACK、提前／缺少 ACK、斷線、舊 session、停止取消；另用 Python struct/zlib 驗證完整 614400-byte RAW。
+- `python tests/integration/test_virtual_com_capture.py`：實際背景 writer thread、copy buffer、busy 跳幀、Stop 完成當前張、PC failure 不計數、三種階段。
+- `python tests/integration/test_app_config.py` 驗證 34 項 CFG 設定、保存與回復、數值和跨欄位限制。
+- `python tests/unit/test_cfg_upload.py`：上傳位元組一致性、上一版備份、CRC／序號與暫存清理。Toolkit 有同名測試，涵蓋兩種 CFG、進度、取消與逾時。
 - Toolkit：`python -m unittest discover -s tests -p test_virtual_com.py -v` 與 `test_serial_terminal.py`，涵蓋 Qt fake COM、自動握手、設定、RAW 存檔與結果路徑、CRC、磁碟錯誤、重連 ACK 隔離。
 
 以上是原始碼／主機端驗證。ARM SDK build、裝置 USB 列舉、實際吞吐量、UVC 與 RAW 同時傳送、實機斷線／重連及長時間錄影仍需板端測試。

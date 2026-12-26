@@ -2,7 +2,7 @@
 #define APP_CONFIG_H
 #include <stddef.h>
 #include <stdint.h>
-#include "../Driver/I2C/atto_sensor.h"
+#include "../Device/Sensor/ATTO640/atto640_register.h"
 
 typedef struct {
     const char *key, *group, *apply;
@@ -26,6 +26,7 @@ int app_config_startup_sensor(ATTO_SENSOR_FIELD field);
 /* Return NULL on success, otherwise the sensor error suffix. */
 const char *app_config_set_sensor(ATTO_SENSOR_FIELD field, uint16_t value, int persist);
 int app_config_menu_run(void);
+int app_config_disable_agc(void);
 int app_config_update_int(const char *key, int value);
 int app_config_get_int(const char *key, int *value);
 void app_config_print_restart_required(void);
