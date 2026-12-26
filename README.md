@@ -380,7 +380,7 @@ Liveview 在 TDC、NUC、FFC 與 Shading 完成後，使用已校正的鄰點補
 
 建表時先算好每個壞點和兩個補值來源相對於影像起點的位置。即使每幀換用不同的緩衝區，只要每列長度相同就能沿用這些位置。切換到每列有額外填充的影像時，會依新的列長重新換算。
 
-在 TDC、NUC 或 FFC 的固定輸出緩衝區上，BPR 先同步整幀，再從首個壞點所在列到最後一個壞點所在列一次寫回。若首尾兩列都有壞點，寫回範圍仍為整幀。AGC 接著讀取同一幀時可省下一次整幀同步。下一幀或重新映射 VCAP 時仍會同步。
+在 TDC、NUC 或 FFC 的固定輸出緩衝區上，BPR 先同步整幀，再按建表時排好的列範圍寫回。兩組壞點之間若有至少 64 列未修改的像素，就分段寫回，最多 4 段。超過時合併到最後一段，確保所有補點都會寫回。例如壞點只在第 0 和第 479 列時，寫回這兩列即可。AGC 接著讀取同一幀時可省下一次整幀同步。下一幀或重新映射 VCAP 時仍會同步。
 
 一般 Original 與 TDC 校正擷取在輸出副本上依開關補點，避免改動即時校正的輸入。若 VCAP 已直接補點，匯出 Original 時不再重複修補。NUC 和 BPR 校正擷取都保留未補點的 VCAP。FFC 與 Shading 也從未補點的 VCAP 取樣，經當下啟用的 TDC／NUC 後累加，避免上次補點遮住本次要偵測的異常。
 
@@ -593,9 +593,11 @@ RAW worker 使用兩個最終 RAWALL 輸入 buffer 交替送入 VideoProc。上�
 
 讀取 Tone Curve 與寫入 ISP 曲線、更新曲線版本及切換 AGC 模式共用同一把鎖，讀回的曲線與版本可相互對應。Histogram 與 Weighted 失敗時丟棄當張。RAWALL 前張完成後，先恢復 baseline ISP tone，成功才將 runtime AGC 設為 Off；CFG 不變。若 tone 恢復失敗，保留原 AGC 模式，下一張重試。UVC 只宣告實際可提供的 MJPEG 格式，不再宣告 H.264。
 
-VCAP、VideoProc 和 VPE 鏡像流程使用 `Pipeline/Buffer/frame_lease.h` 記錄每張借用中的影格。歸還失敗時保留原始影格描述，供停止流程重試。UVC 使用兩個 2 MiB 傳輸 buffer。Encoder worker 複製後即可釋放 bitstream，USB worker 依序提交並等待完成。兩個 buffer 都在使用時跳過新到的預覽影格。USB 等待失敗時保留正在傳輸的 buffer 至 UVAC 關閉。Stop 先 join CDC、encoder 與 USB worker，再關閉 USB、釋放記憶體。清理尚未成功時，Start／Restart 會要求先重試 Stop。
+VCAP、VideoProc 和 VPE 鏡像流程使用 `Pipeline/Buffer/frame_lease.h` 記錄每張借用中的影格。歸還失敗時保留原始影格描述，供停止流程重試。UVC 使用兩個 2 MiB 傳輸 buffer。Encoder worker 複製後即可釋放 bitstream，USB worker 依序提交並等待完成。若顯示執行緒準備影格時兩個 buffer 都在使用，該幀略過 UVC 編碼，DSI 照常更新。已送入 JPEG 的影格仍要等編碼完成，複製前會再次確認傳輸空間。USB 等待失敗時保留正在傳輸的 buffer 至 UVAC 關閉。Stop 先 join CDC、encoder 與 USB worker，再關閉 USB、釋放記憶體。清理尚未成功時，Start／Restart 會要求先重試 Stop。
 
-PC 沒有開啟 UVC 預覽時，顯示執行緒仍會核對 VideoProc 完成訊號、歸還 YUV 及回收已送入編碼器的 JPEG。選擇 UVC Only 時，新影格略過鏡像、偽彩及 JPEG 編碼。DSI 啟用時仍執行鏡像與偽彩並持續送至 LCD0。RAW、校正、Virtual COM 和錄影可持續運作。
+選擇 UVC Only 且 PC 未開啟預覽時，若沒有快照、錄影或校正取像需求，RAW 執行緒會歸還感測器影格，省去逐幀校正、AGC、降噪及 VideoProc 提交。VCAP 仍持續讀取 VTEMP_D，Virtual COM、溫度補償表更新和快門校正照常運作。DSI 啟用時持續輸出至 LCD0。
+
+進入閒置時會等上一張 VideoProc 完成，清除 AGC 和 Temporal_NR 歷史。顯示執行緒仍會歸還 YUV 及回收已送入編碼器的 JPEG。閒置期間讀回的 Tone Curve 反映 ISP 目前設定，曲線不隨場景更新。恢復預覽或啟動 RAW 擷取時，若已開啟 AGC，會等到新 LUT 完成才輸出第一張影格。
 
 開啟預覽時，每個影格在鏡像處理前記下目前的 UVC session。JPEG 完成時核對 timestamp，複製和交付 USB 時核對 session。關閉再重開預覽會丟棄尚未交付的舊影格。每次最多一張 YUV 送入 JPEG，等待上限為 500 ms。逾時會停止管線並保留 YUV／VPE output，直到編碼器成功停止。實際 USB 重連、JPEG timestamp 和 FPS 仍需上板驗證。
 
@@ -633,7 +635,7 @@ Histogram 設定入口為 `2. CFG Setting -> 6. AGC setting -> 1. Histogram`：
 
 `agc_histogram_p1_p99_percentile_low` 預設為 `1`，`agc_histogram_p1_p99_percentile_high` 預設為 `99`，兩者需符合 `0 <= low < high <= 100`。`agc_histogram_p1_p99_minimum_span_dn` 的範圍為 0～4095 RAW12 DN，預設 `0` 使用線性拉伸。有設定 Minimum Span 時，低對比場景會限制拉伸倍率，並使用平滑亮度參考。曲線參數保存後於下一版 LUT 完成時套用，整份 CFG 載入時會一起驗證高低百分位。
 
-Histogram 的映射範圍為 RAW12。NUC 開啟時，32760 格代表 4095 DN。統計副本才會四捨五入到 RAW12，顯示分支保留小數到 Tone Curve，匯出 AGC Output 時在相鄰 LUT 點間做線性插值。P1/P99 時間平滑按 LUT 更新計算。預覽以 ISP 節點近似完整曲線，AGC Output RAW 使用完整 4096 點 LUT，Corrected RAW 保留 AGC 前的 UINT16 值。
+Histogram 的映射範圍為 RAW12。NUC 開啟時，32760 格代表 4095 DN。AGC 計算直方圖時才需要四捨五入到 RAW12，顯示分支保留小數到 Tone Curve，匯出 AGC Output 時在相鄰 LUT 點間做線性插值。P1/P99 時間平滑按 LUT 更新計算。預覽以 ISP 節點近似完整曲線，AGC Output RAW 使用完整 4096 點 LUT，Corrected RAW 保留 AGC 前的 UINT16 值。
 
 ### 主機回歸
 
@@ -786,7 +788,7 @@ GET weighted_mapping adaptive_gain_max
 
 Weighted Mapping 與 Percentile Linear 每張處理影格都會嘗試提交 RAW12 LUT 計算。背景空閒時提交當前影格，忙碌時沿用最近完成的 LUT。ISP 模式在影格邊界成對切換 Tone Curve 和對應的 RAW 展開範圍。首次啟用時等到第一份可用結果才輸出 AGC 影格。校正或 LUT 演算法參數變更時，沿用目前的 LUT 到新結果可用。載入舊 CFG 時會略過已移除的兩個更新間隔欄位。
 
-Weighted Mapping 與 Percentile Linear 都從預覽降噪前的影像取得直方圖、細節及亮度統計。Q3 只在統計副本上四捨五入成 RAW12。背景執行緒可借用已完成且連續的原生 RAW12 校正緩衝區。若需要匯出、仍持有 VCAP、輸入為 Q3 或行尾有填充，則複製統計資料。背景執行緒忙碌時仍逐幀更新預覽。
+Weighted Mapping 與 Percentile Linear 都從預覽降噪前的影像建立直方圖。背景執行緒可直接讀取已完成且連續的原生 DN 或 Q3 校正緩衝區。計算直方圖及 Weighted Mapping 細節時，Q3 樣本會四捨五入並限制在 0～4095，保留原始緩衝區的小數精度。需要匯出、仍持有 VCAP、使用臨時映射或行尾有填充時，改用獨立副本。若預覽打包時已將 Q3 轉為 RAW12，背景執行緒可直接使用該副本。背景執行緒忙碌時仍逐幀更新預覽。
 
 Histogram P1/P99 與 Weighted Mapping 共用動態 RAW 輸入展開。背景執行緒依當次直方圖完整範圍選擇偏移與 2 的次方倍率，預留範圍變動空間，並比較該倍率及其一半倍率的擬合誤差。令 `u=clamp((顯示降噪後的 DN-offset)*gain,0,4095)`，硬體節點 X 的目標值來自 `CPU_LUT(offset+X/gain)`，小數位置使用線性插值。每幀以 `u*16` 寫入 RAWALL，×16 為固定格式倍率。全範圍或常數輸入可維持 offset=0、gain=1。
 
@@ -814,7 +816,7 @@ Histogram P1/P99 與 Weighted Mapping 共用動態 RAW 輸入展開。背景執�
 | Medium | 2 | `[1,4,1] / 6` | 兼顧顆粒和細節 |
 | High | 3 | `[1,2,1] / 4` | 平滑最強，細節也較柔和 |
 
-Toolkit 中兩種降噪各自使用 **Enable** 開關，**Strength** 只提供 Low、Medium 和 High。關閉後鎖定強度，本次連線再次開啟時沿用上次所選強度。兩者都適用於 Weighted Mapping、Percentile Linear 和 AGC Off。Spatial NR 在時間降噪後、偏移與增益前處理 Q4 像素，邊界複製最外側像素。切換 Spatial NR 不會重設或改寫時間降噪歷史。手動校正及 BPR 校正擷取期間會略過兩種降噪。AGC 和兩種降噪都關閉時沿用 GFX 縮放。
+Toolkit 中兩種降噪各自使用 **Enable** 開關，**Strength** 只提供 Low、Medium 和 High。關閉後鎖定強度，本次連線再次開啟時沿用上次所選強度。兩者都適用於 Weighted Mapping、Percentile Linear 和 AGC Off。Spatial NR 在時間降噪後、偏移與增益前處理 Q4 像素，邊界複製最外側像素。切換 Spatial NR 不會重設或改寫時間降噪歷史。Spatial NR 每列依強度選擇運算，AGC 關閉或偏移為 0 且增益為 1 時直接輸出降噪後的 Q4。手動校正及 BPR 校正擷取期間會略過兩種降噪。AGC 和兩種降噪都關閉時沿用 GFX 縮放。
 
 UVC 與 MIPI DSI 共用降噪結果。Original、Corrected、AGC Output 匯出及 AGC 統計都保留降噪前的資料。ISP 2D NR、3DNR 和 Percentile Linear 上下限平滑各自控制。比較效果時，固定其餘設定，觀察靜止區的顆粒及邊緣細節。
 

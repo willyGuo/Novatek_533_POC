@@ -218,7 +218,7 @@ void *display_pipeline_thread(void *arg)
 		}
 		OUTPUT_TARGETS targets = output_route_targets(output_route_get(), host_session != 0);
 		if (!targets.uvc && !targets.dsi) {
-			/* RAW completion and VideoProc release still run with only CDC open. */
+			/* Drain the previous JPEG even if the host stopped or USB is full. */
 			if (liveview_proc_release(stream) != HD_OK) break;
 			if (liveview_retire_mirrored_jpeg(stream, &pending) != HD_OK) break;
 			continue;

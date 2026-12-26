@@ -33,7 +33,8 @@ static inline uint16_t temporal_nr_apply_q4(const TEMPORAL_NR_FRAME *frame, size
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__aarch64__)
 #include <arm_neon.h>
-static inline uint16x8_t temporal_nr_q4x8(uint16x8_t current, uint16x8_t old, unsigned history_q8)
+static inline __attribute__((always_inline)) uint16x8_t temporal_nr_q4x8(
+    uint16x8_t current, uint16x8_t old, unsigned history_q8)
 {
     /* Compute the residual from current. Clipping delta at 88 makes the
      * residual zero for motion and bounds the product to 88 * 256. */
@@ -46,8 +47,8 @@ static inline uint16x8_t temporal_nr_q4x8(uint16x8_t current, uint16x8_t old, un
         vaddq_u16(current, residual));
 }
 
-static inline uint16x8_t temporal_nr_apply_q4x8(const TEMPORAL_NR_FRAME *frame, size_t index,
-    uint16x8_t pixels)
+static inline __attribute__((always_inline)) uint16x8_t temporal_nr_apply_q4x8(
+    const TEMPORAL_NR_FRAME *frame, size_t index, uint16x8_t pixels)
 {
     if (!frame->history) return pixels;
     uint16_t *previous = frame->history + index;

@@ -22,9 +22,14 @@ int bpr_load_table(void);
 void bpr_clear_table(void);
 /* True when at least one enabled source has pixels to repair. */
 int bpr_cpu_active(void);
-/* Smallest contiguous row span covering the writes made by this call. */
+/* Bounded cache-clean plan, copied while the repair table is locked. */
+#define BPR_MAX_SPANS 4U
 typedef struct {
-    unsigned first, count;
+    uint16_t first, count;
+} BPR_ROW_SPAN;
+typedef struct {
+    unsigned count;
+    BPR_ROW_SPAN spans[BPR_MAX_SPANS];
 } BPR_DIRTY_ROWS;
 BPR_DIRTY_ROWS bpr_apply(volatile uint16_t *pixels, unsigned stride_pixels);
 

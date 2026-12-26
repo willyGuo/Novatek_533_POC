@@ -54,8 +54,10 @@ HD_RESULT uvc_output_open(UVC_OUTPUT *output, UINT32 width, UINT32 height,
 	UINT32 fps, UINT32 isp_id);
 HD_RESULT uvc_output_start(UVC_OUTPUT *output);
 void uvc_output_request_stop(UVC_OUTPUT *output);
-/* Snapshot the current host before display processing. A zero session means
- * no preview is requested. Output failure is reported separately. */
+/* Only the absence of a host permits the RAW producer to idle. */
+int uvc_output_is_idle(const UVC_OUTPUT *output);
+/* Snapshot eligibility before display processing. A zero session skips UVC
+ * for this frame (no host or full queue). Failures are reported separately. */
 HD_RESULT uvc_output_host_session(UVC_OUTPUT *output, UINT32 *session);
 /* One producer. A submitted YUV remains owned until wait succeeds or Stop
  * stops the encoder. The blocking entry point submits and waits together. */

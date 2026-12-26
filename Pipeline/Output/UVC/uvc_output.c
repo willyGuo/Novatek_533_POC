@@ -75,7 +75,7 @@ static UINT32 uvc_start_video_cb(UVAC_VID_DEV_CNT vid_dev_idx,
 
 	/* Zero is reserved for preview without a host, including counter wrap. */
 	if (++output->host_session == 0) ++output->host_session;
-	output->host_streaming = 1;
+	__atomic_store_n(&output->host_streaming, 1, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&g_uvc_transfer_lock);
 	return E_OK;
 }
@@ -85,7 +85,7 @@ static void uvc_stop_video_cb(UVAC_VID_DEV_CNT vid_dev_idx)
 	(void)vid_dev_idx;
 	pthread_mutex_lock(&g_uvc_transfer_lock);
 	if (g_uvc_output != NULL) {
-		g_uvc_output->host_streaming = 0;
+		__atomic_store_n(&g_uvc_output->host_streaming, 0, __ATOMIC_RELEASE);
 		++g_uvc_output->host_session;
 	}
 	pthread_cond_signal(&g_uvc_transfer_cond);
@@ -239,12 +239,23 @@ void uvc_output_request_stop(UVC_OUTPUT *output)
 	pthread_mutex_unlock(&g_uvc_transfer_lock);
 }
 
+/* The RAW producer needs no USB lock or slot reservation. Backpressure
+ * must not reset image history, and failures must reach the display worker. */
+int uvc_output_is_idle(const UVC_OUTPUT *output)
+{
+	return !__atomic_load_n(&output->host_streaming, __ATOMIC_ACQUIRE) &&
+		!__atomic_load_n(&output->exit_requested, __ATOMIC_RELAXED);
+}
+
 HD_RESULT uvc_output_host_session(UVC_OUTPUT *output, UINT32 *session)
 {
 	if (!output || !session) return HD_ERR_NG;
 	pthread_mutex_lock(&g_uvc_transfer_lock);
 	HD_RESULT ret = output->encoder_thread_started && !output->exit_requested ? HD_OK : HD_ERR_NG;
-	*session = ret == HD_OK && output->host_streaming ? output->host_session : 0;
+	/* Avoid preparing a new UVC image while both transfer buffers are busy.
+	 * A JPEG already in flight still completes and rechecks capacity. */
+	*session = ret == HD_OK && output->host_streaming &&
+		output->transfer_count < UVC_TRANSFER_BUFFER_COUNT ? output->host_session : 0;
 	pthread_mutex_unlock(&g_uvc_transfer_lock);
 	return ret;
 }
@@ -724,7 +735,7 @@ HD_RESULT uvc_output_stop(UVC_OUTPUT *output)
 		output->usb_thread_started = 0;
 	}
 	pthread_mutex_lock(&g_uvc_transfer_lock);
-	output->host_streaming = 0;
+	__atomic_store_n(&output->host_streaming, 0, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&g_uvc_transfer_lock);
 	/* USB owns the in-flight slot until completion or synchronous close. */
 	if (output->uvac_frame_pending && output->uvac_opened) {

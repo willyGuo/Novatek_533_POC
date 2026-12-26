@@ -55,6 +55,8 @@ typedef struct { unsigned opened; } UVC_OUTPUT;
 typedef struct {
     HD_PATH_ID cap_ctrl, proc_ctrl, cap_path, proc_path;
     UVC_OUTPUT uvc_output;
+    unsigned cap_snap;
+    int agc_weighted_worker, temporal_nr;
     int stop_requested;
 } VIDEO_LIVEVIEW;
 enum {
@@ -261,6 +263,41 @@ static void test_preview_pacing(void)
     puts("PASS: APP pacing, slow input, timestamp jitter/reset, calibration bypass and skipped buffer release");
 }
 
+static void test_idle_preview(void)
+{
+    VIDEO_LIVEVIEW stream = {0};
+    VCAP_RATE_LIMIT rate = liveview_vcap_rate_init(30);
+    host_session = 0;
+    for (unsigned i=0; i<8; ++i)
+        assert(preview_gate(&stream, &rate, 1000000 + i*16666) == SKIP);
+    assert(rate.idle && !rate.next_us && releases==8);
+    assert(drains==1 && lut_resets==1 && nr_resets==1);
+    host_session = 1;
+    assert(preview_gate(&stream, &rate, 1133333) == KEEP && !rate.idle);
+    host_session = 0;
+    rate = liveview_vcap_rate_init(60);
+    route = LIVEVIEW_OUTPUT_DSI;
+    assert(preview_gate(&stream, &rate, 1150000) == KEEP);
+    route = LIVEVIEW_OUTPUT_BOTH;
+    assert(preview_gate(&stream, &rate, 1166666) == KEEP);
+    route = LIVEVIEW_OUTPUT_UVC;
+    stream.cap_snap = 4U;
+    assert(preview_gate(&stream, &rate, 1183333) == KEEP);
+    stream.cap_snap = 0;
+    int *consumers[] = {&recording, &g_raw_copy_pending, &g_manual_calibration_active, &bpr_capture};
+    for (unsigned i=0; i<4; ++i) {
+        *consumers[i] = 1;
+        assert(preview_gate(&stream, &rate, 1200000 + i*16666) == KEEP);
+        *consumers[i] = 0;
+    }
+    assert(!rate.idle && drains==1);
+    drain_status = HD_ERR_NG;
+    assert(preview_gate(&stream, &rate, 1300000) == FAILED && drains==2 && releases==9);
+    host_session = 1;
+    releases = 0;
+    puts("PASS: idle UVC drains once, clears history and resumes for host, DSI, exports or calibration");
+}
+
 static void test_startup_skip(void)
 {
     VIDEO_LIVEVIEW stream = {0};
@@ -309,6 +346,7 @@ static void expect_calls(const unsigned *expected, unsigned count)
 int main(void)
 {
     test_preview_pacing();
+    test_idle_preview();
     test_startup_skip();
     HD_DIM dim = {640, 480}; HD_PATH_ID path;
     const unsigned cap_cfg[] = {CALL_CAP_OPEN, HD_VIDEOCAP_PARAM_DRV_CONFIG,
@@ -456,12 +494,31 @@ def main():
     selected += """
 enum { FAILED=0, SKIP=1, KEEP=2 };
 static int g_raw_copy_pending, g_manual_calibration_active, bpr_capture, g_manual_calibration_lock;
+static int route, recording, drains, drain_status, lut_resets, nr_resets;
+static UINT32 host_session=1;
+int liveview_get_output_route(void) { return route; }
+static int uvc_output_is_idle(const UVC_OUTPUT *output)
+{
+    assert(output && !g_manual_calibration_lock);
+    return !host_session;
+}
+static int raw_recording_is_busy(void) { assert(!g_manual_calibration_lock); return recording; }
+static void agc_lut_worker_clear(int worker) { (void)worker; ++lut_resets; }
+static void temporal_nr_reset(int nr) { (void)nr; ++nr_resets; }
+static HD_RESULT raw_input_drain(VIDEO_LIVEVIEW *stream)
+{
+    assert(stream && !g_manual_calibration_lock);
+    ++drains;
+    return drain_status;
+}
+""" + fw.definitions(raw, "liveview_output_idle") + """
 static int liveview_bpr_capture_active(void) { return bpr_capture; }
 static int liveview_raw_copy_pending(void) { return g_raw_copy_pending; }
 static void pthread_mutex_unlock(int *lock) { assert(*lock == 1); *lock=0; }
 static int preview_gate(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMIT *rate, UINT64 timestamp)
 {
     HD_VIDEO_FRAME vcap_video_frame = {.timestamp=timestamp};
+    const int output_idle = liveview_output_idle(p_stream0);
     assert(!g_manual_calibration_lock);
     g_manual_calibration_lock=1;
 """ + raw[gate:raw.index("const int bpr_active =", gate)] + """

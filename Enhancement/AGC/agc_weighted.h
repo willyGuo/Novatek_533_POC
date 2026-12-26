@@ -61,7 +61,7 @@ typedef struct {
 typedef struct {
     uint16_t *pixels;
     int ready;
-    /* Offer a packed correction plane. On acceptance, keep that plane
+    /* Offer a packed native or Q3 correction plane. Keep an accepted loan
      * immutable until the next accepted loan or worker shutdown. */
     int lend_input;
     int borrowed;

@@ -86,15 +86,16 @@ static inline uint32_t weighted_final_cap(const AGC_WEIGHTED_WORKSPACE *ws, unsi
 static unsigned adaptive_node_budget(const AGC_WEIGHTED_WORKSPACE *ws,
     const AGC_WEIGHTED_TONE *tone, unsigned index)
 {
-    unsigned scale = 1U << tone->input_gain_shift;
+    const unsigned shift = tone->input_gain_shift;
+    const unsigned scale = 1U << shift;
     unsigned begin = weighted_tone_knot(index - 1U), end = weighted_tone_knot(index);
     unsigned last = (4095U - tone->input_offset_dn) * scale;
     if (end > last) end = last;
     if (end <= begin) return 0;
     uint32_t cap = ws->tone_slope_limit_q8;
     if (ws->boost_first) {
-        unsigned first = tone->input_offset_dn + begin / scale + 1U;
-        unsigned final = tone->input_offset_dn + (end + scale - 1U) / scale;
+        unsigned first = tone->input_offset_dn + (begin >> shift) + 1U;
+        unsigned final = tone->input_offset_dn + ((end + scale - 1U) >> shift);
         cap = weighted_final_cap(ws, first);
         for (unsigned i = first + 1U; i <= final; ++i) {
             uint32_t limit = weighted_final_cap(ws, i);
@@ -109,7 +110,7 @@ static unsigned adaptive_node_budget(const AGC_WEIGHTED_WORKSPACE *ws,
         else if (start >= ws->split.median * scale && stop <= ws->split.high * scale)
             cap = ws->split.warm_q8;
     }
-    return (unsigned)((uint64_t)(end - begin) * cap / (scale * 256U));
+    return (unsigned)(((uint64_t)(end - begin) * cap) >> (shift + 8U));
 }
 
 /* Apply the same integer bounds before scoring either sampling grid and
@@ -208,7 +209,8 @@ static void weighted_fit_tone(const AGC_WEIGHTED_WORKSPACE *ws, const uint16_t *
      * need to beat it; every bound below can skip them from the first pair. */
     const double stop_gain = pixels * 0.01;
     for (unsigned iteration = 0; iteration < 128U; ++iteration) {
-        double gradient_sum[AGC_WEIGHTED_TONE_NODES + 1U] = {0};
+        double gradient_sum[AGC_WEIGHTED_TONE_NODES + 1U];
+        gradient_sum[0] = 0.0;
         /* A block's bounds come from its first knot (0 and the left
          * neighbor) and its last knot (4095 and the right neighbor). Build
          * both halves once per iteration; infinite sentinels mark no neighbor. */
@@ -345,6 +347,8 @@ static AGC_WEIGHTED_TONE weighted_fit_grid(const AGC_WEIGHTED_WORKSPACE *ws, con
     AGC_WEIGHTED_TONE fitted = sampled;
     weighted_fit_tone(ws, lut, &fitted, first, last, anchors, pixels, budgets, values);
     weighted_bound_nodes(&fitted, budgets, NULL);
+    /* Identical rounded nodes on the same grid already have a score. */
+    if (!memcmp(fitted.nodes, sampled.nodes, sizeof(fitted.nodes))) return sampled;
     double fitted_cost = weighted_tone_cost(ws, lut, &fitted, first, last, anchors, pixels);
     if (fitted_cost >= sampled_cost) return sampled;
     *cost = fitted_cost;

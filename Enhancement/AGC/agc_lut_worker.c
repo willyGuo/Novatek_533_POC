@@ -49,7 +49,7 @@ struct AGC_WEIGHTED_WORKER {
     unsigned job_generation;
     AGC_MODE job_mode;
     AGC_LUT_PARAMS job_params;
-    const uint16_t *job_input;
+    AGC_FRAME_VIEW job_input;
     /* The RAW thread swaps slots under the lock. The worker writes only
      * the inactive slot and cannot change the LUT the current frame uses. */
     unsigned active_slot;
@@ -129,7 +129,6 @@ static void *weighted_worker_run(void *arg)
 #endif
     unsigned history_generation = 0;
     WEIGHTED_BRIGHTNESS brightness = {0};
-    const size_t row_bytes = worker->width * sizeof(uint16_t);
 
     pthread_mutex_lock(&worker->lock);
     while (!worker->stop) {
@@ -154,10 +153,10 @@ static void *weighted_worker_run(void *arg)
         }
         uint64_t pixels = (uint64_t)worker->width * worker->height;
         AGC_WEIGHTED_WORKSPACE *ws = &worker->workspace;
-        int result;
+        int result = 0;
+        weighted_histogram(ws, &worker->job_input);
         if (histogram_job) {
             uint16_t low, high;
-            weighted_histogram(ws, worker->job_input, row_bytes, worker->width, worker->height);
             result = agc_histogram_p1_p99_build_lut(ws->histogram, ws->scratch, pixels,
                 histogram_params, &worker->histogram_state, &low, &high);
             if (result >= 0) {
@@ -171,8 +170,7 @@ static void *weighted_worker_run(void *arg)
                 ws->tone_slope_limit_q8 = WEIGHTED_RAW12_MAX_Q8 / span;
             }
         } else {
-            result = agc_weighted_build_lut_u12(worker->job_input, row_bytes,
-                worker->width, worker->height, ws, params);
+            weighted_lut_from_histogram(ws, &worker->job_input, params);
         }
         if (result >= 0) {
             if (histogram_job) {
@@ -293,35 +291,26 @@ int agc_lut_worker_update_frame(AGC_WEIGHTED_WORKER *worker, const uint16_t *inp
     if (locked) {
         /* Keep one job in flight. Busy frames reuse the last usable LUT. */
         if (status == 0 && worker->job_state == AGC_LUT_IDLE) {
-            worker->job_input = worker->input;
-            /* Both modes can borrow an unfiltered, packed RAW12 plane. */
-            if (!input_q3 && preview && preview->lend_input && stride == worker->width * sizeof(*input)) {
-                /* The caller applies the current LUT after we release this lock.
-                 * Both threads only read the completed DMA plane. */
-                worker->job_input = input;
+            const size_t row_bytes = worker->width * sizeof(*input);
+            /* The job owns its format until completion. The producer can
+             * switch NUC on a later frame while this one is still running. */
+            worker->job_input = (AGC_FRAME_VIEW){worker->input, row_bytes,
+                worker->width, worker->height, input_q3 ? AGC_INPUT_Q3 : AGC_INPUT_U16};
+            if (preview && preview->lend_input && preview->pixels != input && stride == row_bytes) {
+                /* Both threads only read the completed correction plane. */
+                worker->job_input.data = input;
                 preview->borrowed = 1;
             } else if (preview && preview->pixels && *lut) {
-                /* Write this frame's RAWALL input in the job-copy pass. */
+                /* The fused copy rounds Q3 to RAW12 before display filtering. */
                 status = preview_pack_with_stats(input, stride, worker->width, worker->height,
                     &(*lut)->tone, preview, worker->input);
+                if (input_q3) worker->job_input.format = AGC_INPUT_BOUNDED_U12;
+            } else if (stride == row_bytes) {
+                memcpy(worker->input, input, row_bytes * worker->height);
             } else {
-                size_t row_bytes = worker->width * sizeof(*input);
-                if (input_q3) {
-                    /* First statistics job has no tone yet. Convert only the
-                     * histogram copy. Keep the display/source plane in Q3. */
-                    for (uint32_t y = 0; y < worker->height; ++y) {
-                        const uint16_t *row = (const uint16_t *)((const uint8_t *)input + y * stride);
-                        uint16_t *dst = worker->input + (size_t)y * worker->width;
-                        for (uint32_t x = 0; x < worker->width; ++x)
-                            dst[x] = row[x] >= 32760U ? 4095U : (uint16_t)((row[x] + 4U) >> 3);
-                    }
-                } else if (stride == row_bytes) {
-                    memcpy(worker->input, input, row_bytes * worker->height);
-                } else {
-                    for (uint32_t y = 0; y < worker->height; ++y)
-                        memcpy(worker->input + (size_t)y * worker->width,
-                            (const uint8_t *)input + y * stride, row_bytes);
-                }
+                for (uint32_t y = 0; y < worker->height; ++y)
+                    memcpy(worker->input + (size_t)y * worker->width,
+                        (const uint8_t *)input + y * stride, row_bytes);
             }
             if (status == 0) {
                 worker->job_mode = mode;

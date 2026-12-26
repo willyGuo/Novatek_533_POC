@@ -358,27 +358,46 @@ static uint32_t weighted_gain_limit_q8(const AGC_WEIGHTED_STATS *stats,
     return (uint32_t)round_even(gain * WEIGHTED_RAW12_MAX_Q8, divisor);
 }
 
-void weighted_histogram(AGC_WEIGHTED_WORKSPACE *ws, const uint16_t *input, size_t stride,
-    uint32_t width, uint32_t height)
+static inline const uint16_t *weighted_row(const AGC_FRAME_VIEW *frame, unsigned y)
 {
-    uint32_t *histogram = ws->histogram;
-    uint32_t *alternate = ws->scratch;
-    /* Neighboring pixels often hit the same bin. Independent counters let
-     * their increments overlap, and the builder reuses this scratch plane. */
-    memset(histogram, 0, sizeof(ws->histogram));
-    memset(alternate, 0, sizeof(ws->scratch));
-    const uint32_t paired_width = width & ~1U;
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint16_t *row = (const uint16_t *)((const uint8_t *)input + y * stride);
+    return (const uint16_t *)((const uint8_t *)frame->data + y * frame->stride);
+}
+
+static inline unsigned weighted_dn(unsigned sample, AGC_INPUT_FORMAT format)
+{
+    if (format == AGC_INPUT_BOUNDED_U12) return sample;
+    if (format == AGC_INPUT_Q3) sample = (sample + 4U) >> 3;
+    return clamp_dn(sample, 0, AGC_WEIGHTED_BINS - 1U);
+}
+
+/* Neighboring pixels often hit the same bin. Independent counters let
+ * their increments overlap, and the builder reuses this scratch plane. */
+static inline __attribute__((always_inline)) void count_bins(AGC_WEIGHTED_WORKSPACE *ws,
+    const AGC_FRAME_VIEW *frame, AGC_INPUT_FORMAT format)
+{
+    const uint32_t paired_width = frame->width & ~1U;
+    for (uint32_t y = 0; y < frame->height; ++y) {
+        const uint16_t *row = weighted_row(frame, y);
         for (uint32_t x = 0; x < paired_width; x += 2U) {
-            ++histogram[clamp_dn(row[x], 0, AGC_WEIGHTED_BINS - 1U)];
-            ++alternate[clamp_dn(row[x + 1U], 0, AGC_WEIGHTED_BINS - 1U)];
+            ++ws->histogram[weighted_dn(row[x], format)];
+            ++ws->scratch[weighted_dn(row[x + 1U], format)];
         }
-        if (paired_width != width)
-            ++histogram[clamp_dn(row[paired_width], 0, AGC_WEIGHTED_BINS - 1U)];
+        if (paired_width != frame->width)
+            ++ws->histogram[weighted_dn(row[paired_width], format)];
+    }
+}
+
+void weighted_histogram(AGC_WEIGHTED_WORKSPACE *ws, const AGC_FRAME_VIEW *frame)
+{
+    memset(ws->histogram, 0, sizeof(ws->histogram));
+    memset(ws->scratch, 0, sizeof(ws->scratch));
+    switch (frame->format) {
+    case AGC_INPUT_BOUNDED_U12: count_bins(ws, frame, AGC_INPUT_BOUNDED_U12); break;
+    case AGC_INPUT_Q3:          count_bins(ws, frame, AGC_INPUT_Q3); break;
+    default:                    count_bins(ws, frame, AGC_INPUT_U16); break;
     }
     for (unsigned bin = 0; bin < AGC_WEIGHTED_BINS; ++bin)
-        histogram[bin] += alternate[bin];
+        ws->histogram[bin] += ws->scratch[bin];
 }
 
 /* Two parallel edges in adjacent 4x4 means must agree in direction.
@@ -394,17 +413,18 @@ static int weighted_edge_vote(int a, int b)
     return (a < 0) == (b < 0) ? weight : -weight;
 }
 
-static inline int weighted_row_sum4(const uint16_t *p)
+static inline int weighted_row_sum4(const uint16_t *p, AGC_INPUT_FORMAT format)
 {
     int sum = 0;
     for (unsigned i = 0; i < 4; ++i)
-        sum += p[i] > 4095U ? 4095U : p[i];
+        sum += weighted_dn(p[i], format);
     return sum;
 }
 
-static unsigned weighted_detail_q8(const uint16_t *input, size_t stride,
-    unsigned width, unsigned height)
+static unsigned weighted_detail_q8(const AGC_FRAME_VIEW *frame)
 {
+    const unsigned width = frame->width, height = frame->height;
+    const AGC_INPUT_FORMAT format = frame->format;
     /* Stagger 8x8 patches in 12x12 cells to cover different edge phases.
      * Only read the central 80% in each dimension, never row padding. */
     unsigned x0 = width / 10U, y0 = height / 10U;
@@ -419,10 +439,9 @@ static unsigned weighted_detail_q8(const uint16_t *input, size_t stride,
             unsigned x = x0 + 12*c + 2*(r%3);
             int sums[4] = {0};
             for (unsigned k = 0; k < 8; ++k) {
-                const uint16_t *row = (const uint16_t *)((const uint8_t *)input +
-                    (size_t)(y+k)*stride) + x;
-                sums[(k/4)*2] += weighted_row_sum4(row);
-                sums[(k/4)*2+1] += weighted_row_sum4(row+4);
+                const uint16_t *row = weighted_row(frame, y + k) + x;
+                sums[(k/4)*2] += weighted_row_sum4(row, format);
+                sums[(k/4)*2+1] += weighted_row_sum4(row + 4, format);
             }
             int horizontal = weighted_edge_vote(sums[0]-sums[1], sums[2]-sums[3]);
             int vertical = weighted_edge_vote(sums[0]-sums[2], sums[1]-sums[3]);
@@ -443,7 +462,7 @@ static unsigned weighted_detail_q8(const uint16_t *input, size_t stride,
 /* Compute the detail-adjusted target and noise guard in one place.
  * Keep integer target rounding before the gain clamp and Q8 conversion. */
 static uint32_t adaptive_limit_q8(AGC_WEIGHTED_WORKSPACE *ws, const AGC_WEIGHTED_PARAMS *p,
-    unsigned span, const uint16_t *input, size_t stride, unsigned width, unsigned height)
+    unsigned span, const AGC_FRAME_VIEW *frame)
 {
     const unsigned noise_dn = 6U;
     uint64_t min = p->adaptive_min_tenths, max = p->adaptive_max_tenths;
@@ -460,7 +479,7 @@ static uint32_t adaptive_limit_q8(AGC_WEIGHTED_WORKSPACE *ws, const AGC_WEIGHTED
         if (ws->detail_age == 1) {
             ws->detail_age = 2;
         } else {
-            unsigned goal = weighted_detail_q8(input, stride, width, height);
+            unsigned goal = weighted_detail_q8(frame);
             ws->detail_q8 = ws->detail_age ? (3*ws->detail_q8 + goal + 2)/4 : goal;
             ws->detail_age = 1;
         }
@@ -608,7 +627,7 @@ static inline void weighted_limit_steps(AGC_WEIGHTED_WORKSPACE *ws, uint32_t bas
 
 static uint32_t weighted_adaptive_lut(AGC_WEIGHTED_WORKSPACE *ws,
     const AGC_WEIGHTED_PARAMS *p, unsigned first, unsigned last,
-    const uint16_t *input, size_t stride, unsigned width, unsigned height)
+    const AGC_FRAME_VIEW *frame)
 {
     /* Hot Memory supplies CDF counts only for Adaptive Gain. Follow live
      * percentiles so a brief hot object cannot keep moving the endpoints
@@ -650,7 +669,7 @@ static uint32_t weighted_adaptive_lut(AGC_WEIGHTED_WORKSPACE *ws,
     }
     const unsigned high = bounds[3];
     unsigned span = bounds[2] - low;
-    uint32_t base = adaptive_limit_q8(ws, p, span, input, stride, width, height);
+    uint32_t base = adaptive_limit_q8(ws, p, span, frame);
     /* Limit base-gain drift on consecutive updates of the same scene.
      * Always honor the narrow-scene noise guard immediately. */
     if (!ws->scene_changed && bounds[2] - low >= 12U) {
@@ -694,15 +713,24 @@ static uint32_t weighted_adaptive_lut(AGC_WEIGHTED_WORKSPACE *ws,
 int agc_weighted_build_lut_u12(const uint16_t *input, size_t input_stride,
     uint32_t width, uint32_t height, AGC_WEIGHTED_WORKSPACE *ws, const AGC_WEIGHTED_PARAMS *p)
 {
+    if (!ws || !weighted_frame_layout_valid(input, input_stride, width, height) ||
+        (uint64_t)width * height > UINT32_MAX || agc_weighted_validate_params(p))
+        return -1;
+    const AGC_FRAME_VIEW frame = {input, input_stride, width, height, AGC_INPUT_U16};
+    weighted_histogram(ws, &frame);
+    weighted_lut_from_histogram(ws, &frame, p);
+    return 0;
+}
+
+void weighted_lut_from_histogram(AGC_WEIGHTED_WORKSPACE *ws, const AGC_FRAME_VIEW *frame,
+    const AGC_WEIGHTED_PARAMS *p)
+{
+    const unsigned width = frame->width, height = frame->height;
     uint32_t i, first = 0, last = AGC_WEIGHTED_BINS - 1U;
     uint64_t pixels = (uint64_t)width * height;
-    if (!ws || !weighted_frame_layout_valid(input, input_stride, width, height) ||
-        pixels > UINT32_MAX || agc_weighted_validate_params(p))
-        return -1;
     if (ws->last_width != width || ws->last_height != height ||
         !weighted_history_matches(&ws->last_params, p))
         agc_weighted_state_reset(ws);
-    weighted_histogram(ws, input, input_stride, width, height);
 
     /* The validated, nonempty frame always contributes to at least one bin. */
     while (!ws->histogram[first]) ++first;
@@ -737,7 +765,7 @@ int agc_weighted_build_lut_u12(const uint16_t *input, size_t input_stride,
     ws->boost_first = ws->boost_last = 0;
     ws->adaptive_caps_valid = p->adaptive_gain_enable;
     if (ws->adaptive_caps_valid) {
-        limit_q8 = weighted_adaptive_lut(ws, p, first, last, input, input_stride, width, height);
+        limit_q8 = weighted_adaptive_lut(ws, p, first, last, frame);
     } else if (limit_q8 < WEIGHTED_RAW12_MAX_Q8) {
         ws->split.high = 0;
         weighted_limit_steps(ws, limit_q8, first, last, 0, 0, 0, 0, 0, 0);
@@ -748,5 +776,4 @@ int agc_weighted_build_lut_u12(const uint16_t *input, size_t input_stride,
     ws->last_params = *p;
     ws->last_width = width;
     ws->last_height = height;
-    return 0;
 }

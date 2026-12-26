@@ -179,11 +179,16 @@ static void check_live(VIDEO_LIVEVIEW *stream, int enabled, int pass, int table_
     }
     int fixed=expected_repair && expected!=0;
     assert(maps==before_map+(expected_repair && !expected));
-    assert(from_device==before_from+fixed && to_device==before_to+fixed);
+    int spans=fixed && bpr_is_enabled() ? 3 : fixed;
+    assert(from_device==before_from+fixed && to_device==before_to+spans);
     if (fixed) {
-        /* The static fixture spans rows 0..479. Runtime-only edits row 115. */
-        assert(to_device_buffer==planes[expected][bpr_is_enabled() ? 0 : 115]);
-        assert(to_device_size==(bpr_is_enabled() ? SNAPSHOT_FRAME_BYTES : 1280U));
+        /* The static fixture edits 0..5, 115 and 479. Runtime-only edits 115. */
+        assert(to_device_buffer==planes[expected][bpr_is_enabled() ? 479 : 115]);
+        assert(to_device_size==1280U);
+        if (spans==3) {
+            assert(clean_va[before_to%4]==planes[expected][0] && clean_bytes[before_to%4]==6*1280U);
+            assert(clean_va[(before_to+1)%4]==planes[expected][115] && clean_bytes[(before_to+1)%4]==1280U);
+        }
         RAW_CPU_READ read;
         HD_VIDEO_FRAME frame={.dim={640,480},.loff={1280},
             .blk=(UINTPTR)planes[expected],.phy_addr={(UINTPTR)planes[expected]}};
@@ -242,12 +247,15 @@ static void test_live_bpr(VIDEO_LIVEVIEW *s)
     fail_cache_direction=HD_COMMON_MEM_DMA_TO_DEVICE;
     assert(run_live(s,0,0)<0 && fault_stops==2 && to_device==before_to+1);
     fail_cache_direction=0;
+    fail_write=to_device+2;
+    assert(run_live(s,0,0)<0 && fault_stops==3 && to_device==fail_write);
+    fail_write=0;
     s->thermal_ffc_out.pa+=2;
-    assert(run_live(s,0,0)<0 && fault_stops==3 && maps==before_map);
+    assert(run_live(s,0,0)<0 && fault_stops==4 && maps==before_map);
     s->thermal_ffc_out.pa-=2;
     s->thermal_lut_source=s->thermal_ffc_out;
     s->thermal_ffc_out=(RAW_INPUT_SLOT){0};
-    assert(run_live(s,0,0)<0 && fault_stops==4 && maps==before_map);
+    assert(run_live(s,0,0)<0 && fault_stops==5 && maps==before_map);
     puts("PASS: live CPU BPR uses only the last plane, preserves Q3, handles bypass and stops on cache errors");
 }
 
@@ -261,7 +269,7 @@ static void check_sources(int use_static, int use_runtime)
     image[9][41]=50; image[11][41]=70;
     BPR_DIRTY_ROWS rows=bpr_apply(&image[0][0],644);
     assert(rows.count==(unsigned)(use_static || use_runtime));
-    if (rows.count) assert(rows.first==10);
+    if (rows.count) assert(rows.spans[0].first==10 && rows.spans[0].count==1);
     /* x=21 overlaps. x=40 and x=41 are neighbours in different tables.
      * Only the union needs to switch both source pairs to the vertical axis. */
     assert(image[10][21]==(use_static || use_runtime ? 15 : 999));
@@ -492,6 +500,20 @@ int main(void)
     expected_map_type=HD_COMMON_MEM_MEM_TYPE_NONCACHE;
     assert(!image[115][180] && packed[115][180]==1002);
     test_live_bpr(&stream);
+    /* The fourth span absorbs later gaps. Exactly 64 clean rows split,
+     * 63 clean rows stay together. Re-basing offsets preserves the ranges. */
+    uint16_t sparse[BPR_DPC_TABLE_BYTES/2] = {0x8000,3, 0x8040,4, 0x8081,5,
+        0x80c2,6, 0x8103,7, 0x81df,8, 0xffff};
+    save(sparse,sizeof(sparse));
+    assert(!bpr_load_table());
+    for (unsigned pitch=640;pitch<=644;pitch+=4) {
+        BPR_DIRTY_ROWS rows=bpr_apply(pitch==640 ? &packed[0][0] : &image[0][0],pitch);
+        assert(rows.count==4);
+        assert(rows.spans[0].first==0 && rows.spans[0].count==65);
+        assert(rows.spans[1].first==129 && rows.spans[1].count==1);
+        assert(rows.spans[2].first==194 && rows.spans[2].count==1);
+        assert(rows.spans[3].first==259 && rows.spans[3].count==221);
+    }
     /* Maximum supported cluster. All sources must be outside the mask. */
     unsigned n=0;
     for (unsigned y=0;y<7;y++) {
@@ -550,7 +572,10 @@ def main():
     assert ffc.index("tdc_apply(") < ffc.index("nuc_apply(") < ffc.index("raw_cpu_read_open(")
     prefix = PREFIX[:PREFIX.index("static int to_device, fault_stops;")]
     prefix += "static int to_device, expected_map_type; static void *to_device_buffer;\n"
+    prefix += "static void *clean_va[4]; static UINT32 clean_bytes[4]; static int fail_write;\n"
     prefix += section(PREFIX,"static UINTPTR hd_common_mem_blk2pa(", "static void liveview_request_fault_stop(")
+    prefix = prefix.replace("++to_device;", "clean_va[to_device%4]=va; clean_bytes[to_device%4]=size; "
+                            "if (++to_device==fail_write) return -7;")
     prefix += section(PREFIX,"static int hd_common_mem_munmap(", "static UINT64 liveview_get_time_ms(")
     prefix = prefix.replace("RAW_SIZE_W 7U", "RAW_SIZE_W 640U").replace("RAW_SIZE_H 5U", "RAW_SIZE_H 480U")
     prefix = prefix.replace("(void)type;", "assert(type==expected_map_type);")

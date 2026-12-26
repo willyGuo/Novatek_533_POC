@@ -24,7 +24,8 @@ static int apply_histogram(const uint16_t *input, size_t input_stride,
     static AGC_WEIGHTED_WORKSPACE workspace;
     AGC_HISTOGRAM_P1_P99_PARAMS params;
     agc_histogram_p1_p99_get_params(&params);
-    weighted_histogram(&workspace, input, input_stride, width, height);
+    const AGC_FRAME_VIEW frame = {input, input_stride, width, height, AGC_INPUT_U16};
+    weighted_histogram(&workspace, &frame);
     memcpy(histogram, workspace.histogram, sizeof(workspace.histogram));
     int status = agc_histogram_p1_p99_build_lut(histogram, histogram,
         (uint64_t)width * height, &params, state, low, high);

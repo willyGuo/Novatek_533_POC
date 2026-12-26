@@ -147,21 +147,21 @@ static void test_schedule(AGC_MODE mode)
     preview.lend_input = 1;
     w->job_state = AGC_LUT_TONE_READY;
     w->input[0] = 1234;
-    assert(UPDATE() == 0 && preview.borrowed && !preview.ready && w->job_input == &input);
+    assert(UPDATE() == 0 && preview.borrowed && !preview.ready && w->job_input.data == &input);
     assert(w->input[0] == 1234);
     agc_lut_worker_clear(w);
     assert(agc_lut_worker_update_frame(w, &next, sizeof(next),
         mode == AGC_MODE_WEIGHTED ? &p : NULL, mode == AGC_MODE_WEIGHTED ? NULL : &h,
-        &lut, &preview) == 0 && !preview.borrowed && !lut && w->job_input == &input);
+        &lut, &preview) == 0 && !preview.borrowed && !lut && w->job_input.data == &input);
     w->job_state = AGC_LUT_TONE_READY;
     assert(agc_lut_worker_update_frame(w, &next, sizeof(next),
         mode == AGC_MODE_WEIGHTED ? &p : NULL, mode == AGC_MODE_WEIGHTED ? NULL : &h,
-        &lut, &preview) == 0 && preview.borrowed && !lut && w->job_input == &next);
+        &lut, &preview) == 0 && preview.borrowed && !lut && w->job_input.data == &next);
     w->job_state = AGC_LUT_IDLE;
     /* A padded frame must use the packed private copy. */
     assert(agc_lut_worker_update_frame(w, &input, 4,
         mode == AGC_MODE_WEIGHTED ? &p : NULL, mode == AGC_MODE_WEIGHTED ? NULL : &h,
-        &lut, &preview) == 0 && !preview.borrowed && w->job_input == w->input && w->input[0] == input);
+        &lut, &preview) == 0 && !preview.borrowed && w->job_input.data == w->input && w->input[0] == input);
     pthread_cond_destroy(&w->ready);
     pthread_mutex_destroy(&w->lock);
     free(w);
@@ -221,19 +221,32 @@ static void test_tone_preview(AGC_MODE mode)
     w->job_state = AGC_LUT_IDLE;
     preview.lend_input = 1;
     assert(UPDATE() == 0);
-    assert(preview.borrowed && !preview.ready && w->job_input == input);
+    assert(preview.borrowed && !preview.ready && w->job_input.data == input);
     assert(!agc_pack_preview(input, sizeof(input), 2, 1, &lut->tone, &preview));
     assert(rawall[0] == (100*16 + 9)*2);
     assert(input[0] == 201 && input[1] == 4096 && rawall[2] == 0x7654);
 
-    /* Switching NUC on invalidates the native-DN curve and history. Only
-     * the histogram copy rounds. The source is never lent as a u12 frame. */
+    /* Loan the Q3 source without touching the private statistics copy. */
     w->job_state = AGC_LUT_IDLE;
     preview.input_q3 = 1;
     input[0] = 8 * 200 + 3;
     input[1] = 65535;
-    assert(UPDATE() == 0 && !lut && !preview.borrowed && !preview.ready);
-    assert(!nr->valid && w->input[0] == 200 && w->input[1] == 4095);
+    assert(UPDATE() == 0 && !lut && preview.borrowed && !preview.ready);
+    assert(!nr->valid && w->job_input.data == input && w->job_input.format == AGC_INPUT_Q3);
+    assert(w->input[0] == 201 && w->input[1] == 4096);
+    /* A mode change cannot reinterpret an outstanding Q3 job. */
+    preview.input_q3 = 0;
+    uint16_t native[2] = {1777, 1900};
+    assert(!agc_lut_worker_update_frame(w, native, sizeof(native),
+        mode == AGC_MODE_WEIGHTED ? &p : NULL, mode == AGC_MODE_WEIGHTED ? NULL : &h,
+        &lut, &preview) && !lut && !preview.borrowed);
+    assert(w->job_input.data == input && w->job_input.format == AGC_INPUT_Q3);
+    preview.input_q3 = 1;
+    preview.lend_input = 0;
+    w->job_state = AGC_LUT_TONE_READY;
+    assert(!UPDATE() && !lut && !preview.ready && !preview.borrowed);
+    assert(w->job_input.data == w->input && w->job_input.format == AGC_INPUT_Q3);
+    assert(!memcmp(input, w->input, sizeof(input)));
     w->job_state = AGC_LUT_TONE_READY;
     published = &w->results[w->active_slot ^ 1U];
     published->tone.input_offset_dn = 100;
@@ -241,6 +254,7 @@ static void test_tone_preview(AGC_MODE mode)
     assert(!UPDATE() && lut == published && preview.ready && !preview.borrowed);
     assert(rawall[0] == (100 * 16 + 6) * 4 && rawall[1] == 65520);
     assert(w->input[0] == 200 && w->input[1] == 4095);
+    assert(w->job_input.format == AGC_INPUT_BOUNDED_U12);
     assert(!agc_pack_preview(input, sizeof(input), 2, 1, &lut->tone, &preview));
     assert(rawall[0] == (100 * 16 + 6) * 4);
     published->points[200] = 400;
@@ -251,6 +265,7 @@ static void test_tone_preview(AGC_MODE mode)
     assert(rawall[0] == 430 && rawall[1] == 4095 && rawall[2] == 0x7654);
     w->job_state = AGC_LUT_IDLE;
     preview.input_q3 = 0;
+    preview.lend_input = 1;
     input[0] = 200;
     assert(!UPDATE() && !lut && !nr->valid && preview.borrowed);
     pthread_cond_destroy(&w->ready);
@@ -259,6 +274,41 @@ static void test_tone_preview(AGC_MODE mode)
     free(w);
 #undef UPDATE
 }
+/* Compare direct Q3, a packed copy and the public UINT16 path on the
+ * same odd-width image. Exercise adaptive detail, rounding and saturation. */
+static void test_q3_views(void)
+{
+    enum { W = 161, H = 160, PITCH = W + 3 };
+    static uint16_t source[H][PITCH], rounded[W*H];
+    static AGC_WEIGHTED_WORKSPACE reference, direct, packed;
+    AGC_WEIGHTED_PARAMS p = AGC_WEIGHTED_DEFAULT_PARAMS;
+    p.hot_memory_enable = 0;
+    const AGC_FRAME_VIEW q3 = {source[0], sizeof(source[0]), W, H, AGC_INPUT_Q3};
+    const AGC_FRAME_VIEW u12 = {rounded, 2*W, W, H, AGC_INPUT_BOUNDED_U12};
+    memset(source, 0xff, sizeof(source));
+    for (unsigned frame = 0; frame < 6; ++frame) {
+        for (unsigned i = 0; i < W*H; ++i) {
+            unsigned sample = 8*(1700 + (i%W)/8) + ((i+frame)%8);
+            if (frame >= 3) sample = (i*193U + frame) & 65535U;
+            if (i < 4) sample = (unsigned[]){0, 32755, 32756, 65535}[i];
+            source[i/W][i%W] = (uint16_t)sample;
+            rounded[i] = sample >= 32760U ? 4095U : (sample+4U)/8U;
+        }
+        assert(!agc_weighted_build_lut_u12(rounded, 2*W, W, H, &reference, &p));
+        weighted_histogram(&direct, &q3);
+        weighted_histogram(&packed, &u12);
+        assert(!memcmp(direct.histogram, reference.histogram, sizeof(reference.histogram)));
+        assert(!memcmp(packed.histogram, reference.histogram, sizeof(reference.histogram)));
+        assert(weighted_detail_q8(&q3) == weighted_detail_q8(&u12));
+        weighted_lut_from_histogram(&direct, &q3, &p);
+        weighted_lut_from_histogram(&packed, &u12, &p);
+        assert(!memcmp(direct.lut, reference.lut, sizeof(reference.lut)));
+        assert(!memcmp(packed.lut, reference.lut, sizeof(reference.lut)));
+        if (!frame) assert(direct.detail_age == 1);
+        assert(direct.detail_q8 == reference.detail_q8);
+    }
+}
+
 static const uint32_t *measure_hot(AGC_WEIGHTED_WORKSPACE *ws, unsigned first,
                                    unsigned last, uint64_t pixels, uint64_t ms)
 {
@@ -633,6 +683,7 @@ int main(void)
     test_tone_preview(AGC_MODE_WEIGHTED);
     test_tone_preview(AGC_MODE_HISTOGRAM_P1_P99);
     test_tone_results();
+    test_q3_views();
     return 0;
 }
 ''', encoding="utf-8")

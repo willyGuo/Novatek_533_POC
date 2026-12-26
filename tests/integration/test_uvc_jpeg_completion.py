@@ -94,6 +94,10 @@ static void test_full_queue_and_restart(void) {
     supply(1);
     assert(uvc_output_wait_frame(&o)==HD_OK);
     wait_queue(&o,2);
+    UINT32 session;
+    assert(!uvc_output_is_idle(&o));
+    assert(uvc_output_host_session(&o,&session)==HD_OK && !session);
+    /* Simulate a JPEG whose display-side check preceded the second enqueue. */
     frame.timestamp=99000;
     assert(uvc_output_submit_frame(&o,&frame,o.host_session)==HD_OK);
     supply(1); /* A full USB queue must not prevent YUV release. */
@@ -102,6 +106,7 @@ static void test_full_queue_and_restart(void) {
     wait_queue(&o,2);
     permit_usb(1);
     wait_for(&usb_started,2);
+    assert(uvc_output_host_session(&o,&session)==HD_OK && session==o.host_session);
     permit_usb(1);
     wait_queue(&o,0);
     assert(usb_started==2 && usb_completed==2);
@@ -127,9 +132,11 @@ static void test_host_change(int was_streaming, int before_submit) {
         expect_jpeg_state(&o,UVC_JPEG_WAITING);
     }
     if (was_streaming) uvc_stop_video_cb(1);
+    assert(uvc_output_is_idle(&o));
     assert(uvc_output_host_session(&o,&current)==HD_OK && !current);
     assert(uvc_start_video_cb(0,&info)==E_OK);
     assert(uvc_output_host_session(&o,&current)==HD_OK && current && current!=first);
+    assert(!uvc_output_is_idle(&o));
     if (before_submit) {
         /* Reopen raced VPE preparation, before JPEG submission. */
         assert(uvc_output_submit_frame(&o,&frame,first)==HD_OK);
@@ -294,6 +301,7 @@ int main(void) {
     assert(uvc_output_push_frame(&o,&frame,o.host_session)==HD_ERR_NG);
     assert(o.jpeg_state==UVC_JPEG_WAITING && o.exit_requested && deadline_reads==1);
     UINT32 session;
+    assert(!uvc_output_is_idle(&o));
     assert(uvc_output_host_session(&o,&session)==HD_ERR_NG);
     assert(uvc_output_push_frame(&o,&frame,o.host_session)==HD_ERR_NG && push_calls==1);
     enc_stop_fail=1;

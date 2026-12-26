@@ -173,17 +173,25 @@ static int plan_sources(BPR_MAP *map)
     if (!map->count) return 0;
     map->repairs = malloc(map->count * sizeof(*map->repairs));
     if (!map->repairs) return -1;
+    /* Repairs are in raster order. Split only across at least 80 KiB of
+     * untouched rows. Coalesce the tail to bound cache calls on sparse maps. */
+    enum { MIN_CLEAN_ROWS = 64 };
+    BPR_ROW_SPAN *span = NULL;
     unsigned n = 0;
     for (unsigned i = 0; i < BPR_PIXELS; ++i) {
         if (!(map->mask[i >> 3] & (1U << (i & 7)))) continue;
         Repair *r = &map->repairs[n++];
         r->dst = i;
         choose_sources(r, map->mask);
+        unsigned y = i / BPR_RAW_WIDTH;
+        if (!span || (map->dirty.count < BPR_MAX_SPANS &&
+                y >= (unsigned)span->first + span->count + MIN_CLEAN_ROWS)) {
+            span = &map->dirty.spans[map->dirty.count++];
+            span->first = y;
+        }
+        span->count = y + 1U - span->first;
     }
     map->stride_pixels = BPR_RAW_WIDTH;
-    /* Repairs are in raster order. Row numbers are independent of padding. */
-    map->dirty.first = map->repairs[0].dst / BPR_RAW_WIDTH;
-    map->dirty.count = map->repairs[n-1].dst / BPR_RAW_WIDTH + 1U - map->dirty.first;
     return 0;
 }
 

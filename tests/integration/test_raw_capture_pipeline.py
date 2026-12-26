@@ -430,7 +430,9 @@ int main(void) {
     stream.thermal_lut_source = (RAW_INPUT_SLOT){(UINTPTR)spare, (UINTPTR)spare, (UINTPTR)spare};
     RAW_INPUT_SLOT *sources[] = {&stream.thermal_ffc_out, &stream.thermal_nuc_out, &stream.thermal_tdc_out};
     stream.cap_lease.held = 0;
-    for (int weighted = 0; weighted <= 1; ++weighted) {
+    for (int path = 0; path < 4; ++path) {
+        const int weighted = path & 1;
+        stream.corrected_q3 = path >> 1;
         temporal_nr_reset(stream.temporal_nr);
         stream.agc_weighted_worker = agc_weighted_worker_start(RAW_SIZE_W, RAW_SIZE_H);
         assert(stream.agc_weighted_worker);
@@ -443,7 +445,9 @@ int main(void) {
             frame.phy_addr[0] = plane->pa;
             assert(frame.blk != old.blk);
             uint16_t *pixels = (uint16_t *)plane->va;
-            for (unsigned j = 0; j < RAW_SIZE_W * RAW_SIZE_H; ++j) pixels[j] = 1000 + i*10 + j;
+            unsigned base = 1000 + i*10;
+            for (unsigned j = 0; j < RAW_SIZE_W * RAW_SIZE_H; ++j)
+                pixels[j] = stream.corrected_q3 ? 8*(base + j) + j%8 : base + j;
             int status = -1;
             /* Both modes can lend the unfiltered plane even with display history.
              * A held VCAP lease (pending snapshot) forces the copy path. */
@@ -462,7 +466,7 @@ int main(void) {
                     weighted ? NULL : &histogram_params, &lut);
                 assert(status >= 0);
                 assert(from_device == reads + 1 + (patched ? 0 : attempt));
-                assert(pixels[0] == (patched ? 1234 : 1000 + i*10));
+                assert(pixels[0] == (patched ? 1234U : stream.corrected_q3 ? 8*base : base));
                 if (loan ? plane->blk != frame.blk : (lut && lut->revision > revision)) break;
                 nanosleep(&delay,NULL);
             }
@@ -479,8 +483,9 @@ int main(void) {
                 uint16_t reference[RAW_SIZE_W*RAW_SIZE_H];
                 assert(lut && rawall_input.blk == slot.blk);
                 assert(to_device_buffer == scaled && to_device_size == SNAPSHOT_FRAME_BYTES);
-                assert(agc_weighted_prepare_tone_u12(pixels, RAW_SIZE_W * 2, reference,
-                        RAW_SIZE_W, RAW_SIZE_H, &lut->tone) == 0);
+                AGC_ISP_PREVIEW preview = {.pixels=reference, .input_q3=stream.corrected_q3};
+                assert(!agc_pack_preview(pixels, RAW_SIZE_W*2, RAW_SIZE_W, RAW_SIZE_H,
+                                         &lut->tone, &preview));
                 assert(!memcmp(reference, scaled, sizeof reference));
             }
         }
@@ -512,14 +517,16 @@ static void raw_recording_stop_locked(const char *reason) { (void)reason; g_raw_
 '''
     selected = (
         """static int repairs;
+#include "Correction/BPR/bpr.h"
+#undef BPR_RAW_WIDTH
+#undef BPR_RAW_HEIGHT
 #define BPR_RAW_WIDTH RAW_SIZE_W
 #define BPR_RAW_HEIGHT RAW_SIZE_H
-typedef struct { unsigned first, count; } BPR_DIRTY_ROWS;
-static BPR_DIRTY_ROWS bpr_apply(volatile uint16_t *dst, unsigned stride) {
+BPR_DIRTY_ROWS bpr_apply(volatile uint16_t *dst, unsigned stride) {
     assert(stride == RAW_ACTIVE_W);
     dst[0] = 1234;
     ++repairs;
-    return (BPR_DIRTY_ROWS){0,1};
+    return (BPR_DIRTY_ROWS){1,{{0,1}}};
 }
 """,
         fw.raw_mapping(),

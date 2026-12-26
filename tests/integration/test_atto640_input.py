@@ -177,7 +177,8 @@ def main():
     src = fw.pipeline("Processing/raw_pipeline.c")
     pull = ('HD_RESULT liveview_cap_release(VIDEO_LIVEVIEW *stream);\n' +
             fw.definitions(fw.pipeline("Input/video_capture.c"), "liveview_cap_pull", "liveview_cap_release"))
-    assert src.index("liveview_cap_pull(p_stream0") < src.index("if (liveview_vcap_rate_skip(")
+    assert (src.index("liveview_cap_pull(p_stream0") < src.index("liveview_output_idle(p_stream0)")
+            < src.index("liveview_vcap_rate_skip(rate,"))
     init = (ROOT / "Driver/S10_SysInit2").read_text(encoding="utf-8")
     assert "modprobe nvt_sen_atto640 sen_cfg_path=/mnt/app/sensor/sen_atto640_533.cfg" in init
     assert "vt648_rx" not in init

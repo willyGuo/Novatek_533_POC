@@ -43,12 +43,16 @@ static HD_RESULT liveview_apply_bpr(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME
 		return HD_ERR_NG;
 	BPR_DIRTY_ROWS dirty = bpr_apply((volatile uint16_t *)map.data, map.stride / sizeof(uint16_t));
 	if (map.correction) {
-		if (!dirty.count) return HD_OK;
-		/* Publish the edited span in one call before GFX or slot reuse.
-		 * Fixed correction planes have cache-line-aligned 1280-byte rows. */
-		UINTPTR start = map.correction->va + (size_t)dirty.first * map.stride;
-		return hd_common_mem_cache_sync((void *)start, dirty.count * map.stride,
-			HD_COMMON_MEM_DMA_TO_DEVICE);
+		/* Fixed planes have cache-line-aligned 1280-byte rows. All edited
+		 * ranges must be clean before GFX or the LUT worker can use the slot. */
+		for (unsigned i = 0; i < dirty.count; ++i) {
+			const BPR_ROW_SPAN *span = &dirty.spans[i];
+			UINTPTR start = map.correction->va + (size_t)span->first * map.stride;
+			HD_RESULT ret = hd_common_mem_cache_sync((void *)start, span->count * map.stride,
+				HD_COMMON_MEM_DMA_TO_DEVICE);
+			if (ret != HD_OK) return ret;
+		}
+		return HD_OK;
 	}
 	__sync_synchronize();
 	return raw_cpu_read_close(stream, &map);
@@ -59,6 +63,7 @@ typedef struct {
 	UINT64 previous_us;
 	UINT32 period_us;
 	int capture_clock;
+	int idle;
 } VCAP_RATE_LIMIT;
 
 static VCAP_RATE_LIMIT liveview_vcap_rate_init(unsigned fps)
@@ -100,6 +105,15 @@ static int liveview_vcap_rate_skip(VCAP_RATE_LIMIT *limit,
 	return 0;
 }
 
+/* Check USB and export state before taking the calibration lock. A request
+ * racing this snapshot stays pending for the next VCAP frame. */
+static int liveview_output_idle(VIDEO_LIVEVIEW *stream)
+{
+	return liveview_get_output_route() == LIVEVIEW_OUTPUT_UVC &&
+		uvc_output_is_idle(&stream->uvc_output) &&
+		!__atomic_load_n(&stream->cap_snap, __ATOMIC_ACQUIRE) && !raw_recording_is_busy();
+}
+
 /* A submitted frame or an intentional skip succeeds. Only failures need backoff. */
 static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMIT *rate,
 	int record_frame)
@@ -138,6 +152,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 	/* Only RAW advances the index, and it does so when arming an idle ISP.
 	 * The selected slot therefore can't belong to the preceding submission. */
 	raw_slot = &p_stream0->raw_input_slots[p_stream0->raw_input_next_slot];
+	const int output_idle = liveview_output_idle(p_stream0);
 
 	/*
 	 * A calibration callback first waits for any in-flight correction here,
@@ -153,11 +168,23 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 	const int manual_calibration = g_manual_calibration_active;
 	/* Calibration and requested RAW copies need the next capture. Drop early
 	 * preview frames before correction, recording reservations or ISP submission. */
-	if (liveview_vcap_rate_skip(rate, &vcap_video_frame, bpr_bypassed || manual_calibration ||
-	    liveview_raw_copy_pending())) {
+	const int calibration = bpr_bypassed || manual_calibration || liveview_raw_copy_pending();
+	const int idle = output_idle && !calibration;
+	if (idle || liveview_vcap_rate_skip(rate, &vcap_video_frame, calibration)) {
 		pthread_mutex_unlock(&g_manual_calibration_lock);
-		return liveview_cap_release(p_stream0) == HD_OK;
+		if (liveview_cap_release(p_stream0) != HD_OK) return 0;
+		if (!idle || rate->idle) return 1;
+
+		/* VTEMP_D was already sampled. On entry to idle, finish the last
+		 * ISP submission and reset the deadline and image history once. */
+		if (raw_input_drain(p_stream0) != HD_OK) return 0;
+		rate->idle = 1;
+		rate->next_us = 0;
+		agc_lut_worker_clear(p_stream0->agc_weighted_worker);
+		temporal_nr_reset(p_stream0->temporal_nr);
+		return 1;
 	}
+	rate->idle = 0;
 
 	const int bpr_active = !bpr_bypassed && bpr_cpu_active();
 	/* NUC and TDC calibration use a private copy of the capture. */
