@@ -302,9 +302,8 @@ int agc_lut_worker_update_frame(AGC_WEIGHTED_WORKER *worker, const uint16_t *inp
                 preview->borrowed = 1;
             } else if (preview && preview->pixels && *lut) {
                 /* Write this frame's RAWALL input in the job-copy pass. */
-                status = preview_pack_with_stats(input, stride, preview->pixels, worker->width,
-                    worker->height, &(*lut)->tone, worker->input, preview->nr, input_q3);
-                preview->ready = status == 0;
+                status = preview_pack_with_stats(input, stride, worker->width, worker->height,
+                    &(*lut)->tone, preview, worker->input);
             } else {
                 size_t row_bytes = worker->width * sizeof(*input);
                 if (input_q3) {

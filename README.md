@@ -29,8 +29,10 @@ Novatek_533_POC/
 ├─ Enhancement/
 │  ├─ AGC/                        Histogram、Weighted Mapping、LUT 更新與曲線擬合
 │  ├─ Gamma/                      ISP Gamma 設定與 LUT 載入
-│  ├─ Noise/                      時間降噪強度、歷史影格與像素運算
-│  └─ Preview/                    將校正影像打包為預覽輸入，融合時間降噪
+│  ├─ Noise/                      預覽降噪
+│  │  ├─ Temporal_NR/             Temporal_NR 與歷史影格
+│  │  └─ Spatial_NR/              Spatial NR 與 NEON 核心
+│  └─ Preview/                    將校正影像打包為預覽輸入，整合兩種降噪
 ├─ Device/
 │  ├─ Sensor/ATTO640/             Sensor 暫存器讀寫
 │  ├─ SensorTemp/                 VTEMP_D 樣本篩選、平均與溫度換算
@@ -195,7 +197,7 @@ Liveview menu
 0. Back
 ```
 
-UART 的 `1. Status` 顯示最近最多 8 筆成功提交樣本的平均與峰值（µs）。RAW 執行緒每 7 次取樣一次，依序列出 pull（等候取像）、correct（校正與提交前準備）、display（AGC 預覽打包，含時間降噪及必要的 RAW 映射）、export（擷取與釋放）、drain（等候校正鎖與前一幀處理完成）、submit（曲線設定與提交）。這些數字不含背景 LUT 執行時間及後續編碼、USB 傳輸，不能直接換算 UVC FPS。重新啟動串流會清除統計。
+UART 的 `1. Status` 顯示最近最多 8 筆成功提交樣本的平均與峰值（µs）。RAW 執行緒每 7 次取樣一次，依序列出 pull（等候取像）、correct（校正與提交前準備）、display（AGC 預覽打包，含時間與空間降噪及必要的 RAW 映射）、export（擷取與釋放）、drain（等候校正鎖與前一幀處理完成）、submit（曲線設定與提交）。這些數字不含背景 LUT 執行時間及後續編碼、USB 傳輸，不能直接換算 UVC FPS。重新啟動串流會清除統計。
 
 `Liveview control` 與 `Shutter control` 進入後再選擇實際動作：
 
@@ -250,8 +252,8 @@ VCAP RAW
   |-> Original export (optional CPU BPR on the copy)
   -> optional TDC -> optional NUC -> optional FFC (including Shading)
   -> optional CPU BPR -> Corrected RAW
-  |-> RAW export and AGC statistics (before Temporal NR)
-  -> display Q4 + optional Temporal NR
+  |-> RAW export and AGC statistics (before display filtering)
+  -> display Q4 -> optional Temporal_NR -> optional Spatial NR
   -> AGC Off (identity) / AGC On (ISP Tone Curve)
   -> VideoProc RAWCAP
      -> No active sink: release YUV
@@ -282,7 +284,7 @@ CFG Setting
 
 所有手動調整的持久化參數都集中在這裡。目前應用 CFG 路徑為 `/mnt/userdata/tiffany_thermal.cfg`。各項設定依選單提示即時套用或在 Liveview Restart 後生效。舊版 CFG 中未識別的欄位會略過，下次儲存時只寫入目前支援的項目。所有 on/off 項目都會再要求明確輸入 `0: off` 或 `1: on`，不會直接反轉目前設定。
 
-- `Liveview setting` 提供輸出幀率（30 或 60 FPS）、startup skip frames、Temporal NR 和 Video output。
+- `Liveview setting` 提供輸出幀率（30 或 60 FPS）、startup skip frames、Temporal_NR、Video output 和 Spatial NR。
 - `BPR setting` 可分別開關 Static BPR 與 Runtime BPR。
 - `Shutter / FFC setting` 提供 FFC 開關、週期性 FFC 間隔與關快門等待時間。
 - `NUC setting`：固定兩點 NUC enable；開關會立即套用。
@@ -339,6 +341,7 @@ agc_histogram_p1_p99_enable=0
 | `startup_skip_frames` | 每次 Liveview Start／Restart 後先跳過的 frame 數，預設 `30` |
 | `output_route` | 0 UVC Only（預設）、1 MIPI DSI Only、2 UVC + MIPI DSI。運行時可切換 |
 | `temporal_nr_strength` | 預覽時間降噪。0 Off、1 Low、2 Medium、3 High（預設），下一幀套用 |
+| `spatial_nr_strength` | 預覽空間降噪。0 Off、1 Low、2 Medium、3 High。新建 CFG 預設 Low，既有 CFG 缺少此欄位時為 Off，下一幀套用 |
 | `sensor_gsk` | `off` 或 `0x0000–0x03FF` |
 | `sensor_gfid` | `off` 或 `0x0018–0x00DD` |
 | `sensor_tint` | `off` 或 `0x000A–0x05D6`（兩種輸出幀率相同）。超過 `0x0273` 可能降低實際幀率 |
@@ -515,7 +518,7 @@ Liveview 啟動後，UART 選 `5. Run TDC GFX Diagnostic`，或由 Virtual COM �
 表格並列推算值 `Pred RAW` 和從輸出緩衝區實際讀回的 `GFX RAW`，兩者相等且 CPU 檢查一致時顯示 `PASS`。
 Toolkit 的 **Serial Terminal → Sensor & Lens** 也可透過 `GET sensor temperature`、`GET sensor vtemp` 和 `GET lens temperature` 分別讀取 ADC、VTEMP_D 和鏡頭溫度。
 
-Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 34 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
+Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 35 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
 
 ## FFC 與黑體／快門 Correction
 
@@ -646,6 +649,7 @@ python -B tests/run_tests.py --sdk <SDK_ROOT> --jobs 4
 python tests/integration/test_raw_completion.py
 python tests/unit/test_dsi_output.py
 python tests/unit/test_temporal_nr.py
+python tests/unit/test_spatial_nr.py
 python tests/unit/test_lut_worker.py
 python tests/integration/test_raw_capture_pipeline.py
 python tests/integration/test_raw_stop_cleanup.py
@@ -782,11 +786,11 @@ GET weighted_mapping adaptive_gain_max
 
 Weighted Mapping 與 Percentile Linear 每張處理影格都會嘗試提交 RAW12 LUT 計算。背景空閒時提交當前影格，忙碌時沿用最近完成的 LUT。ISP 模式在影格邊界成對切換 Tone Curve 和對應的 RAW 展開範圍。首次啟用時等到第一份可用結果才輸出 AGC 影格。校正或 LUT 演算法參數變更時，沿用目前的 LUT 到新結果可用。載入舊 CFG 時會略過已移除的兩個更新間隔欄位。
 
-Weighted Mapping 與 Percentile Linear 都從時間降噪前的影像取得直方圖、細節及亮度統計。Q3 只在統計副本上四捨五入成 RAW12。背景執行緒可借用已完成且連續的原生 RAW12 校正緩衝區。若需要匯出、仍持有 VCAP、輸入為 Q3 或行尾有填充，則複製統計資料。背景執行緒忙碌時仍逐幀更新預覽。
+Weighted Mapping 與 Percentile Linear 都從預覽降噪前的影像取得直方圖、細節及亮度統計。Q3 只在統計副本上四捨五入成 RAW12。背景執行緒可借用已完成且連續的原生 RAW12 校正緩衝區。若需要匯出、仍持有 VCAP、輸入為 Q3 或行尾有填充，則複製統計資料。背景執行緒忙碌時仍逐幀更新預覽。
 
 Histogram P1/P99 與 Weighted Mapping 共用動態 RAW 輸入展開。背景執行緒依當次直方圖完整範圍選擇偏移與 2 的次方倍率，預留範圍變動空間，並比較該倍率及其一半倍率的擬合誤差。令 `u=clamp((顯示降噪後的 DN-offset)*gain,0,4095)`，硬體節點 X 的目標值來自 `CPU_LUT(offset+X/gain)`，小數位置使用線性插值。每幀以 `u*16` 寫入 RAWALL，×16 為固定格式倍率。全範圍或常數輸入可維持 offset=0、gain=1。
 
-**Temporal NR** 在顯示端使用 Mode 4 自適應時間降噪。在 Toolkit 的 **Serial Terminal → Device Settings → Group** 下拉選單中，選取 **Noise** 分類下的 **Temporal NR**。用 **Setting** 選擇 **Enable** 或 **Strength**，在 **Choice** 選好後按 **Write** 保存。若使用原版 Toolkit v1.9.14，請至 **Display → Temporal NR**。UART 在 **CFG Setting → Liveview setting → 3. Temporal NR**。兩者共用 `temporal_nr_strength`，選 Off 即關閉。舊 CFG 未指定時使用 High。
+**Temporal_NR** 在顯示端使用 Mode 4 自適應時間降噪。在 Toolkit 的 **Serial Terminal → Device Settings → Group** 下拉選單中，選取 **Noise** 分類下的 **Temporal_NR**。用 **Setting** 選擇 **Enable** 或 **Strength**，在 **Choice** 選好後按 **Write** 保存。原版 Toolkit v1.9.14 的時間降噪位於 **Display** 分類。UART 在 **CFG Setting → Liveview setting → 3. Temporal_NR**。兩者共用 `temporal_nr_strength`，使用 **Enable → Off** 關閉時間降噪。舊 CFG 未指定時使用 High。
 
 | 選項 | CFG | 內部強度 | 靜止區歷史權重 | 用途 |
 |---|---:|---:|---:|---|
@@ -795,11 +799,24 @@ Histogram P1/P99 與 Weighted Mapping 共用動態 RAW 輸入展開。背景執�
 | Medium | 2 | 60 | 48.83% | 兼顧動態與靜態畫面 |
 | High | 3 | 90 | 73.05% | 延續原有強度，適合固定場景 |
 
-`Enhancement/Noise/` 管理一張 640×480 的 Q4 歷史影格（600 KiB）。RAW 執行緒在預覽打包時呼叫降噪函式，與偏移及增益轉換共用同一次像素掃描。AGC Off 時使用相同的降噪模組，無需提交 LUT 工作。
+`Enhancement/Noise/Temporal_NR/` 管理一張 640×480 的 Q4 歷史影格（600 KiB）。RAW 執行緒在預覽打包時呼叫降噪函式，與偏移及增益轉換共用同一次像素掃描。AGC Off 時使用相同的降噪模組，無需提交 LUT 工作。
 
 差異不超過 1.5 DN 時使用表中歷史權重，之後逐步減少，達 5.5 DN 時直接使用新值。切換檔位、AGC 模式或校正表後，先用當幀重新建立歷史。手動校正與 BPR 校正擷取期間停用此濾波。
 
-時間降噪可用於 Weighted Mapping、Percentile Linear 及 AGC Off。AGC 和 Temporal NR 都關閉時沿用 GFX 縮放。Original、Corrected、AGC Output 匯出及 AGC 統計都不套用這一層降噪。ISP 3DNR 與 Percentile Linear 的映射上下限平滑仍各自控制。驗證效果時，固定 ISP 設定，以 UVC 預覽比較靜態區閃爍及低對比移動拖影。
+**Spatial NR** 處理同一幀的相鄰像素。請在 Toolkit 的 **Noise → Spatial NR** 選 **Enable** 或 **Strength**，按 **Write** 儲存，下個處理幀生效。UART 對應 **CFG Setting → Liveview setting → 5. Spatial NR**。可用 `GET liveview spatial_nr_strength` 讀取，或用 `SET liveview spatial_nr_strength 2` 設為 Medium。
+
+舊版 CFG 的 `mesh_filter_strength` 仍可載入。如果同一份檔案同時包含新舊欄位，優先使用有效的 `spatial_nr_strength`。下次儲存設定時，只會寫入新欄位。
+
+| 選項 | CFG | 垂直與水平各一次的權重 | 效果 |
+|---|---:|---|---|
+| Off | 0 | 略過 | 保留未經此層平滑的畫面 |
+| Low | 1 | `[1,6,1] / 8` | 輕度平滑，保留較多細節 |
+| Medium | 2 | `[1,4,1] / 6` | 兼顧顆粒和細節 |
+| High | 3 | `[1,2,1] / 4` | 平滑最強，細節也較柔和 |
+
+Toolkit 中兩種降噪各自使用 **Enable** 開關，**Strength** 只提供 Low、Medium 和 High。關閉後鎖定強度，本次連線再次開啟時沿用上次所選強度。兩者都適用於 Weighted Mapping、Percentile Linear 和 AGC Off。Spatial NR 在時間降噪後、偏移與增益前處理 Q4 像素，邊界複製最外側像素。切換 Spatial NR 不會重設或改寫時間降噪歷史。手動校正及 BPR 校正擷取期間會略過兩種降噪。AGC 和兩種降噪都關閉時沿用 GFX 縮放。
+
+UVC 與 MIPI DSI 共用降噪結果。Original、Corrected、AGC Output 匯出及 AGC 統計都保留降噪前的資料。ISP 2D NR、3DNR 和 Percentile Linear 上下限平滑各自控制。比較效果時，固定其餘設定，觀察靜止區的顆粒及邊緣細節。
 
 背景執行緒在展開座標上以直方圖加權擬合左側 65 點及右側 17 點，並為 P1／P99 黑白端各增加相當於 25% 圖素數的擬合權重。節點以受約束區塊最佳化維持單調性、0～4095 輸出範圍及原始 RAW DN 定義的 Gain Limit。偏移、倍率與曲線作為同一份 LUT 結果發布，RAW worker 等上一張完成後才寫曲線與提交下一張。ARM NEON 可用時一次處理 8 個像素，不增加整張影像搬移或逐像素 CPU LUT 查表。Gamma 控制流程維持原樣。背景結果沿用期間，超出展開範圍的像素會飽和至曲線端點。
 
@@ -815,21 +832,20 @@ LUT 參數修改會保存至 CFG。調整未生效的增益參數時，背景建
 
 ## Gamma
 
-Gamma 入口整合至 `VideoProc / ISP -> Gamma on/off`。完整 Gamma
-參數由 Liveview 啟動時載入的 `/mnt/userdata/isp_atto640_0.cfg` 提供，選單只修改
-目前 ISP runtime 的 `enable`，不修改 mode、auto selection 或 LUT：
+在 Toolkit 的 **Serial Terminal → Device Settings → Gamma** 可調整開關與 Gamma 數值。Liveview 要先成功載入 `/mnt/userdata/isp_atto640_0.cfg`。從 `LIST system settings` 的 Gamma 項目可讀取 `curve`，包含使用中及已保存的設定。
 
-```text
-Gamma
-1. Gamma on/off
-0. Back
-```
+| 操作 | 作用 |
+|---|---|
+| 調整 Enable、滑桿或數值 | 透過 `IQT_ITEM_GAMMA_PARAM` 即時預覽，不寫檔。數值範圍為 0.10～3.00，間距 0.05 |
+| Read | 把已儲存值帶回控制項。Active 仍顯示當前預覽，Saved 顯示持久化設定 |
+| Write | 同時保存開關與曲線到 ISP CFG 的 `[GAMMA]`，可立即使用，無須重啟 |
+| Liveview Restart 或重新開機 | 從 ISP CFG 重新載入，捨棄未保存的預覽 |
 
-選擇 `Gamma on/off` 後必須明確輸入 `0: off` 或 `1: on`，並立即透過
-`IQT_ITEM_GAMMA_PARAM` 套用到目前 ISP。程式不會反向寫入 vendor IQ cfg；
-Liveview Restart 或重新開機後，Gamma enable 會再次以
-`/mnt/userdata/isp_atto640_0.cfg` 的內容為準。原本的 `gamma.bin`、mode 與
-auto selection 應用層覆蓋功能已移除。
+選定數值時，SoC 以 `round(1023 × (i/128)^(1/Gamma))` 產生 129 點手動表，RGB 共用一條曲線。僅修改 `[GAMMA]` 內的 `enable`、`mode`、`manual_lut` 和原檔已有的 `manual_separate_enable`。其他區段及註解保留，上一版備份於同一目錄的 `isp_atto640_0.cfg.bak`。`tiffany_thermal.cfg` 不儲存 Gamma。
+
+自動、RGB 分離與不能精確對應數值的 LUT 會顯示 **Custom**。只改開關再按 Write 可保留原曲線。選擇新數值後再次 Write 會以新產生的手動 LUT 取代原設定。上傳整份 ISP CFG 後，須先重啟 Liveview 才能繼續調整，防止舊資料覆蓋新檔案。
+
+UART 的 `VideoProc / ISP → Gamma on/off` 和舊指令 `SET gamma enable` 仍僅影響本次執行。詳見[指令與回覆](docs/application_command_api.md#isp-gamma-曲線)。
 
 ## Shutter GPIO
 
@@ -883,7 +899,7 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 - `Pipeline/Export/` 在影格有效時複製 RAW，由 `raw_transfer.c` 的背景執行緒送出並等待 PC 保存確認。
 - CDC 與 UVC 同時開啟。Liveview Restart 會讓 COM 重新列舉，須在 PC 重新連線。
 
-Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 34 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 BPR 壞點表重載，以及 TDC 操作指引、重載與讀溫。
+Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 35 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 BPR 壞點表重載，以及 TDC 操作指引、重載與讀溫。
 
 Toolkit **File Transfer** 支援原樣上傳 Application CFG 與 ISP CFG，目的地對應上表。韌體校驗完整檔案後替換並保留上一版 `.bak`。收到 Saved 後執行 Liveview Restart 套用。
 

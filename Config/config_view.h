@@ -6,7 +6,8 @@
 #include "../Enhancement/AGC/agc_histogram_p1_p99.h"
 #include "../Enhancement/AGC/agc_mode.h"
 #include "../Enhancement/AGC/agc_weighted.h"
-#include "../Enhancement/Noise/temporal_nr.h"
+#include "../Enhancement/Noise/Temporal_NR/temporal_nr.h"
+#include "../Enhancement/Noise/Spatial_NR/spatial_nr.h"
 
 typedef struct {
 	int initialized;
@@ -15,6 +16,7 @@ typedef struct {
 	int output_route;
 	int pseudo_color_mode;
 	int temporal_nr_strength;
+	int spatial_nr_strength;
 	unsigned int startup_skip_frames;
 	int sensor[ATTO_SENSOR_COUNT];
 	int nuc_correction;
@@ -41,7 +43,7 @@ typedef struct { const char *key, *label; size_t offset; int min, max; } HIST_CF
 enum { HIST_CFG_COUNT = 4 };
 extern const HIST_CFG_ITEM histogram_items[HIST_CFG_COUNT];
 extern const char *const output_names[];
-extern const char *const temporal_nr_names[];
+extern const char *const noise_level_names[];
 APP_CONFIG_VALUES cfg_snapshot(void);
 uint32_t *cfg_histogram_value(AGC_HISTOGRAM_P1_P99_PARAMS *p, unsigned int i);
 

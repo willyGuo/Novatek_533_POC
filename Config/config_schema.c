@@ -12,7 +12,7 @@
 
 const char *const output_names[] = {"UVC Only", "MIPI DSI Only", "UVC + MIPI DSI"};
 
-const char *const temporal_nr_names[] = {"Off", "Low", "Medium", "High"};
+const char *const noise_level_names[] = {"Off", "Low", "Medium", "High"};
 
 const HIST_CFG_ITEM histogram_items[] = {
     {"agc_histogram_p1_p99_temporal_previous_percent", "Temporal smoothing previous (%)", offsetof(AGC_HISTOGRAM_P1_P99_PARAMS, temporal_previous_percent), 0, 99},
@@ -201,6 +201,10 @@ int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char *value
 		if (cfg_parse_long(value, &int_value) || int_value < 0 || int_value > TEMPORAL_NR_HIGH)
 			return -1;
 		config->temporal_nr_strength = (int)int_value;
+	} else if (strcmp(key, "spatial_nr_strength") == 0) {
+		if (cfg_parse_long(value, &int_value) || int_value < SPATIAL_NR_OFF || int_value > SPATIAL_NR_HIGH)
+			return -1;
+		config->spatial_nr_strength = (int)int_value;
 	} else if (strcmp(key, "startup_skip_frames") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0 || int_value < 0) return -1;
 		config->startup_skip_frames = (unsigned int)int_value;

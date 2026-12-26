@@ -200,7 +200,7 @@ def main():
         subprocess.run([cc, "-std=c11", "-D__LINUX", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-I", str(ROOT), str(unit),
                         str(ROOT / "Control/Menu/menu_input.c"),
-                        str(ROOT / "Enhancement/Noise/temporal_nr.c"),
+                        str(ROOT / "Enhancement/Noise/Temporal_NR/temporal_nr.c"),
                         str(ROOT / "Enhancement/AGC/agc_histogram_p1_p99.c"),
                         "-pthread", "-lm", "-o", str(exe)], env=env, check=True)
         subprocess.run([str(exe)], env=env, check=True)

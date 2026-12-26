@@ -21,7 +21,7 @@ PREFIX = r'''
 #include "Enhancement/AGC/agc_mode.h"
 #include "Enhancement/AGC/agc_histogram_p1_p99.h"
 #include "Enhancement/AGC/agc_weighted.h"
-#include "Enhancement/Noise/temporal_nr.h"
+#include "Enhancement/Noise/Temporal_NR/temporal_nr.h"
 typedef struct {
     HD_COMMON_MEM_VB_BLK blk;
     UINTPTR pa, va;
@@ -688,7 +688,7 @@ typedef struct { UINT64 timestamp, count; HD_COMMON_MEM_VB_BLK blk; UINTPTR phy_
                         "-I", str(ROOT), str(unit),
                         str(ROOT / "Enhancement/AGC/agc_mode.c"),
                         str(ROOT / "Control/Menu/menu_input.c"),
-                        str(ROOT / "Enhancement/Noise/temporal_nr.c"),
+                        str(ROOT / "Enhancement/Noise/Temporal_NR/temporal_nr.c"),
                         str(ROOT / "Enhancement/AGC/agc_histogram_p1_p99.c"),
                         str(ROOT / "Enhancement/AGC/agc_weighted.c"),
                         str(ROOT / "Enhancement/AGC/agc_lut_worker.c"),

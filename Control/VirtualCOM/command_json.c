@@ -24,6 +24,7 @@
 #include <math.h>
 #include <stdarg.h>
 #include "command_json.h"
+#include "../../Enhancement/Gamma/gamma_control.h"
 
 int app_append(char *out,size_t capacity,size_t *used,const char *format,...)
 {
@@ -88,15 +89,59 @@ static int app_setting_json(char *out,size_t capacity,size_t *used,const VCOM_AP
         !strcmp(s->key,"bpr_correction") ? ",\"scope\":\"static\"" : "")) return -1;
     *first=0;return 0;
 }
+static void gamma_number(char *out, size_t size, int value)
+{
+    if (value) snprintf(out, size, "%d.%02d", value / 100, value % 100);
+    else snprintf(out, size, "null");
+}
+
+static int append_gamma_curve(char *out, size_t capacity, size_t *used, const GAMMA_STATUS *s)
+{
+    char active[16], saved[16];
+    gamma_number(active, sizeof(active), s->value);
+    gamma_number(saved, sizeof(saved), s->saved_value);
+    return app_append(out, capacity, used,
+        ",\"curve\":{\"enabled\":%d,\"value\":%s,\"saved_enabled\":%d,\"saved_value\":%s,"
+        "\"restart_required\":%s}", s->enabled, active, s->saved_enabled, saved,
+        s->restart_required ? "true" : "false");
+}
+
+const char *app_gamma_json(const VCOM_APP_COMMAND *cmd, char *out, size_t capacity)
+{
+    GAMMA_STATUS status;
+    int persist = cmd->kind == VCOM_APP_GAMMA_WRITE;
+    if (cmd->kind == VCOM_APP_GAMMA_VALUE) {
+        if (!gamma_curve_status(&status)) return "GAMMA_FAILED_OR_UNAVAILABLE";
+        if (status.restart_required) return "GAMMA_RESTART_REQUIRED";
+    } else {
+        const char *error = gamma_edit_curve(cmd->value, cmd->arguments[0], persist, &status);
+        if (error) return error;
+    }
+    size_t used = 0;
+    int preview = cmd->kind == VCOM_APP_GAMMA_PREVIEW;
+    char value[16];
+    gamma_number(value, sizeof(value), preview ? status.value : status.saved_value);
+    if (app_append(out,capacity,&used,
+                   "{\"ok\":true,\"module\":\"gamma\",\"parameter\":\"%s\",\"value\":%s,"
+                   "\"persistent\":%s",cmd->parameter,value,preview ? "false" : "true") ||
+        append_gamma_curve(out,capacity,&used,&status) ||
+        app_append(out,capacity,&used,"}")) return "GAMMA_RESPONSE_TOO_LARGE";
+    return NULL;
+}
+
 static int app_runtime_json(char *out,size_t capacity,size_t *used,const char *module,int *first)
 {
     char value[32];
     if (app_runtime_value(module,value,sizeof(value))) return -1;
     if (app_append(out,capacity,used,
         "%s{\"key\":\"%s\",\"module\":\"%s\",\"parameter\":\"%s\",\"group\":\"%s\","
-        "\"value\":\"%s\",\"min\":0,\"max\":1,\"step\":1,\"apply\":\"runtime_only\",\"persistent\":false}",
+        "\"value\":\"%s\",\"min\":0,\"max\":1,\"step\":1,\"apply\":\"runtime_only\",\"persistent\":false",
         *first ? "" : ",",module,module,!strcmp(module,"gamma") ? "enable" : "state",
         !strcmp(module,"gamma") ? "Display" : "Shutter",value)) return -1;
+    GAMMA_STATUS status;
+    if (!strcmp(module, "gamma") && gamma_curve_status(&status) &&
+        append_gamma_curve(out, capacity, used, &status)) return -1;
+    if (app_append(out, capacity, used, "}")) return -1;
     *first=0;return 0;
 }
 int app_list_settings(const char *module,char *out,size_t capacity)
@@ -114,6 +159,7 @@ int app_list_settings(const char *module,char *out,size_t capacity)
 static const char *const app_read_commands[] = {
     "GET system status", "GET liveview status", "GET nuc status", "GET tdc status", "GET ffc status", "GET raw status",
     "GET tdc diagnostic", "GET liveview tone_curve",
+    "GET gamma value", "SET gamma preview <value|keep> [enable]", "SET gamma value <value|keep> [enable]",
     "GET gamma enable", "SET gamma enable <value>", "GET shutter state", "SET shutter state <value>",
     "GET sensor temperature", "GET sensor vtemp", "GET lens temperature",
 };

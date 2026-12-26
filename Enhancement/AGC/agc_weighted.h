@@ -67,6 +67,7 @@ typedef struct {
     int borrowed;
     int input_q3; /* Corrected plane contains 1/8 DN, including FFC. */
     struct TEMPORAL_NR *nr; /* Optional, owned by the RAW producer. */
+    unsigned spatial_nr_strength; /* Independent of temporal history. */
 } AGC_ISP_PREVIEW;
 int agc_weighted_validate_params(const AGC_WEIGHTED_PARAMS *);
 void agc_weighted_get_params(AGC_WEIGHTED_PARAMS *);

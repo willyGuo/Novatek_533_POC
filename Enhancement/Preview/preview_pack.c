@@ -4,7 +4,8 @@
  */
 #include "../AGC/agc_frame.h"
 #include "preview_pack.h"
-#include "../Noise/temporal_nr_kernel.h"
+#include "../Noise/Temporal_NR/temporal_nr_kernel.h"
+#include "../Noise/Spatial_NR/spatial_nr_kernel.h"
 #if defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__aarch64__)
 #include <arm_neon.h>
 #define AGC_WEIGHTED_TONE_NEON 1
@@ -55,80 +56,170 @@ static int apply_lut(const uint16_t *input, size_t input_stride,
     return 0;
 }
 
-static inline __attribute__((always_inline)) int pack_pixels(const uint16_t *input,
-    size_t input_stride, uint16_t *output, uint32_t width, uint32_t height,
-    const AGC_WEIGHTED_TONE *tone, uint16_t *job_input, TEMPORAL_NR *nr, int input_q3)
+static inline uint16_t pack_tone_q4(uint16_t pixel, uint16_t offset, unsigned shift)
 {
-    if (!output || !tone || tone->input_offset_dn > 4095U || tone->input_gain_shift > 11U ||
-        !weighted_frame_layout_valid(input, input_stride, width, height) ||
-        (input == output && input_stride != width * sizeof(*output)))
-        return -1;
+    uint32_t dn = pixel > offset ? pixel - offset : 0;
+    uint32_t packed = dn << shift;
+    return (uint16_t)(packed > 65520U ? 65520U : packed);
+}
 
-    TEMPORAL_NR_FRAME filter = {0};
-    if (nr && temporal_nr_begin(nr, width, height, input_q3, &filter)) return -1;
+#ifdef AGC_WEIGHTED_TONE_NEON
+static inline uint16x8_t pack_tone_q4x8(uint16x8_t pixels, uint16_t offset, unsigned shift)
+{
+    pixels = vqsubq_u16(pixels, vdupq_n_u16(offset));
+    return vminq_u16(vqshlq_u16(pixels, vdupq_n_s16((int16_t)shift)), vdupq_n_u16(65520U));
+}
+#endif
+
+/* Without Spatial NR, scale on input. With Spatial NR, defer scaling and
+ * reuse the newly written temporal history, or stage Q4 in a rolling row. */
+static inline __attribute__((always_inline)) void pack_input_row(const uint16_t *row,
+    uint16_t *dst, uint32_t width, size_t index, uint16_t *stats, int input_q3,
+    const TEMPORAL_NR_FRAME *filter, const AGC_WEIGHTED_TONE *tone)
+{
+    const unsigned shift = tone ? tone->input_gain_shift : 0;
+    const uint16_t offset = tone ? tone->input_offset_dn << 4 : 0;
+    uint32_t x = 0;
+#ifdef AGC_WEIGHTED_TONE_NEON
+    for (; width - x >= 8U; x += 8U) {
+        uint16x8_t raw = vld1q_u16(row + x);
+        uint16x8_t pixels = input_q3 ?
+            vshlq_n_u16(vminq_u16(raw, vdupq_n_u16(4095U << 3)), 1) :
+            vshlq_n_u16(vminq_u16(raw, vdupq_n_u16(4095)), 4);
+        if (stats) vst1q_u16(stats + x, input_q3 ? vrshrq_n_u16(pixels, 4) : raw);
+        pixels = temporal_nr_apply_q4x8(filter, index + x, pixels);
+        if (tone) pixels = pack_tone_q4x8(pixels, offset, shift);
+        if (dst) vst1q_u16(dst + x, pixels);
+    }
+#endif
+    for (; x < width; ++x) {
+        uint16_t raw = row[x];
+        uint16_t pixel = input_q3 ?
+            (uint16_t)((raw > 32760U ? 32760U : raw) << 1) :
+            (uint16_t)((raw > 4095U ? 4095U : raw) << 4);
+        if (stats) stats[x] = input_q3 ? (uint16_t)((pixel + 8U) >> 4) : raw;
+        pixel = temporal_nr_apply_q4(filter, index + x, pixel);
+        if (tone) pixel = pack_tone_q4(pixel, offset, shift);
+        if (dst) dst[x] = pixel;
+    }
+}
+
+static inline void pack_spatial_nr_row(const uint16_t *above, const uint16_t *center,
+    const uint16_t *below, uint16_t *dst, uint32_t width, unsigned level,
+    const AGC_WEIGHTED_TONE *tone)
+{
     const unsigned shift = tone->input_gain_shift;
     const uint16_t offset = tone->input_offset_dn << 4;
-    const uint16_t packed_limit = 4095U << 4;
+    uint32_t x = 0;
 #ifdef AGC_WEIGHTED_TONE_NEON
-    const uint16x8_t offsets = vdupq_n_u16(offset);
-    const uint16x8_t packed_limits = vdupq_n_u16(packed_limit);
-    const int16x8_t shifts = vdupq_n_s16((int16_t)shift);
-#endif
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint16_t *row = (const uint16_t *)((const uint8_t *)input + y * input_stride);
-        size_t row_index = (size_t)y * width;
-        uint16_t *dst = output + row_index;
-        uint16_t *job_row = job_input ? job_input + row_index : NULL;
-        uint32_t x = 0;
-#ifdef AGC_WEIGHTED_TONE_NEON
-        for (; width - x >= 8U; x += 8U) {
-            uint16x8_t raw = vld1q_u16(row + x);
-            uint16x8_t pixels = input_q3 ?
-                vshlq_n_u16(vminq_u16(raw, vdupq_n_u16(4095U << 3)), 1) :
-                vshlq_n_u16(vminq_u16(raw, vdupq_n_u16(4095)), 4);
-            /* Statistics and exports stay independent of display NR. */
-            if (job_row) vst1q_u16(job_row + x, input_q3 ? vrshrq_n_u16(pixels, 4) : raw);
-            pixels = temporal_nr_apply_q4x8(&filter, row_index + x, pixels);
-            pixels = vqsubq_u16(pixels, offsets);
-            vst1q_u16(dst + x, vminq_u16(vqshlq_u16(pixels, shifts), packed_limits));
+    /* Keep the vertical results in registers for the horizontal pass.
+     * Replicate the edge lane only when there is no neighbouring pixel. */
+    if (width >= 8U) {
+        uint16x8_t cur = spatial_nr_column_q4x8(above, center, below, level);
+        uint16x8_t prev = vdupq_n_u16(vgetq_lane_u16(cur, 0));
+        for (; width - x >= 16U; x += 8U) {
+            uint16x8_t next = spatial_nr_column_q4x8(above + x + 8U, center + x + 8U,
+                below + x + 8U, level);
+            uint16x8_t q4 = spatial_nr_row_q4x8(prev, cur, next, level);
+            vst1q_u16(dst + x, pack_tone_q4x8(q4, offset, shift));
+            prev = cur;
+            cur = next;
         }
+        uint16_t edge = x + 8U == width ? vgetq_lane_u16(cur, 7) :
+            spatial_nr_column_q4(above[x + 8U], center[x + 8U], below[x + 8U], level);
+        uint16x8_t q4 = spatial_nr_row_q4x8(prev, cur, vdupq_n_u16(edge), level);
+        vst1q_u16(dst + x, pack_tone_q4x8(q4, offset, shift));
+        x += 8U;
+        if (x == width) return;
+    }
 #endif
-        for (; x < width; ++x) {
-            uint16_t raw = row[x];
-            uint16_t pixel = input_q3 ?
-                (uint16_t)((raw > 32760U ? 32760U : raw) << 1) :
-                (uint16_t)((raw > 4095U ? 4095U : raw) << 4);
-            if (job_row) job_row[x] = input_q3 ? (uint16_t)((pixel + 8U) >> 4) : raw;
-            pixel = temporal_nr_apply_q4(&filter, row_index + x, pixel);
-            uint32_t dn = pixel > offset ? pixel - offset : 0;
-            uint32_t packed = dn << shift;
-            dst[x] = (uint16_t)(packed > packed_limit ? packed_limit : packed);
+    uint16_t mid = spatial_nr_column_q4(above[x], center[x], below[x], level);
+    uint16_t left = x ? spatial_nr_column_q4(above[x - 1U], center[x - 1U], below[x - 1U], level) : mid;
+    for (; x < width; ++x) {
+        uint16_t right = x + 1U == width ? mid :
+            spatial_nr_column_q4(above[x + 1U], center[x + 1U], below[x + 1U], level);
+        dst[x] = pack_tone_q4(spatial_nr_row_q4(left, mid, right, level), offset, shift);
+        left = mid;
+        mid = right;
+    }
+}
+
+static void pack_spatial_nr(const uint16_t *input, size_t stride, uint32_t width, uint32_t height,
+    const AGC_WEIGHTED_TONE *tone, const AGC_ISP_PREVIEW *preview, uint16_t *stats,
+    const TEMPORAL_NR_FRAME *filter)
+{
+    uint16_t lines[3][SPATIAL_NR_MAX_WIDTH];
+    const uint16_t *above = NULL, *center = NULL;
+    const unsigned level = preview->spatial_nr_strength;
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint16_t *src = (const uint16_t *)((const uint8_t *)input + y * stride);
+        const size_t index = (size_t)y * width;
+        uint16_t *scratch = filter->history ? NULL : lines[y % 3U];
+        pack_input_row(src, scratch, width, index, stats ? stats + index : NULL,
+            preview->input_q3, filter, NULL);
+        const uint16_t *below = scratch ? scratch : filter->history + index;
+        /* Emit y-1 once its lower neighbour is available. Replicate top/bottom. */
+        if (y)
+            pack_spatial_nr_row(above, center, below, preview->pixels + (index - width), width, level, tone);
+        above = y ? center : below;
+        center = below;
+    }
+    pack_spatial_nr_row(above, center, center, preview->pixels + (size_t)(height - 1U) * width,
+        width, level, tone);
+}
+
+/* Specialize both entry points so frames without an AGC job need no
+ * statistics checks in the pixel loop when Spatial NR is off. */
+static inline __attribute__((always_inline)) int pack_pixels(const uint16_t *input,
+    size_t stride, uint32_t width, uint32_t height, const AGC_WEIGHTED_TONE *tone,
+    AGC_ISP_PREVIEW *preview, uint16_t *statistics)
+{
+    static const AGC_WEIGHTED_TONE identity = {0};
+    if (!preview) return -1;
+    preview->ready = 0;
+    if (!tone) tone = &identity;
+    if (!preview->pixels || tone->input_offset_dn > 4095U || tone->input_gain_shift > 11U ||
+        !weighted_frame_layout_valid(input, stride, width, height) ||
+        (input == preview->pixels && stride != width * sizeof(*input)) ||
+        preview->spatial_nr_strength > SPATIAL_NR_HIGH ||
+        (preview->spatial_nr_strength && width > SPATIAL_NR_MAX_WIDTH))
+        return -1;
+
+    TEMPORAL_NR_FRAME filter;
+    const int input_q3 = preview->input_q3;
+    uint16_t *output = preview->pixels;
+    if (temporal_nr_begin(preview->nr, width, height, input_q3, &filter)) return -1;
+    if (preview->spatial_nr_strength) {
+        pack_spatial_nr(input, stride, width, height, tone, preview, statistics, &filter);
+    } else {
+        for (uint32_t y = 0; y < height; ++y) {
+            const uint16_t *src = (const uint16_t *)((const uint8_t *)input + y * stride);
+            const size_t index = (size_t)y * width;
+            pack_input_row(src, output + index, width, index,
+                statistics ? statistics + index : NULL, input_q3, &filter, tone);
         }
     }
+    preview->ready = 1;
     return 0;
 }
 
-int agc_weighted_prepare_tone_u12(const uint16_t *input, size_t input_stride,
-    uint16_t *output, uint32_t width, uint32_t height, const AGC_WEIGHTED_TONE *tone)
+int preview_pack_with_stats(const uint16_t *input, size_t stride, uint32_t width,
+    uint32_t height, const AGC_WEIGHTED_TONE *tone, AGC_ISP_PREVIEW *preview,
+    uint16_t *statistics)
 {
-    return pack_pixels(input, input_stride, output, width, height, tone, NULL, NULL, 0);
+    return pack_pixels(input, stride, width, height, tone, preview, statistics);
 }
 
 int agc_pack_preview(const uint16_t *input, size_t stride, uint32_t width, uint32_t height,
     const AGC_WEIGHTED_TONE *tone, AGC_ISP_PREVIEW *preview)
 {
-    static const AGC_WEIGHTED_TONE identity = {0};
-    if (!preview) return -1;
-    int status = pack_pixels(input, stride, preview->pixels, width, height,
-        tone ? tone : &identity, NULL, preview->nr, preview->input_q3);
-    preview->ready = status == 0;
-    return status;
+    return pack_pixels(input, stride, width, height, tone, preview, NULL);
 }
 
-/* Copy the unfiltered statistics plane in the same traversal as Q4 preview packing. */
-int preview_pack_with_stats(const uint16_t *input, size_t stride, uint16_t *output,
-    uint32_t width, uint32_t height, const AGC_WEIGHTED_TONE *tone,
-    uint16_t *statistics, TEMPORAL_NR *nr, int input_q3)
+int agc_weighted_prepare_tone_u12(const uint16_t *input, size_t input_stride,
+    uint16_t *output, uint32_t width, uint32_t height, const AGC_WEIGHTED_TONE *tone)
 {
-    return pack_pixels(input, stride, output, width, height, tone, statistics, nr, input_q3);
+    AGC_ISP_PREVIEW preview = {.pixels = output};
+    if (!tone) return -1;
+    return agc_pack_preview(input, input_stride, width, height, tone, &preview);
 }

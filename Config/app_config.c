@@ -60,6 +60,9 @@ static FILE *cfg_open_read(const char *path)
 	return fp;
 }
 
+/* Read existing profiles without exposing a second setting in the API. */
+static const char legacy_spatial_nr_key[] = "mesh_filter_strength";
+
 static int cfg_read_pair(FILE *fp, char *line, int size, char **key, char **value)
 {
 	while (fgets(line, size, fp)) {
@@ -105,6 +108,7 @@ static int app_config_load_impl(void)
 	int shared_tdc_enable = 0;
 	int sensor_enable_loaded = 0;
 	int lens_enable_loaded = 0;
+	int spatial_nr_loaded = 0;
 
 	cfg_initialize_from_runtime();
 	cfg_reset_sensor_overrides(&g_app_config);
@@ -131,6 +135,7 @@ static int app_config_load_impl(void)
 		g_app_config.tdc_sensor_enable = 0;
 		g_app_config.tdc_lens_enable = 0;
 		cfg_profile_defaults(&g_app_config);
+		g_app_config.spatial_nr_strength = SPATIAL_NR_DEFAULT;
 		if (app_config_save() != 0) {
 			return -1;
 		}
@@ -140,13 +145,18 @@ static int app_config_load_impl(void)
 	while (cfg_read_pair(fp, line, sizeof(line), &key, &value)) {
 		int store_ret;
 
-		if (!strcmp(key, "tdc_reference_temperature_c")) {
+		if (!strcmp(key, legacy_spatial_nr_key)) {
+			if (spatial_nr_loaded) continue;
+			store_ret = cfg_store_pair(&loaded_config, "spatial_nr_strength", value);
+		} else if (!strcmp(key, "tdc_reference_temperature_c")) {
 			store_ret = cfg_parse_tdc_reference_temperature(value, &shared_tdc_reference);
 		} else if (!strcmp(key, "tdc_correction")) {
 			store_ret = cfg_parse_tdc_enable(value, &shared_tdc_enable);
 		} else {
 			store_ret = cfg_store_pair(&loaded_config, key, value);
 			if (store_ret == 0) {
+				if (!strcmp(key, "spatial_nr_strength"))
+					spatial_nr_loaded = 1;
 				if (!strcmp(key, "tdc_sensor_reference_temperature_c"))
 					sensor_reference_loaded = 1;
 				if (!strcmp(key, "tdc_lens_reference_temperature_c"))
@@ -236,6 +246,8 @@ static int app_config_get_int_impl(const char *key, int *value)
 		*value = g_app_config.pseudo_color_mode;
 	} else if (strcmp(key, "temporal_nr_strength") == 0) {
 		*value = g_app_config.temporal_nr_strength;
+	} else if (strcmp(key, "spatial_nr_strength") == 0) {
+		*value = g_app_config.spatial_nr_strength;
 	} else if (strcmp(key, "startup_skip_frames") == 0) {
 		*value = (int)g_app_config.startup_skip_frames;
 	} else if (strcmp(key, "nuc_correction") == 0) {
@@ -309,6 +321,7 @@ static int app_config_save_impl(void)
 	fprintf(fp, "output_route=%d\n", g_app_config.output_route);
 	fprintf(fp, "pseudo_color_mode=%d\n", g_app_config.pseudo_color_mode);
 	fprintf(fp, "temporal_nr_strength=%d\n", g_app_config.temporal_nr_strength);
+	fprintf(fp, "spatial_nr_strength=%d\n", g_app_config.spatial_nr_strength);
 
 	fprintf(fp, "startup_skip_frames=%u\n",
 		g_app_config.startup_skip_frames);
@@ -514,13 +527,14 @@ static int cfg_validate_upload(const char *path)
 	cfg_reset_sensor_overrides(&candidate);
 
 	while (cfg_read_pair(fp, line, sizeof(line), &key, &value)) {
+		if (!strcmp(key, legacy_spatial_nr_key)) key = "spatial_nr_strength";
 		if (!strncmp(key, "sensor_", 7) && cfg_store_pair(&candidate, key, value) < 0) {
 			printf("reject uploaded CFG: invalid %s=%s\n", key, value);
 			fclose(fp);
 			return APP_CONFIG_INVALID_SENSOR;
 		}
 		if ((!strcmp(key, "runtime_bpr_enable") || !strcmp(key, "temporal_nr_strength") ||
-		     !strcmp(key, "output_route") ||
+		     !strcmp(key, "spatial_nr_strength") || !strcmp(key, "output_route") ||
 		     !strncmp(key, "agc_weighted_adaptive_gain_", sizeof("agc_weighted_adaptive_gain_") - 1)) &&
 		    cfg_store_pair(&candidate, key, value) < 0) {
 			fclose(fp);

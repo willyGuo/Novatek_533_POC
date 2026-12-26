@@ -115,6 +115,22 @@ static void load_profile(const char *profile) {
     assert(fp && fputs(profile,fp) != EOF && fclose(fp)==0);
     assert(app_config_load()==0);
 }
+static void check_spatial_nr_migration(void) {
+    load_profile("mesh_filter_strength=2\n");
+    assert(app_config_spatial_nr_strength()==2 && !app_config_save());
+    FILE *migrated=fopen(APP_CONFIG_PATH,"r"); assert(migrated);
+    char row[512]; int found=0;
+    while (fgets(row,sizeof(row),migrated)) {
+        assert(!strstr(row,"mesh_filter_strength="));
+        if (!strcmp(row,"spatial_nr_strength=2\n")) ++found;
+    }
+    assert(!fclose(migrated) && found==1);
+    assert(!app_config_load() && app_config_spatial_nr_strength()==2);
+    load_profile("spatial_nr_strength=0\nmesh_filter_strength=3\n");
+    assert(app_config_spatial_nr_strength()==0);
+    load_profile("mesh_filter_strength=0\nspatial_nr_strength=3\n");
+    assert(app_config_spatial_nr_strength()==3);
+}
 int main(void) {
     int value;
     cfg_initialize_from_runtime();
@@ -124,6 +140,8 @@ int main(void) {
     assert(app_config_startup_sensor(ATTO_GSK)==-1);
     assert(g_app_config.histogram_p1_p99.temporal_previous_percent==90);
     assert(app_config_temporal_nr_strength()==3);
+    assert(app_config_spatial_nr_strength()==1);
+    assert(!app_config_get_int("spatial_nr_strength",&value) && value==1);
     assert(!app_config_get_int("output_route",&value) && value==0);
     for (int mode=0;mode<=2;++mode) {
         char text[2]={(char)('0'+mode),0}, saved[12];
@@ -157,8 +175,24 @@ int main(void) {
     assert(app_config_set_remote("temporal_nr_strength","1.5")<0);
     assert(app_config_set_remote("temporal_nr_threshold_low","1")<0);
     assert(app_config_temporal_nr_strength()==3);
+    assert(app_config_spatial_nr_strength()==0); /* Missing from the legacy profile. */
+    check_spatial_nr_migration();
+    for (unsigned level=0;level<4;++level) {
+        char text[2]={(char)('0'+level),0}, saved[12];
+        assert(!app_config_set_remote("spatial_nr_strength",text));
+        assert(app_config_spatial_nr_strength()==level);
+        assert(!app_config_load() && app_config_spatial_nr_strength()==level);
+        assert(!app_config_get_text("spatial_nr_strength",saved,sizeof(saved)) && !strcmp(saved,text));
+        assert(app_config_temporal_nr_strength()==3);
+    }
+    for (const char **bad=(const char*[]){"-1","4","1.5","161","2junk",NULL}; *bad; ++bad)
+        assert(app_config_set_remote("spatial_nr_strength",*bad)<0 && app_config_spatial_nr_strength()==3);
+    fail_rename=1;
+    assert(app_config_set_remote("spatial_nr_strength","0")<0 && app_config_spatial_nr_strength()==3);
+    assert(!app_config_load() && app_config_spatial_nr_strength()==3);
+    assert(!app_config_set_remote("temporal_nr_strength","0") && app_config_spatial_nr_strength()==3);
     load_profile("temporal_nr_strength=0\n");
-    assert(app_config_temporal_nr_strength()==0);
+    assert(app_config_temporal_nr_strength()==0 && app_config_spatial_nr_strength()==0);
     assert(bpr_runtime_is_enabled());
     load_profile("bpr_correction=1\nruntime_bpr_enable=0\n");
     assert(app_config_temporal_nr_strength()==3); /* Legacy profile. */
@@ -326,7 +360,8 @@ int main(void) {
     assert(app_config_liveview_menu_run()==0 && g_app_config.fps==60 && host_fps==30);
     assert(!app_config_liveview_menu_run() && app_config_temporal_nr_strength()==2);
     assert(!app_config_liveview_menu_run() && route==2 && g_app_config.output_route==2);
-    assert(!app_config_load() && app_config_temporal_nr_strength()==2);
+    assert(!app_config_liveview_menu_run() && app_config_spatial_nr_strength()==3);
+    assert(!app_config_load() && app_config_temporal_nr_strength()==2 && app_config_spatial_nr_strength()==3);
     assert(app_config_load()==0 && host_fps==60);
     assert(app_config_set_remote("fps","45")<0 && g_app_config.fps==60 && host_fps==60);
     load_profile("fps=45\n");
@@ -406,13 +441,13 @@ int main(void) {
     assert(app_config_load()==0);
     assert(!memcmp(&old_histogram,&g_app_config.histogram_p1_p99,sizeof(old_histogram)));
     char value_text[48];
-    assert(app_config_setting_count()==34);
+    assert(app_config_setting_count()==35);
     const APP_CONFIG_SETTING *fps_setting=NULL;
     unsigned required_settings=0;
     for (size_t i=0; i<app_config_setting_count(); ++i) {
         const APP_CONFIG_SETTING *setting=app_config_setting(i);
         assert(strcmp(setting->key,"sensor_fps"));
-        if (!strcmp(setting->key,"temporal_nr_strength")) {
+        if (!strcmp(setting->key,"temporal_nr_strength") || !strcmp(setting->key,"spatial_nr_strength")) {
             assert(!strcmp(setting->group,"Display") && !strcmp(setting->apply,"frame"));
             assert(setting->minimum==0 && setting->maximum==3 && setting->step==1);
         }
@@ -558,6 +593,12 @@ int main(void) {
     FILE *bad_nr=fopen(staged,"wb");assert(bad_nr);
     assert(fputs("temporal_nr_strength=90\n",bad_nr)!=EOF);
     assert(!fclose(bad_nr) && app_config_install_file(staged)<0 && !g_app_config_uploaded);
+    for (const char **invalid=(const char*[]){"spatial_nr_strength=4\n","mesh_filter_strength=4\n",NULL};
+         *invalid; ++invalid) {
+        FILE *bad_spatial_nr=fopen(staged,"wb");assert(bad_spatial_nr);
+        assert(fputs(*invalid,bad_spatial_nr)!=EOF);
+        assert(!fclose(bad_spatial_nr) && app_config_install_file(staged)<0 && !g_app_config_uploaded);
+    }
     FILE *bad_runtime=fopen(staged,"wb");assert(bad_runtime);
     assert(fputs("runtime_bpr_enable=2\n",bad_runtime)!=EOF);
     assert(!fclose(bad_runtime) && app_config_install_file(staged)<0 && !g_app_config_uploaded);
@@ -627,7 +668,7 @@ int main(void) {
     assert(!cfg_snapshot().agc_weighted_enable && !cfg_snapshot().agc_histogram_p1_p99_enable);
     puts("PASS: application CFG migrates once, remote SET replaces values, and restart prefers new path");
     puts("PASS: whole-file CFG upload, byte-exact backup, protection until restart and normal CFG loading");
-    puts("PASS: 34 persistent Virtual COM settings, retired keys ignored on load and omitted on save");
+    puts("PASS: 35 persistent Virtual COM settings, retired keys ignored on load and omitted on save");
     puts("PASS: legacy sensor_fps loads safely, is omitted on save and is unavailable for GET or SET");
     puts("PASS: startup FFC deferred, interval/wait/FFC immediate and Histogram cross-field bounds");
     puts("PASS: previous RAW filter keys ignored, Histogram smoothing preserved across save and reload");
@@ -663,7 +704,7 @@ def main():
                         str(ROOT / "Config/config_defaults.c"),
                         str(ROOT / "Control/Menu/menu_input.c"),
                         str(ROOT / "Control/API/application_command.c"),
-                        str(ROOT / "Enhancement/Noise/temporal_nr.c"),
+                        str(ROOT / "Enhancement/Noise/Temporal_NR/temporal_nr.c"),
                         str(ROOT / "Enhancement/AGC/agc_histogram_p1_p99.c"),
                         str(ROOT / "Enhancement/AGC/agc_weighted.c"),
                         str(ROOT / "Enhancement/AGC/agc_lut_worker.c"),
@@ -674,7 +715,7 @@ def main():
                        env=env, check=True)
         # Reject 61 and 45 before selecting 60.
         sensor_input = b"w\n0123\n2\ns\nA0\n3\nw\n0273\n4\ns\n3\ns\n6\nr\nq\n"
-        subprocess.run([str(exe)], input=sensor_input + b"1\n61\n0\n1\n45\n0\n1\n60\n0\n3\n2\n0\n4\n2\n0\n1\n0\n2\n0\n0\n6\n0\n7\n1.5\n8\n4.8\n9\n1\n10\n150\n0\n", env=env, check=True)
+        subprocess.run([str(exe)], input=sensor_input + b"1\n61\n0\n1\n45\n0\n1\n60\n0\n3\n2\n0\n4\n2\n0\n5\n3\n0\n1\n0\n2\n0\n0\n6\n0\n7\n1.5\n8\n4.8\n9\n1\n10\n150\n0\n", env=env, check=True)
 
 
 if __name__ == "__main__":

@@ -31,6 +31,7 @@
 #include <math.h>
 #include <stdarg.h>
 #include "command_json.h"
+#include "../../Enhancement/Gamma/gamma_control.h"
 
 #define QUEUE_SIZE 8U
 #define NUC_IDLE_TIMEOUT_SEC 900
@@ -309,6 +310,8 @@ static void execute_file(uint32_t id,char *arguments)
         liveview_control_lock();
         error = download ? file_download_end(token, virtual_com_session()) :
             cfg_upload_end(token, virtual_com_session(), activate_nuc);
+        if (!download && !error && info.kind && !strcmp(info.kind, "isp_cfg"))
+            gamma_config_uploaded();
         if (!download && !error && (activate_nuc || shading)) {
             apply = activate_nuc || ffc_shading_is_ready() ? "loaded" :
                 liveview_is_running() ? "reload_failed" : "next_liveview";
@@ -660,7 +663,7 @@ static void execute(char *line)
     if (cmd.kind==VCOM_APP_EXECUTE) { execute_operation(id,&cmd);return; }
     int readonly=cmd.kind==VCOM_APP_CFG_GET || cmd.kind==VCOM_APP_STATUS ||
         cmd.kind==VCOM_APP_TONE_CURVE || cmd.kind==VCOM_APP_TDC_DIAGNOSTIC || cmd.kind==VCOM_APP_GAMMA_GET ||
-        cmd.kind==VCOM_APP_SHUTTER_GET || cmd.kind==VCOM_APP_SENSOR_GET ||
+        cmd.kind==VCOM_APP_GAMMA_VALUE || cmd.kind==VCOM_APP_SHUTTER_GET || cmd.kind==VCOM_APP_SENSOR_GET ||
         cmd.kind==VCOM_APP_LIST_MODULES || cmd.kind==VCOM_APP_LIST_COMMANDS || cmd.kind==VCOM_APP_LIST_SETTINGS;
     if (!readonly && nuc_epoch) { error_response(id,"NUC_BUSY");return; }
     if (!readonly && cfg_upload_active()) { error_response(id,cfg_upload_info()->downloading ? "FILE_DOWNLOAD_BUSY" : "CFG_UPLOAD_BUSY");return; }
@@ -673,6 +676,13 @@ static void execute(char *line)
         if (app_config_get_text(d->key,value,sizeof(value))) { error_response(id,"UNKNOWN_SETTING");return; }
         snprintf(json,sizeof(json),"{\"ok\":true,\"key\":\"%s\",\"module\":\"%s\",\"parameter\":\"%s\",\"value\":\"%s\",\"apply\":\"%s\",\"persistent\":true}",
             d->key,cmd.module,cmd.parameter,value,d->apply);break;
+    }
+    case VCOM_APP_GAMMA_VALUE:
+    case VCOM_APP_GAMMA_PREVIEW:
+    case VCOM_APP_GAMMA_WRITE: {
+        const char *error = app_gamma_json(&cmd, json, sizeof(json));
+        if (error) { error_response(id, error); return; }
+        break;
     }
     case VCOM_APP_GAMMA_SET:
         if ((strcmp(cmd.value,"0") && strcmp(cmd.value,"1")) || liveview_remote_gamma(!strcmp(cmd.value,"1"))) { error_response(id,"GAMMA_FAILED_OR_UNAVAILABLE");return; }

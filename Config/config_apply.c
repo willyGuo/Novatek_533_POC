@@ -10,18 +10,25 @@
 #include <string.h>
 
 
-/* Publish a single preset after a successful save. The RAW producer never
- * takes the CFG lock or observes a half-updated enable/strength pair. */
+/* Each filter has one saved level, including Off. The RAW thread reads
+ * the levels without taking the CFG lock. */
 static unsigned temporal_nr_strength = TEMPORAL_NR_DEFAULT;
+static unsigned spatial_nr_strength = SPATIAL_NR_DEFAULT;
 
 unsigned app_config_temporal_nr_strength(void)
 {
 	return __atomic_load_n(&temporal_nr_strength, __ATOMIC_RELAXED);
 }
 
-static void cfg_apply_temporal_nr(const APP_CONFIG_VALUES *config)
+unsigned app_config_spatial_nr_strength(void)
+{
+	return __atomic_load_n(&spatial_nr_strength, __ATOMIC_RELAXED);
+}
+
+static void cfg_apply_noise(const APP_CONFIG_VALUES *config)
 {
 	__atomic_store_n(&temporal_nr_strength, (unsigned)config->temporal_nr_strength, __ATOMIC_RELAXED);
+	__atomic_store_n(&spatial_nr_strength, (unsigned)config->spatial_nr_strength, __ATOMIC_RELAXED);
 }
 
 static void cfg_apply_tdc_parameters(const APP_CONFIG_VALUES *config)
@@ -44,7 +51,7 @@ int cfg_apply_runtime(const APP_CONFIG_VALUES *config)
 		apply_result = -1;
 	}
 	liveview_set_mirror(config->liveview_mirror);
-	cfg_apply_temporal_nr(config);
+	cfg_apply_noise(config);
 	if (pseudo_set_mode(config->pseudo_color_mode) != 0) apply_result = -1;
 	liveview_set_startup_skip_frames(config->startup_skip_frames);
 
@@ -204,10 +211,11 @@ int app_config_update_text_impl(const char *key, const char *value_text)
     } else if (strncmp(key, "agc_weighted_", 13) == 0) {
         if (agc_weighted_set_params(&g_app_config.weighted)) return -1;
         printf("Weighted parameters saved; apply on next Weighted frame\n");
-    } else if (!strcmp(key, "temporal_nr_strength")) {
-        cfg_apply_temporal_nr(&g_app_config);
-        printf("Temporal NR saved as %s. Applies on the next frame.\n",
-               temporal_nr_names[g_app_config.temporal_nr_strength]);
+    } else if (!strcmp(key, "temporal_nr_strength") || !strcmp(key, "spatial_nr_strength")) {
+        const int spatial = !strcmp(key, "spatial_nr_strength");
+        cfg_apply_noise(&g_app_config);
+        printf("%s saved as %s. Applies on the next frame.\n", spatial ? "Spatial NR" : "Temporal_NR",
+               noise_level_names[spatial ? g_app_config.spatial_nr_strength : g_app_config.temporal_nr_strength]);
     } else if (strcmp(key, "pseudo_color_mode") == 0) {
         ret = pseudo_request_mode(g_app_config.pseudo_color_mode);
         if (ret != 0) return ret;

@@ -518,7 +518,7 @@ static void test_temporal_presets(void)
     preview.input_q3=0;
     assert(!agc_pack_preview(raw[0],sizeof(raw[0]),W,H,NULL,&preview) && out[3]==16016);
     temporal_nr_destroy(nr);
-    puts("PASS: temporal Off/Low/Medium/High, Q3/RAW12, AGC Off, reseeding and motion thresholds");
+    puts("PASS: Temporal_NR Off/Low/Medium/High, Q3/RAW12, AGC Off, reseeding and motion thresholds");
 }
 
 static void test_display_nr(void)
@@ -539,7 +539,8 @@ static void test_display_nr(void)
             input[i/W][i%W] = i == 0 ? UINT16_MAX : i == 1 ? 0 :
                 2000 + (frame*(i%9+1) + i)%13;
         memcpy(original, input, sizeof(input));
-        assert(!preview_pack_with_stats(input[0], sizeof(input[0]), out, W, H, &tone, job, nr, 0));
+        AGC_ISP_PREVIEW preview = {.pixels=out, .nr=nr};
+        assert(!preview_pack_with_stats(input[0], sizeof(input[0]), W, H, &tone, &preview, job));
         assert(!memcmp(input, original, sizeof(input)) && out[W*H] == 0xdead);
         for (unsigned i = 0; i < W*H; ++i) {
             int raw = input[i/W][i%W];
@@ -639,7 +640,7 @@ int main(void)
         subprocess.run([compiler, "-std=gnu11", "-D__LINUX", "-O2", "-pthread",
                         "-Wall", "-Wextra", "-Werror", str(unit),
                         str(ROOT / "Control/Menu/menu_input.c"),
-                        str(ROOT / "Enhancement/Noise/temporal_nr.c"),
+                        str(ROOT / "Enhancement/Noise/Temporal_NR/temporal_nr.c"),
                         str(ROOT / "Enhancement/AGC/agc_histogram_p1_p99.c"),
                         str(ROOT / "Enhancement/AGC/agc_mode.c"), "-lm", "-o", str(executable)],
                        env=env, check=True)

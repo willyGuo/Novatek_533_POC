@@ -120,6 +120,20 @@ void vcom_app_parse(char *body,VCOM_APP_COMMAND *out)
         return;
     }
     int writing=!strcmp(words[0],"SET");
+    if (!strcmp(out->module,"gamma")) {
+        int curve = !strcmp(out->parameter,"value");
+        if (!writing && curve && count == 3U) {
+            out->kind = VCOM_APP_GAMMA_VALUE;
+            return;
+        }
+        if (writing && (curve || !strcmp(out->parameter,"preview"))) {
+            if (count != 4U && count != 5U) return;
+            out->kind = curve ? VCOM_APP_GAMMA_WRITE : VCOM_APP_GAMMA_PREVIEW;
+            out->value = words[3];
+            out->arguments[0] = count == 5U ? words[4] : NULL;
+            return;
+        }
+    }
     if (count!=(writing ? 4U : 3U)) return;
     if (writing) out->value=words[3];
     for (size_t i=0;i<vcom_app_setting_count;++i) {

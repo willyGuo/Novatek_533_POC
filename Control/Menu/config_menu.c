@@ -35,8 +35,10 @@ static int app_config_show_file(void)
 	printf("4. %-31s = %d (%s)\n", "pseudo_color_mode",
 	       view.pseudo_color_mode, pseudo_mode_name(view.pseudo_color_mode));
 	printf("5. %-31s = %d (%s)\n", "temporal_nr_strength",
-	       view.temporal_nr_strength, temporal_nr_names[view.temporal_nr_strength]);
+	       view.temporal_nr_strength, noise_level_names[view.temporal_nr_strength]);
 	printf("6. %-31s = %d (%s)\n", "output_route", view.output_route, output_names[view.output_route]);
+	printf("7. %-31s = %d (%s)\n", "spatial_nr_strength",
+	       view.spatial_nr_strength, noise_level_names[view.spatial_nr_strength]);
 	printf("\n[BPR]\n");
 	printf("1. %-31s = %d (%s)\n", "bpr_correction",
 	       view.bpr_correction,
@@ -175,10 +177,11 @@ static int app_config_liveview_menu_run(void)
 		printf("Liveview setting\n");
 		printf("1. Output FPS (30 or 60)\n");
 		printf("2. Startup skip frames\n");
-		printf("3. Temporal NR (%s)\n", temporal_nr_names[view.temporal_nr_strength]);
+		printf("3. Temporal_NR (%s)\n", noise_level_names[view.temporal_nr_strength]);
 		printf("4. Video output (CFG: %s, active: %s)\n",
 		       output_names[view.output_route], liveview_is_running() ?
 		       output_names[liveview_get_output_route()] : "stopped");
+		printf("5. Spatial NR (%s)\n", noise_level_names[view.spatial_nr_strength]);
 		printf("0. Back\n");
 		printf("----------------------------------------\n");
 		printf("runtime: fps=%u, startup skip=%u\n",
@@ -200,12 +203,16 @@ static int app_config_liveview_menu_run(void)
 				0, INT_MAX, "");
 			break;
 		case 3:
-			ret = app_config_prompt_int("Temporal NR [0 Off, 1 Low, 2 Medium, 3 High]",
+			ret = app_config_prompt_int("Temporal_NR [0 Off, 1 Low, 2 Medium, 3 High]",
 				"temporal_nr_strength", view.temporal_nr_strength, 0, TEMPORAL_NR_HIGH, "");
 			break;
 		case 4:
 			ret = app_config_prompt_int("Video output [0 UVC Only, 1 MIPI DSI Only, 2 UVC + MIPI DSI]",
 				"output_route", view.output_route, LIVEVIEW_OUTPUT_UVC, LIVEVIEW_OUTPUT_BOTH, "");
+			break;
+		case 5:
+			ret = app_config_prompt_int("Spatial NR [0 Off, 1 Low, 2 Medium, 3 High]",
+				"spatial_nr_strength", view.spatial_nr_strength, SPATIAL_NR_OFF, SPATIAL_NR_HIGH, "");
 			break;
 		case 0:
 		case -1:

@@ -26,7 +26,7 @@
 #include "../Enhancement/AGC/agc_histogram_p1_p99.h"
 #include "../Enhancement/AGC/agc_mode.h"
 #include "../Enhancement/AGC/agc_weighted.h"
-#include "../Enhancement/Noise/temporal_nr.h"
+#include "../Enhancement/Noise/Temporal_NR/temporal_nr.h"
 
 #include "Output/UVC/uvc_output.h"
 
@@ -195,6 +195,7 @@ typedef struct _VIDEO_LIVEVIEW {
     unsigned raw_history_generation, raw_correction_tag, raw_ffc_generation, raw_nuc_generation, raw_tdc_generation;
 	AGC_WEIGHTED_WORKER *agc_weighted_worker;
 	TEMPORAL_NR *temporal_nr;
+	unsigned spatial_nr_strength; /* Latched by the RAW worker for this frame. */
 	int corrected_q3; /* Current RAW worker frame, not the requested NUC switch. */
 	UINT64 weighted_tone_revision;
 	AGC_WEIGHTED_TONE weighted_tone;

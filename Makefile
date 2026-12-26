@@ -83,7 +83,8 @@ SRC += \
 	Enhancement/AGC/agc_tone_fit.c \
 	Enhancement/AGC/agc_weighted.c \
 	Enhancement/Gamma/gamma.c \
-	Enhancement/Noise/temporal_nr.c \
+	Enhancement/Gamma/gamma_profile.c \
+	Enhancement/Noise/Temporal_NR/temporal_nr.c \
 	Enhancement/Preview/preview_pack.c \
 	ISP/Pseudo/pseudo.c \
 	ISP/VPE/vpe_mirror.c \

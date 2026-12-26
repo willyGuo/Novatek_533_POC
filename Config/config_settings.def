@@ -34,3 +34,4 @@ CFG_SETTING(12, weighted_mapping, adaptive_gain_enable, agc_weighted_adaptive_ga
 CFG_SETTING(13, weighted_mapping, adaptive_gain_min, agc_weighted_adaptive_gain_min, "Weighted", "frame", 0, 255, 0.1)
 CFG_SETTING(14, weighted_mapping, adaptive_gain_max, agc_weighted_adaptive_gain_max, "Weighted", "frame", 0, 255, 0.1)
 CFG_SETTING(15, weighted_mapping, adaptive_gain_target_span, agc_weighted_adaptive_gain_target_span, "Weighted", "frame", 1, 255, 1)
+CFG_SETTING(34, liveview, spatial_nr_strength, spatial_nr_strength, "Display", "frame", SPATIAL_NR_OFF, SPATIAL_NR_HIGH, 1)

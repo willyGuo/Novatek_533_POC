@@ -27,6 +27,7 @@ void cfg_initialize_from_runtime(void)
 	g_app_config.liveview_mirror = liveview_get_mirror();
 	g_app_config.pseudo_color_mode = pseudo_get_mode();
 	g_app_config.temporal_nr_strength = (int)app_config_temporal_nr_strength();
+	g_app_config.spatial_nr_strength = (int)app_config_spatial_nr_strength();
 	g_app_config.startup_skip_frames =
 		liveview_get_startup_skip_frames();
 	g_app_config.nuc_correction = nuc_is_enabled();
@@ -54,6 +55,7 @@ void cfg_initialize_from_runtime(void)
 void cfg_profile_defaults(APP_CONFIG_VALUES *config)
 {
     config->temporal_nr_strength = TEMPORAL_NR_DEFAULT;
+    config->spatial_nr_strength = SPATIAL_NR_OFF;
     config->output_route = LIVEVIEW_OUTPUT_UVC;
     config->runtime_bpr_enable = 1;
 }

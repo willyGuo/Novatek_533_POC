@@ -90,6 +90,7 @@ int liveview_prepare_agc_lut(
 		.pixels = (uint16_t *)slot->va,
 		.input_q3 = stream->corrected_q3,
 		.nr = stream->temporal_nr,
+		.spatial_nr_strength = stream->spatial_nr_strength,
 		.lend_input = !capture_raw && read.correction && !stream->cap_lease.held
 	};
 	int status = 0;

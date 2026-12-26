@@ -150,7 +150,7 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
         subprocess.run([compiler, "-std=gnu11", "-D__LINUX", "-O2", "-shared", "-fPIC", "-pthread",
                         "-Wall", "-Wextra", "-Werror", str(unit),
                         str(ROOT / "Control/Menu/menu_input.c"),
-                        str(ROOT / "Enhancement/Noise/temporal_nr.c"),
+                        str(ROOT / "Enhancement/Noise/Temporal_NR/temporal_nr.c"),
                         str(ROOT / "Enhancement/AGC/agc_histogram_p1_p99.c"),
                         str(ROOT / "Enhancement/AGC/agc_mode.c"), "-lm", "-o", str(library)],
                        env=env, check=True)

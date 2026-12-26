@@ -13,7 +13,7 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 
 ## 設定參數
 
-下表 34 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 34 項及 Gamma、快門兩項 runtime-only 設定，共 36 項。
+下表 35 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 35 項及 Gamma、快門兩個即時開關，共 37 項。Gamma 項目另以 `curve` 回報 ISP 曲線。
 
 | Module | Parameter | CFG key | apply |
 |---|---|---|---|
@@ -22,6 +22,7 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 | `liveview` | `mirror` | `liveview_mirror` | `restart` |
 | `liveview` | `pseudo_color_mode` | `pseudo_color_mode` | `frame` |
 | `liveview` | `temporal_nr_strength` | `temporal_nr_strength` | `frame` |
+| `liveview` | `spatial_nr_strength` | `spatial_nr_strength` | `frame` |
 | `liveview` | `startup_skip_frames` | `startup_skip_frames` | `restart` |
 | `weighted_mapping` | `enable` | `agc_weighted_enable` | `frame` |
 | `weighted_mapping` | `clip_limit` | `agc_weighted_clip_limit` | `frame` |
@@ -56,7 +57,9 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 
 `SET liveview output_route 2` 啟用雙輸出，`1` 僅送 MIPI DSI，`0` 僅送 UVC。三種模式保留 CDC。`GET liveview output_route` 讀取 CFG 保存值。`GET liveview status` 的 `output_route_active` 回報目前路徑，請搭配 `liveview` 判斷是否運行。面板啟動失敗或連續 30 次送幀失敗時，運行路徑可能與保存值不同。`dsi_submitted` 是 HDAL 接受的影格數，`dsi_dropped` 是送幀失敗數，`dsi_error` 是最近的 HDAL 結果。
 
-`GET liveview temporal_nr_strength` 讀取預覽時間降噪。`SET liveview temporal_nr_strength 2` 設為 Medium，寫入 CFG 後於下一個處理幀套用。只接受整數 0 Off、1 Low、2 Medium、3 High。切換檔位時重新建立歷史。預設 High，關閉此項不會修改 ISP 3DNR。
+`GET liveview temporal_nr_strength` 讀取 Temporal_NR（時間降噪）的設定。`SET liveview temporal_nr_strength 2` 設為 Medium，寫入 CFG 後於下一個處理幀套用。只接受整數 0 Off、1 Low、2 Medium、3 High。切換檔位時重新建立歷史。預設 High，關閉此項不會修改 ISP 3DNR。
+
+`GET liveview spatial_nr_strength` 讀取 Spatial NR（空間降噪）的設定。`SET liveview spatial_nr_strength 2` 設為 Medium，保存後於下一個處理幀生效。只接受整數 0 Off、1 Low、2 Medium、3 High。新建 CFG 預設 Low，舊 CFG 缺少此欄位時使用 Off。此項與 Temporal_NR 獨立，僅作用於 UVC／DSI 預覽，保留原始 AGC 統計及 RAW 匯出。
 
 Weighted Mapping 與 Percentile Linear 維持互斥。Percentile Linear 預設 P1／P99，可調整百分位，`temporal_previous_percent` 平滑的是映射上下限。
 
@@ -79,6 +82,40 @@ SET percentile_linear percentile_high 99
 | `SET shutter state <value>` | value 為 OPEN／CLOSE，立即控制快門 |
 
 這兩項回覆 `persistent:false`、`apply:runtime_only`，不保存至 Application CFG。
+
+## ISP Gamma 曲線
+
+Liveview 啟動並成功載入 ISP CFG 後，`LIST system settings` 和 `LIST gamma settings` 在 `key=gamma` 內附加 `curve`。既有的 `enable` 指令仍是即時開關。支援曲線的 Toolkit 使用下列指令操作。
+
+| 指令 | 功能 |
+|---|---|
+| `GET gamma value` | 讀回上次載入或成功保存的數值，同時回報當前預覽 |
+| `SET gamma preview <value\|keep> [enable]` | 即時預覽，不寫檔 |
+| `SET gamma value <value\|keep> [enable]` | 即時套用並保存至 ISP CFG，上一版保留於 `.bak` |
+
+`value` 範圍為 0.10～3.00，間距 0.05，最多兩位小數。`enable` 為 0 或 1，省略時維持目前開關。`keep` 代表沿用上次保存的完整曲線，可用於單獨控制開關。預覽和保存均不會修改 Application CFG。
+
+```text
+SET gamma preview 1.50 1
+GET gamma value
+SET gamma value 1.50 1
+```
+
+若原本保存 0.70，預覽 1.50 後執行 `GET gamma value` 會收到下列欄位。
+
+```json
+{"ok":true,"module":"gamma","parameter":"value","value":0.70,"persistent":true,"curve":{"enabled":1,"value":1.50,"saved_enabled":1,"saved_value":0.70,"restart_required":false}}
+```
+
+`curve.value` 是目前套用的數值，`curve.saved_value` 是已保存的數值。`null` 代表無法以單一支援的 Gamma 數值精確表達。保存時先驗證原檔與上次載入的曲線一致，寫入並同步暫存檔，再設定 ISP 並替換原檔。若替換失敗會嘗試恢復寫入前的預覽。
+
+| 錯誤 | 處理 |
+|---|---|
+| `GAMMA_INVALID_VALUE` | 核對範圍、步進與開關 |
+| `GAMMA_FAILED_OR_UNAVAILABLE`、`GAMMA_APPLY_FAILED` | 確認 Liveview 已啟動且 ISP CFG 載入成功 |
+| `GAMMA_CFG_READ_FAILED`、`GAMMA_CFG_INVALID` | 檢查原檔與唯一的 `[GAMMA]` 區段。須有 enable、mode 和完整的 129 點 manual_lut |
+| `GAMMA_CFG_SAVE_FAILED` | 檢查儲存空間及權限，再讀取使用中與已保存的設定 |
+| `GAMMA_RESTART_REQUIRED`、`GAMMA_RESTORE_FAILED` | 重新啟動 Liveview，重新讀取 ISP CFG |
 
 ## 個別溫度
 
@@ -253,7 +290,7 @@ FILE 指令仍需一般的非零 request ID。type 為 app_cfg／isp_cfg／dpc�
 
 Application 指令只有 GET／SET／EXEC／LIST 格式。舊版 GET key／SET key value、單獨的 LIST／HELP／STATUS，以及 GAMMA／SHUTTER／NUC／FFC／SNAPSHOT／RECORD／LIVEVIEW／FIRMWARE 入口均已移除，會回覆 `ok:false`。HELLO、FILE 及 ACK 為上節列出的特殊協定。
 
-- `Control/API/application_command.c/.h` 從 `Config/config_settings.def` 取得 34 項設定對照，並提供模組與 EXEC 註冊表，以及 Action／Module 解析。
+- `Control/API/application_command.c/.h` 從 `Config/config_settings.def` 取得 35 項設定對照，並提供模組與 EXEC 註冊表，以及 Action／Module 解析。
 - `Control/VirtualCOM/virtual_com.c` 依解析結果直接呼叫 CFG、runtime、狀態、溫度、RAW、校正與 DFU 功能，不重建或重新解析舊指令字串。
 - PC 使用 API 2 指令，並讀取 HELLO 回覆的裝置能力。Framing v1 定義封包格式。
 

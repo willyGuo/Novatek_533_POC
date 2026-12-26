@@ -13,7 +13,7 @@ from test_virtual_com import HARNESS, ROOT, TDC_DIAGNOSTIC_SOURCE
 
 CONFIG = r'''
 #include "Control/API/application_command.h"
-#define CFG_SETTING_COUNT 34
+#define CFG_SETTING_COUNT 35
 static APP_CONFIG_SETTING fixture_settings[CFG_SETTING_COUNT];
 static char fixture_values[CFG_SETTING_COUNT][48], last_key[128];
 static int gamma_enabled;
@@ -48,6 +48,9 @@ int liveview_remote_status(char *p,size_t n) {
 }
 '''
 TEST = r'''
+#include "Enhancement/Gamma/gamma.h"
+#include "Enhancement/Gamma/gamma_profile.h"
+#include "vendor_isp.h"
 #include <math.h>
 static int sensor_failure,lens_failure,sensor_reads,lens_reads;
 static float sensor_value=31.125f,lens_value=-5.0625f;
@@ -56,6 +59,12 @@ int lens_temp_read(float *out) { ++lens_reads;*out=lens_value;return lens_failur
 int main(int argc,char **argv)
 {
     assert(argc==2 && vcom_app_setting_count==CFG_SETTING_COUNT);
+    GAMMA_PROFILE base = {.enable=1};
+    gamma_generate(&base,70);
+    mock_isp.gamma.enable=1;
+    mock_isp.gamma.mode=IQ_OP_TYPE_MANUAL;
+    memcpy(mock_isp.gamma.manual_lut,base.lut,sizeof(base.lut));
+    assert(gamma_init_from_isp()==HD_OK);
     for (size_t i=0;i<CFG_SETTING_COUNT;++i) {
         fixture_settings[i]=(APP_CONFIG_SETTING){vcom_app_settings[i].key,"Test","frame",0,4095,1};
         if (!strcmp(vcom_app_settings[i].key,"tdc_sensor_reference_temperature_c") ||
@@ -65,7 +74,7 @@ int main(int argc,char **argv)
             fixture_settings[i]=(APP_CONFIG_SETTING){vcom_app_settings[i].key,"TDC","immediate",0,1,1};
         if (!strcmp(vcom_app_settings[i].key,"output_route"))
             fixture_settings[i]=(APP_CONFIG_SETTING){vcom_app_settings[i].key,"Liveview","frame",0,2,1};
-        if (!strcmp(vcom_app_settings[i].key,"temporal_nr_strength"))
+        if (!strcmp(vcom_app_settings[i].key,"temporal_nr_strength") || !strcmp(vcom_app_settings[i].key,"spatial_nr_strength"))
             fixture_settings[i]=(APP_CONFIG_SETTING){vcom_app_settings[i].key,"Display","frame",0,3,1};
         if (!strcmp(vcom_app_settings[i].module,"bpr"))
             fixture_settings[i]=(APP_CONFIG_SETTING){vcom_app_settings[i].key,"BPR","immediate",0,1,1};
@@ -227,6 +236,15 @@ int main(int argc,char **argv)
     rx("@110 SET sensor temperature 20\r\n");wait_reply(110,"UNKNOWN_PARAMETER");
     rx("@111 SET gamma enable 1\r\n");wait_reply(111,"runtime_only");assert(gamma_enabled);
     rx("@112 GET gamma enable\r\n");wait_reply(112,"\"value\":\"1\"");
+    rx("@6301 GET gamma value\r\n");wait_reply(6301,"\"saved_value\":0.70");
+    rx("@6302 SET gamma preview 1.50 1\r\n");wait_reply(6302,"\"persistent\":false");
+    assert(mock_isp.gamma.manual_lut[64] == 644);
+    rx("@6303 GET gamma value\r\n");wait_reply(6303,"\"saved_value\":0.70");
+    rx("@6304 SET gamma value 1.50 1\r\n");wait_reply(6304,"\"saved_value\":1.50");
+    rx("@6305 SET gamma value 1.53 1\r\n");wait_reply(6305,"GAMMA_INVALID_VALUE");
+    rx("@6306 SET gamma value 1.5 3\r\n");wait_reply(6306,"GAMMA_INVALID_VALUE");
+    rx("@6307 SET gamma preview 0.5\r\n");wait_reply(6307,"\"persistent\":false");
+    rx("@6308 GET gamma value\r\n");wait_reply(6308,"\"saved_value\":1.50");
     rx("@113 SET shutter state CLOSE\r\n");wait_reply(113,"\"value\":\"closed\"");
     rx("@114 GET shutter state\r\n");wait_reply(114,"\"value\":\"closed\"");
     rx("@115 GET liveview status\r\n");wait_reply(115,"\"fps\":30");assert(!strstr(reply,"nuc_phase"));
@@ -282,6 +300,8 @@ int main(int argc,char **argv)
     assert(sscanf(strstr(reply,"\"upload_id\":"),"\"upload_id\":%u",&upload_token)==1);
     int lens_before=lens_reads;
     rx("@148 GET lens temperature\r\n");wait_reply(148,"CFG_UPLOAD_BUSY");assert(lens_reads==lens_before);
+    rx("@6309 SET gamma preview 1.50 1\r\n");wait_reply(6309,"CFG_UPLOAD_BUSY");
+    rx("@6310 SET gamma value 1.50 1\r\n");wait_reply(6310,"CFG_UPLOAD_BUSY");
     rx("@149 SET liveview fps 30\r\n");wait_reply(149,"CFG_UPLOAD_BUSY");
     rx("@150 GET liveview fps\r\n");wait_reply(150,"\"value\":\"60\"");
     assert(virtual_com_upload_busy());
@@ -455,12 +475,17 @@ def main():
         (tmp / "nuc").mkdir()
         unit, exe, wire = tmp / "application.c", tmp / "application.exe", tmp / "wire.bin"
         unit.write_text(harness + TDC_DIAGNOSTIC_SOURCE + TEST, encoding="utf-8")
-        sources = ["Control/VirtualCOM/virtual_com.c", "Control/VirtualCOM/command_json.c", "Control/API/application_command.c",
+        profile = ROOT / "Config/Profiles/WeightedMapping/isp_atto640_0.cfg"
+        isp = tmp / "isp.cfg"
+        isp.write_bytes(profile.read_bytes())
+        sources = ["Enhancement/Gamma/gamma.c", "Enhancement/Gamma/gamma_profile.c",
+                   "tests/mocks/isp_gamma.c", "Control/VirtualCOM/virtual_com.c", "Control/VirtualCOM/command_json.c", "Control/API/application_command.c",
                    "Control/VirtualCOM/command.c", "Control/VirtualCOM/vcom_protocol.c",
                    "Control/VirtualCOM/cfg_upload.c", "Config/config_file.c"]
         subprocess.run([compiler, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                         f'-DNUC_DIR="{tmp.as_posix()}/nuc"', f'-DBPR_DPC_PATH="{tmp.as_posix()}/dpc.bin"',
                         f'-DFFC_SHADING_DIR="{tmp.as_posix()}"',
+                        "-I", str(ROOT / "tests/mocks"), f'-DTHERMAL_ISP_CONFIG_PATH="{isp.as_posix()}"',
                         "-I", str(ROOT), str(unit), *(str(ROOT / path) for path in sources),
                         "-pthread", "-lm", "-o", str(exe)], env=env, check=True)
         subprocess.run([str(exe), str(wire)], env=env, check=True, timeout=20)
@@ -476,13 +501,22 @@ def main():
             if kind == 1:
                 replies[request] = json.loads(data)
         assert [replies[115][k] for k in ("output_route_active", "dsi_submitted", "dsi_dropped", "dsi_error")] == [2, 123, 4, 0]
+        assert (tmp / "isp.cfg.bak").read_bytes() == profile.read_bytes()
+        assert replies[6302]["curve"]["value"] == 1.5 and not replies[6302]["persistent"]
+        assert replies[6303]["value"] == 0.7 and replies[6303]["curve"]["value"] == 1.5
+        assert replies[6304]["persistent"] and replies[6304]["curve"]["saved_value"] == 1.5
+        assert replies[6308]["value"] == 1.5 and replies[6308]["curve"]["value"] == 0.5
         schema = replies[101]["settings"]
+        assert next(s for s in schema if s["key"] == "gamma")["curve"]["saved_value"] == 0.7
         assert next(s for s in schema if s["key"] == "bpr_correction")["scope"] == "static"
-        assert len(schema) == 36 and sum(item["persistent"] for item in schema) == 34
+        assert len(schema) == 37 and sum(item["persistent"] for item in schema) == 35
         route = next(item for item in schema if item["key"] == "output_route")
         assert (route["module"], route["parameter"], route["min"], route["max"], route["apply"]) == ("liveview","output_route",0,2,"frame")
-        nr = next(item for item in schema if item["key"] == "temporal_nr_strength")
-        assert (nr["module"],nr["parameter"],nr["min"],nr["max"],nr["apply"]) == ("liveview","temporal_nr_strength",0,3,"frame")
+        for name in ("temporal_nr_strength", "spatial_nr_strength"):
+            nr = next(item for item in schema if item["key"] == name)
+            assert (nr["module"], nr["parameter"], nr["min"], nr["max"], nr["apply"]) == (
+                "liveview", name, 0, 3, "frame")
+            assert nr["persistent"]
         assert {item["key"] for item in schema if item["key"].startswith(("bpr_", "runtime_bpr_"))} == {
             "bpr_correction", "runtime_bpr_enable",
         }
@@ -536,7 +570,7 @@ def main():
                 assert result["persistent"] is bool(write)
                 assert result["apply"] == ("immediate" if write else "runtime_only")
         print("PASS: ATTO640 sensor commands, timing limits, replies and error names")
-        print("PASS: 34 setting descriptors, exact 32-CFG coverage and binary CRC/header")
+        print("PASS: 37 setting descriptors, exact 35-CFG coverage and binary CRC/header")
 
 
 if __name__ == "__main__":

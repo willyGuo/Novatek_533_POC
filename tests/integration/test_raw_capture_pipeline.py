@@ -26,7 +26,8 @@ PREFIX = r'''
 #include "Control/VirtualCOM/virtual_com.h"
 #include "Enhancement/AGC/agc_histogram_p1_p99.h"
 #include "Enhancement/AGC/agc_weighted.h"
-#include "Enhancement/Noise/temporal_nr.h"
+#include "Enhancement/Noise/Temporal_NR/temporal_nr.h"
+#include "Enhancement/Noise/Spatial_NR/spatial_nr.h"
 typedef uintptr_t UINTPTR;
 typedef uintptr_t HD_COMMON_MEM_VB_BLK;
 typedef uint32_t UINT32;
@@ -67,6 +68,7 @@ typedef struct {
     int corrected_q3;
     AGC_WEIGHTED_WORKER *agc_weighted_worker;
     TEMPORAL_NR *temporal_nr;
+    unsigned spatial_nr_strength;
 } VIDEO_LIVEVIEW;
 static int maps, unmaps, from_device, fail_map, fail_unmap, fail_cache_direction;
 static UINT32 to_device_size;
@@ -250,6 +252,13 @@ int main(void) {
     assert(agc.phy_addr[0]==(UINTPTR)mapped && agc.timestamp==corr.timestamp);
     assert(mapped[0][0]==lut->points[corrected[0][0]]);
     assert(mapped[RAW_SIZE_H-1][RAW_SIZE_W-1]==lut->points[corrected[RAW_SIZE_H-1][RAW_SIZE_W-1]]);
+    /* Spatial NR follows Temporal_NR but precedes the tone offset.
+     * At (0,0), two replicated edges on the unit ramp add 0.5 DN. */
+    stream.spatial_nr_strength=SPATIAL_NR_HIGH;
+    assert(!liveview_prepare_agc_lut(&stream,&corr,0,&agc,&slot,&rawall_input,1,&weighted_params,NULL,&lut));
+    assert(mapped[0][0]==lut->points[3000] && corrected[0][0]==3000);
+    assert(scaled[0][0]==expected_tone_pixel(3000U,&lut->tone)+(8U<<lut->tone.input_gain_shift));
+    stream.spatial_nr_strength=SPATIAL_NR_OFF;
     /* A busy writer consumes no RAW12 output bandwidth. */
     g_raw_recording.active=1; g_raw_recording.type=2;
     {
@@ -341,6 +350,13 @@ int main(void) {
         assert(!lut && scaled[0][0]==48000+i*4 && corrected[0][0]==3000+i);
         assert(rawall_input.blk==slot.blk && to_device_buffer==scaled && to_device_size==SNAPSHOT_FRAME_BYTES);
     }
+    temporal_nr_set_level(stream.temporal_nr,TEMPORAL_NR_OFF);
+    stream.spatial_nr_strength=SPATIAL_NR_LOW;
+    corrected[0][0]=3000;
+    assert(!liveview_prepare_agc_lut(&stream,&corr,0,&agc,&slot,&rawall_input,0,NULL,NULL,&lut));
+    assert(!lut && scaled[0][0]==48004 && corrected[0][0]==3000);
+    stream.spatial_nr_strength=SPATIAL_NR_OFF;
+    corrected[0][0]=3001;
     assert(!memcmp(saved_capture,mapped,sizeof(mapped)));
     assert(!maps && !unmaps && from_device > 0);
     from_device=0;
@@ -525,7 +541,7 @@ static BPR_DIRTY_ROWS bpr_apply(volatile uint16_t *dst, unsigned stride) {
                         "-Wno-sign-compare", "-I", str(ROOT), str(unit),
                         str(ROOT / "Enhancement/AGC/agc_mode.c"),
                         str(ROOT / "Control/Menu/menu_input.c"),
-                        str(ROOT / "Enhancement/Noise/temporal_nr.c"),
+                        str(ROOT / "Enhancement/Noise/Temporal_NR/temporal_nr.c"),
                         str(ROOT / "Enhancement/AGC/agc_histogram_p1_p99.c"),
                         str(ROOT / "Enhancement/AGC/agc_weighted.c"),
                         str(ROOT / "Enhancement/AGC/agc_lut_worker.c"),

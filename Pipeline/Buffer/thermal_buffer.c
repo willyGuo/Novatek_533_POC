@@ -129,7 +129,7 @@ HD_RESULT init_thermal_frame(VIDEO_LIVEVIEW *p_stream)
 	}
 	p_stream->temporal_nr = temporal_nr_create(RAW_SIZE_W, RAW_SIZE_H);
 	if (!p_stream->temporal_nr) {
-		printf("allocate temporal NR history failed\n");
+		printf("allocate Temporal_NR history failed\n");
 		return HD_ERR_NG;
 	}
 	p_stream->weighted_tone_revision = 0;

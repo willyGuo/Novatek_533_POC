@@ -25,6 +25,7 @@
 #include "vendor_videocapture.h"
 #include "vendor_videoprocess.h"
 #include "../../Config/app_config.h"
+#include "../../Enhancement/Noise/Spatial_NR/spatial_nr.h"
 #include "../../Correction/BPR/bpr_table.h"
 #include "../../Correction/FFC/ffc.h"
 #include "../../Correction/NUC/nuc.h"
@@ -253,12 +254,15 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
     snapshot_final_frame = current_frame;
     AGC_MODE agc_mode = agc_mode_get();
     const int agc_enabled = agc_mode != AGC_MODE_OFF;
-    /* Snapshot one preset for the whole frame. A calibration frame must never
-     * seed the history used by the next live preview. */
-    const unsigned nr = manual_calibration || bpr_bypassed ?
-        TEMPORAL_NR_OFF : app_config_temporal_nr_strength();
+    /* Latch display settings once. Calibration and BPR bypass use neither
+     * filter and must not seed the next live frame's temporal history. */
+    _Static_assert(RAW_SIZE_W <= SPATIAL_NR_MAX_WIDTH, "Spatial NR rows must cover active pixels");
+    const int bypass_nr = manual_calibration || bpr_bypassed;
+    const unsigned nr = bypass_nr ? TEMPORAL_NR_OFF : app_config_temporal_nr_strength();
+    p_stream0->spatial_nr_strength = bypass_nr ? SPATIAL_NR_OFF : app_config_spatial_nr_strength();
     temporal_nr_set_level(p_stream0->temporal_nr, nr);
-    if (agc_enabled || nr) {
+    const int pack_preview = agc_enabled || nr || p_stream0->spatial_nr_strength;
+    if (pack_preview) {
         unsigned generation = __atomic_load_n(&g_weighted_history_generation, __ATOMIC_RELAXED);
         unsigned tag = (unsigned)tdc_active |
             ((unsigned)nuc_enabled << 1) |
@@ -303,7 +307,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 	}
 
 	if (sample) times[2] = raw_profile_us();
-	if (agc_enabled || nr) {
+	if (pack_preview) {
 		if (weighted_enabled) {
 			agc_weighted_get_params(&weighted_params);
 		} else if (agc_enabled) {

@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TEST = r"""
 #include <assert.h>
 #include <stdio.h>
-#include "Enhancement/Noise/temporal_nr_kernel.h"
+#include "Enhancement/Noise/Temporal_NR/temporal_nr_kernel.h"
 
 static unsigned sample(TEMPORAL_NR *nr, int input_q3, unsigned value)
 {
@@ -55,7 +55,7 @@ int main(void)
     temporal_nr_destroy(a);
     temporal_nr_destroy(b);
     temporal_nr_destroy(NULL);
-    puts("PASS: standalone Temporal NR, independent histories, resets and 1028 Q4 cases");
+    puts("PASS: standalone Temporal_NR, independent histories, resets and 1028 Q4 cases");
     return 0;
 }
 """
@@ -70,7 +70,7 @@ def main():
         unit, exe = tmp / "test.c", tmp / "test.exe"
         unit.write_text(TEST, encoding="utf-8")
         subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-                        "-I", str(ROOT), str(unit), str(ROOT / "Enhancement/Noise/temporal_nr.c"),
+                        "-I", str(ROOT), str(unit), str(ROOT / "Enhancement/Noise/Temporal_NR/temporal_nr.c"),
                         "-o", str(exe)], env=env, check=True)
         subprocess.run([str(exe)], env=env, check=True, timeout=10)
 

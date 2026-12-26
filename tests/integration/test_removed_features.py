@@ -99,7 +99,7 @@ int main(void) {
                         "-Wno-unused-function", "-Wno-unused-variable", "-ffunction-sections",
                         "-Wl,--gc-sections", "-I", str(tmp), "-I", str(ROOT), str(unit),
                         str(ROOT / "Control/Menu/menu_input.c"),
-                        str(ROOT / "Enhancement/Noise/temporal_nr.c"),
+                        str(ROOT / "Enhancement/Noise/Temporal_NR/temporal_nr.c"),
                         str(ROOT / "Enhancement/AGC/agc_histogram_p1_p99.c"),
                         str(ROOT / "Enhancement/AGC/agc_mode.c"),
                         str(ROOT / "Enhancement/AGC/agc_weighted.c"), "-lm", "-o", str(exe)],
@@ -132,7 +132,7 @@ int main(void) {
         subprocess.run([compiler, "-std=c11", "-D__LINUX", "-Wall", "-Wextra", "-Werror", "-pthread",
                         "-I", str(ROOT), str(unit), str(ROOT / "Enhancement/AGC/agc_mode.c"),
                         str(ROOT / "Control/Menu/menu_input.c"),
-                        str(ROOT / "Enhancement/Noise/temporal_nr.c"),
+                        str(ROOT / "Enhancement/Noise/Temporal_NR/temporal_nr.c"),
                         str(ROOT / "Enhancement/AGC/agc_histogram_p1_p99.c"),
                         str(ROOT / "Enhancement/AGC/agc_weighted.c"), "-lm", "-o", str(exe)], env=env, check=True)
         subprocess.run([str(exe)], env=env, check=True)
