@@ -67,6 +67,7 @@ typedef struct {
     UINT32 raw_read_map_size;
     int corrected_q3;
     AGC_WEIGHTED_WORKER *agc_weighted_worker;
+    struct NR_WORKER *nr_worker;
     TEMPORAL_NR *temporal_nr;
     unsigned spatial_nr_strength;
 } VIDEO_LIVEVIEW;
@@ -548,6 +549,7 @@ BPR_DIRTY_ROWS bpr_apply(volatile uint16_t *dst, unsigned stride) {
                         "-Wno-sign-compare", "-I", str(ROOT), str(unit),
                         str(ROOT / "Enhancement/AGC/agc_mode.c"),
                         str(ROOT / "Control/Menu/menu_input.c"),
+                        str(ROOT / "Enhancement/Noise/nr_worker.c"),
                         str(ROOT / "Enhancement/Noise/Temporal_NR/temporal_nr.c"),
                         str(ROOT / "Enhancement/AGC/agc_histogram_p1_p99.c"),
                         str(ROOT / "Enhancement/AGC/agc_weighted.c"),

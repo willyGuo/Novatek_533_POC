@@ -1,9 +1,7 @@
-/* Ported from Tiffany_thermal/agc_weighted.c; specialized for NT533 RAW12.
- * Fixed: 4096 native RAW12 bins, populated-bin redistribution, global mapping,
- * output brightness stabilization.
- */
+/* Pack disjoint Q4 preview rows before the ISP. Statistics use the unfiltered input. */
 #include "../AGC/agc_frame.h"
 #include "preview_pack.h"
+#include "../Noise/nr_worker.h"
 #include "../Noise/Temporal_NR/temporal_nr_kernel.h"
 #include "../Noise/Spatial_NR/spatial_nr_kernel.h"
 #if defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__aarch64__)
@@ -176,40 +174,103 @@ static void pack_spatial_nr_row(const uint16_t *above, const uint16_t *center,
         pack_spatial_nr_select(above, center, below, dst, width, level, NULL);
 }
 
-static void pack_spatial_nr(const uint16_t *input, size_t stride, uint32_t width, uint32_t height,
-    const AGC_WEIGHTED_TONE *tone, const AGC_ISP_PREVIEW *preview, uint16_t *stats,
-    const TEMPORAL_NR_FRAME filter)
+typedef struct {
+    const uint16_t *input;
+    size_t stride;
+    uint32_t width, height;
+    const AGC_WEIGHTED_TONE *tone;
+    const AGC_ISP_PREVIEW *preview;
+    uint16_t *stats;
+    TEMPORAL_NR_FRAME filter;
+    const uint16_t *border[2]; /* Q4 rows split-1 and split, before spatial filtering. */
+} PREVIEW_ROWS;
+
+static inline const uint16_t *spatial_input(const PREVIEW_ROWS *frame, uint32_t y,
+    uint16_t *scratch)
 {
+    const uint16_t *src = (const uint16_t *)((const uint8_t *)frame->input + y * frame->stride);
+    const size_t index = (size_t)y * frame->width;
+    const TEMPORAL_NR_FRAME *filter = &frame->filter;
+    const int input_q3 = frame->preview->input_q3;
+    if (input_q3 && filter->history && filter->valid && !frame->stats)
+        pack_input_row(src, NULL, frame->width, index, NULL, 1, filter, NULL);
+    else
+        pack_input_row(src, filter->history ? NULL : scratch, frame->width, index,
+            frame->stats ? frame->stats + index : NULL, input_q3, filter, NULL);
+    return filter->history ? filter->history + index : scratch;
+}
+
+static void pack_spatial_nr(const void *context, uint32_t first, uint32_t end)
+{
+    const PREVIEW_ROWS *frame = context;
+    const uint32_t width = frame->width;
+    const AGC_WEIGHTED_TONE *tone = frame->tone;
+    const unsigned level = frame->preview->spatial_nr_strength;
+    uint16_t *output = frame->preview->pixels;
     uint16_t lines[3][SPATIAL_NR_MAX_WIDTH];
     const uint16_t *above = NULL, *center = NULL;
-    const unsigned level = preview->spatial_nr_strength;
-    const int input_q3 = preview->input_q3;
-    uint16_t *output = preview->pixels;
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint16_t *src = (const uint16_t *)((const uint8_t *)input + y * stride);
-        const size_t index = (size_t)y * width;
-        uint16_t *scratch = filter.history ? NULL : lines[y % 3U];
-        /* For steady Q3 preview without a copy, update only the history.
-         * The spatial pass below consumes that row directly. */
-        if (input_q3 && filter.history && filter.valid && !stats)
-            pack_input_row(src, NULL, width, index, NULL, 1, &filter, NULL);
-        else
-            pack_input_row(src, scratch, width, index, stats ? stats + index : NULL,
-                input_q3, &filter, NULL);
-        const uint16_t *below = scratch ? scratch : filter.history + index;
-        /* Emit y-1 once its lower neighbour is available. Replicate top/bottom. */
+    uint32_t y = first;
+    if (first) {
+        /* The lower half starts with both boundary inputs already filtered. */
+        above = frame->border[0];
+        center = frame->border[1];
+        ++y;
+    }
+    const uint32_t stop = end < frame->height ? end - 1U : end;
+    for (; y < stop; ++y) {
+        const uint16_t *below = spatial_input(frame, y, lines[y % 3U]);
         if (y)
-            pack_spatial_nr_row(above, center, below, output + (index - width), width, level, tone);
+            pack_spatial_nr_row(above, center, below, output + (size_t)(y - 1U) * width, width, level, tone);
         above = y ? center : below;
         center = below;
     }
-    pack_spatial_nr_row(above, center, center, output + (size_t)(height - 1U) * width,
-        width, level, tone);
+    uint16_t *last = output + (size_t)(end - 1U) * width;
+    if (end < frame->height) {
+        /* Finish the upper half with real neighbours across the split. */
+        pack_spatial_nr_row(above, center, frame->border[0], last - width, width, level, tone);
+        pack_spatial_nr_row(center, frame->border[0], frame->border[1], last, width, level, tone);
+    } else {
+        pack_spatial_nr_row(above, center, center, last, width, level, tone);
+    }
 }
 
-/* Specialize both entry points so frames without an AGC job need no
- * statistics checks in the pixel loop when Spatial NR is off. */
-static inline __attribute__((always_inline)) int pack_pixels(const uint16_t *input,
+static inline __attribute__((always_inline)) void pack_linear(const PREVIEW_ROWS *frame,
+    uint32_t first, uint32_t end, uint16_t *stats)
+{
+    const uint32_t width = frame->width;
+    const AGC_WEIGHTED_TONE *tone = frame->tone;
+    const TEMPORAL_NR_FRAME *filter = &frame->filter;
+    const int input_q3 = frame->preview->input_q3;
+    uint16_t *output = frame->preview->pixels;
+    if (input_q3 && filter->history && filter->valid && frame->stride == width * sizeof(uint16_t)) {
+        /* Preserve the contiguous Q3 fast path within each half. */
+        const size_t index = (size_t)first * width;
+        const size_t pixels = (size_t)(end - first) * width;
+        if (tone)
+            pack_input_row(frame->input + index, output + index, pixels, index,
+                stats ? stats + index : NULL, 1, filter, tone);
+        else
+            pack_input_row(frame->input + index, output + index, pixels, index,
+                stats ? stats + index : NULL, 1, filter, NULL);
+    } else {
+        for (uint32_t y = first; y < end; ++y) {
+            const uint16_t *src = (const uint16_t *)((const uint8_t *)frame->input + y * frame->stride);
+            const size_t index = (size_t)y * width;
+            pack_input_row(src, output + index, width, index,
+                stats ? stats + index : NULL, input_q3, filter, tone);
+        }
+    }
+}
+
+static void pack_linear_rows(const void *context, uint32_t first, uint32_t end)
+{
+    const PREVIEW_ROWS *frame = context;
+    /* Specialize the common path without a statistics copy. */
+    if (frame->stats) pack_linear(frame, first, end, frame->stats);
+    else pack_linear(frame, first, end, NULL);
+}
+
+static int pack_pixels(const uint16_t *input,
     size_t stride, uint32_t width, uint32_t height, const AGC_WEIGHTED_TONE *tone,
     AGC_ISP_PREVIEW *preview, uint16_t *statistics)
 {
@@ -225,26 +286,25 @@ static inline __attribute__((always_inline)) int pack_pixels(const uint16_t *inp
     /* Q4 conversion bounds the samples to 0..65520. Both filters preserve
      * that range, so identity scaling needs no subtract, shift or clipping. */
     if (tone && !tone->input_offset_dn && !tone->input_gain_shift) tone = NULL;
-    TEMPORAL_NR_FRAME filter;
-    const int input_q3 = preview->input_q3;
-    uint16_t *output = preview->pixels;
-    if (temporal_nr_begin(preview->nr, width, height, input_q3, &filter)) return -1;
-    if (preview->spatial_nr_strength) {
-        pack_spatial_nr(input, stride, width, height, tone, preview, statistics, filter);
-    } else if (input_q3 && filter.history && filter.valid && stride == width * sizeof(*input)) {
-        /* Steady-state NUC preview has no row dependencies or padding. */
-        const size_t pixels = (size_t)width * height;
-        if (tone)
-            pack_input_row(input, output, pixels, 0, statistics, 1, &filter, tone);
-        else
-            pack_input_row(input, output, pixels, 0, statistics, 1, &filter, NULL);
+    PREVIEW_ROWS frame = {
+        .input = input, .stride = stride, .width = width, .height = height,
+        .tone = tone, .preview = preview, .stats = statistics
+    };
+    if (temporal_nr_begin(preview->nr, width, height, preview->input_q3, &frame.filter)) return -1;
+    const unsigned spatial = preview->spatial_nr_strength;
+    NR_ROWS rows = spatial ? pack_spatial_nr : pack_linear_rows;
+    uint32_t split = (spatial || frame.filter.history) ? nr_worker_split(preview->nr_worker, height) : 0;
+    if (!split) {
+        rows(&frame, 0, height);
     } else {
-        for (uint32_t y = 0; y < height; ++y) {
-            const uint16_t *src = (const uint16_t *)((const uint8_t *)input + y * stride);
-            const size_t index = (size_t)y * width;
-            pack_input_row(src, output + index, width, index,
-                statistics ? statistics + index : NULL, input_q3, &filter, tone);
+        uint16_t border[2][SPATIAL_NR_MAX_WIDTH];
+        if (spatial) {
+            /* Compute each shared row once, before either side writes output.
+             * Both threads then read history (or these two Spatial-only rows). */
+            frame.border[0] = spatial_input(&frame, split - 1U, border[0]);
+            frame.border[1] = spatial_input(&frame, split, border[1]);
         }
+        nr_worker_run(preview->nr_worker, rows, &frame);
     }
     preview->ready = 1;
     return 0;

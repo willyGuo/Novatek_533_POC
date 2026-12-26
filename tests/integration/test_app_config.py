@@ -704,6 +704,7 @@ def main():
                         str(ROOT / "Config/config_defaults.c"),
                         str(ROOT / "Control/Menu/menu_input.c"),
                         str(ROOT / "Control/API/application_command.c"),
+                        str(ROOT / "Enhancement/Noise/nr_worker.c"),
                         str(ROOT / "Enhancement/Noise/Temporal_NR/temporal_nr.c"),
                         str(ROOT / "Enhancement/AGC/agc_histogram_p1_p99.c"),
                         str(ROOT / "Enhancement/AGC/agc_weighted.c"),

@@ -17,7 +17,7 @@ typedef int HD_RESULT;
 typedef uint32_t UINT32;
 typedef uint64_t UINT64;
 typedef uintptr_t UINTPTR, HD_COMMON_MEM_VB_BLK;
-typedef int AGC_WEIGHTED_WORKER, AGC_WEIGHTED_TONE, TEMPORAL_NR;
+typedef int AGC_WEIGHTED_WORKER, AGC_WEIGHTED_TONE, TEMPORAL_NR, NR_WORKER;
 typedef struct { unsigned ddr_id, type, blk_size, blk_cnt; } HD_COMMON_MEM_POOL_INFO;
 typedef struct { HD_COMMON_MEM_POOL_INFO pool_info[5]; } HD_COMMON_MEM_INIT_CONFIG;
 #define HD_OK 0
@@ -41,12 +41,12 @@ typedef struct { HD_COMMON_MEM_POOL_INFO pool_info[5]; } HD_COMMON_MEM_INIT_CONF
 '''
 
 MOCK = r'''
-enum { OK, GET_NULL, GET_INVALID, PA, MAP_NULL, MAP_INVALID, CACHE, WORKER, HISTORY };
+enum { OK, GET_NULL, GET_INVALID, PA, MAP_NULL, MAP_INVALID, CACHE, WORKER, HISTORY, NR_UNAVAILABLE };
 enum { COUNT = THERMAL_BUFFER_COUNT + RAW_INPUT_SLOT_COUNT, BYTES = RAW_SIZE_W * RAW_SIZE_H * 2 };
 static UINT32 memory[COUNT+1][BYTES/sizeof(UINT32)];
 static int owned[COUNT+1], mapped[COUNT+1];
 static unsigned next, fail_block, fail_stage, unmap_error, release_error, syncs, flushes;
-static int worker, history, g_liveview_mirror, mem_error;
+static int worker, history, helper, g_liveview_mirror, mem_error;
 static int fails(unsigned stage) { return fail_stage == stage && next == fail_block; }
 static int hd_common_mem_init(const HD_COMMON_MEM_INIT_CONFIG *cfg) {
     assert(VCAP_OUTPUT_DEPTH == 3 && COUNT == 16);
@@ -121,7 +121,17 @@ static TEMPORAL_NR *temporal_nr_create(UINT32 w, UINT32 h) {
     return &history;
 }
 static void temporal_nr_destroy(TEMPORAL_NR *p) {
+    assert(!helper);
     if (p) { assert(p == &history && history); history = 0; }
+}
+static NR_WORKER *nr_worker_start(UINT32 h) {
+    assert(worker && history && !helper && h == RAW_SIZE_H);
+    if (fail_stage == NR_UNAVAILABLE) return NULL;
+    helper = 1;
+    return &helper;
+}
+static void nr_worker_stop(NR_WORKER *p) {
+    if (p) { assert(p == &helper && helper && history); helper = 0; }
 }
 static int raw_cpu_unmap(VIDEO_LIVEVIEW *stream) { (void)stream; return HD_OK; }
 '''
@@ -135,6 +145,7 @@ static void check_clean(VIDEO_LIVEVIEW *stream) {
         assert(!*buffers[i].blk && !*buffers[i].pa && !*buffers[i].va);
     }
     assert(!worker && !stream->agc_weighted_worker && !history && !stream->temporal_nr);
+    assert(!helper && !stream->nr_worker);
 }
 int main(void) {
     VIDEO_LIVEVIEW stream = {0};
@@ -159,10 +170,15 @@ int main(void) {
         check_clean(&stream);
     }
     puts("PASS: partial block, address, map, cache and worker-start failures unwind exactly once");
+    fail_stage = NR_UNAVAILABLE;
+    next = 0;
+    assert(init_thermal_frame(&stream) == HD_OK && !stream.nr_worker && history);
+    assert(exit_thermal_frame(&stream) == HD_OK);
+    check_clean(&stream);
     fail_stage = OK;
     next = syncs = flushes = 0;
     memset(memory, 0xab, sizeof(memory));
-    assert(init_thermal_frame(&stream) == HD_OK && worker && history);
+    assert(init_thermal_frame(&stream) == HD_OK && worker && history && helper);
     assert(next == COUNT && syncs == 1 && flushes == COUNT-1);
     for (unsigned i = 0; i < BYTES/sizeof(UINT32); ++i) {
         assert(((UINT32 *)stream.thermal_k_frame_va)[i] == ((NUC_GAIN_ONE << 16) | NUC_GAIN_ONE));
@@ -173,7 +189,7 @@ int main(void) {
     for (unsigned i = 0; i < RAW_SCALE_PLANE_BYTES; ++i)
         assert(((uint8_t *)stream.thermal_raw_scale_va)[i] == 16);
     stream.raw_input_count = 1;
-    assert(exit_thermal_frame(&stream) == HD_ERR_NG && worker && history && mapped[1]);
+    assert(exit_thermal_frame(&stream) == HD_ERR_NG && worker && history && helper && mapped[1]);
     stream.raw_input_count = 0;
     unmap_error = stream.thermal_nuc_ffc_minus_blk;
     assert(exit_thermal_frame(&stream) == -8 && mapped[unmap_error] && owned[unmap_error]);

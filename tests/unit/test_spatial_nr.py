@@ -137,6 +137,7 @@ def main():
         unit, exe = Path(name) / "spatial_nr.c", Path(name) / "spatial_nr.exe"
         unit.write_text(TEST, encoding="utf-8")
         subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I.", str(unit),
+                        "-pthread", "Enhancement/Noise/nr_worker.c",
                         "Enhancement/Noise/Temporal_NR/temporal_nr.c", "Enhancement/Preview/preview_pack.c",
                         "-o", str(exe)], cwd=ROOT, env=env, check=True)
         subprocess.run([str(exe)], cwd=name, env=env, check=True, timeout=15)

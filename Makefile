@@ -84,6 +84,7 @@ SRC += \
 	Enhancement/AGC/agc_weighted.c \
 	Enhancement/Gamma/gamma.c \
 	Enhancement/Gamma/gamma_profile.c \
+	Enhancement/Noise/nr_worker.c \
 	Enhancement/Noise/Temporal_NR/temporal_nr.c \
 	Enhancement/Preview/preview_pack.c \
 	ISP/Pseudo/pseudo.c \

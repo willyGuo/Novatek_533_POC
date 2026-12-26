@@ -29,7 +29,7 @@ Novatek_533_POC/
 ├─ Enhancement/
 │  ├─ AGC/                        Histogram、Weighted Mapping、LUT 更新與曲線擬合
 │  ├─ Gamma/                      ISP Gamma 設定與 LUT 載入
-│  ├─ Noise/                      預覽降噪
+│  ├─ Noise/                      預覽降噪與雙核心分工
 │  │  ├─ Temporal_NR/             Temporal_NR 與歷史影格
 │  │  └─ Spatial_NR/              Spatial NR 與 NEON 核心
 │  └─ Preview/                    將校正影像打包為預覽輸入，整合兩種降噪
@@ -801,7 +801,9 @@ Histogram P1/P99 與 Weighted Mapping 共用動態 RAW 輸入展開。背景執�
 | Medium | 2 | 60 | 48.83% | 兼顧動態與靜態畫面 |
 | High | 3 | 90 | 73.05% | 延續原有強度，適合固定場景 |
 
-`Enhancement/Noise/Temporal_NR/` 管理一張 640×480 的 Q4 歷史影格（600 KiB）。RAW 執行緒在預覽打包時呼叫降噪函式，與偏移及增益轉換共用同一次像素掃描。AGC Off 時使用相同的降噪模組，無需提交 LUT 工作。
+`Enhancement/Noise/Temporal_NR/` 管理一張 640×480 的 Q4 歷史影格（600 KiB）。AGC Off 時使用相同的降噪模組，無需提交 LUT 工作。
+
+**雙核心降噪** 在 Temporal_NR 或 Spatial NR 任一開啟時自動分工。RAW 執行緒和常駐的降噪執行緒起初各處理 240 列，依完成時間調整下一幀的分界，每邊處理 120～360 列。只開一種降噪也適用。兩者都關閉時不喚醒降噪執行緒。若系統只允許一個核心或執行緒建立失敗，RAW 執行緒會自行處理整幀。首次套用此版請在 SDK 的 APP 目錄執行 `make clean && make all`，讓共用影格結構一併重新編譯。
 
 差異不超過 1.5 DN 時使用表中歷史權重，之後逐步減少，達 5.5 DN 時直接使用新值。切換檔位、AGC 模式或校正表後，先用當幀重新建立歷史。手動校正與 BPR 校正擷取期間停用此濾波。
 

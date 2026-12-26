@@ -8,7 +8,7 @@ typedef enum {
 } TEMPORAL_NR_LEVEL;
 #define TEMPORAL_NR_DEFAULT TEMPORAL_NR_HIGH
 
-/* One history per live stream. Only the RAW thread updates it. */
+/* RAW owns the history. Each packing thread updates only its assigned rows. */
 typedef struct TEMPORAL_NR {
     uint32_t width, height;
     unsigned history_q8;

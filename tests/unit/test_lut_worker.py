@@ -691,6 +691,7 @@ int main(void)
         subprocess.run([compiler, "-std=gnu11", "-D__LINUX", "-O2", "-pthread",
                         "-Wall", "-Wextra", "-Werror", str(unit),
                         str(ROOT / "Control/Menu/menu_input.c"),
+                        str(ROOT / "Enhancement/Noise/nr_worker.c"),
                         str(ROOT / "Enhancement/Noise/Temporal_NR/temporal_nr.c"),
                         str(ROOT / "Enhancement/AGC/agc_histogram_p1_p99.c"),
                         str(ROOT / "Enhancement/AGC/agc_mode.c"), "-lm", "-o", str(executable)],

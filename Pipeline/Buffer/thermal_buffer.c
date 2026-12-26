@@ -132,6 +132,8 @@ HD_RESULT init_thermal_frame(VIDEO_LIVEVIEW *p_stream)
 		printf("allocate Temporal_NR history failed\n");
 		return HD_ERR_NG;
 	}
+	/* Optional acceleration. The same kernels also run on RAW alone. */
+	p_stream->nr_worker = nr_worker_start(RAW_SIZE_H);
 	p_stream->weighted_tone_revision = 0;
 	return HD_OK;
 }
@@ -176,6 +178,8 @@ HD_RESULT exit_thermal_frame(VIDEO_LIVEVIEW *p_stream)
 
 	agc_weighted_worker_stop(p_stream->agc_weighted_worker);
 	p_stream->agc_weighted_worker = NULL;
+	nr_worker_stop(p_stream->nr_worker);
+	p_stream->nr_worker = NULL;
 	temporal_nr_destroy(p_stream->temporal_nr);
 	p_stream->temporal_nr = NULL;
 	thermal_frame_buffers(p_stream, buffers);

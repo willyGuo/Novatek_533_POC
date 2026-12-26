@@ -688,6 +688,7 @@ typedef struct { UINT64 timestamp, count; HD_COMMON_MEM_VB_BLK blk; UINTPTR phy_
                         "-I", str(ROOT), str(unit),
                         str(ROOT / "Enhancement/AGC/agc_mode.c"),
                         str(ROOT / "Control/Menu/menu_input.c"),
+                        str(ROOT / "Enhancement/Noise/nr_worker.c"),
                         str(ROOT / "Enhancement/Noise/Temporal_NR/temporal_nr.c"),
                         str(ROOT / "Enhancement/AGC/agc_histogram_p1_p99.c"),
                         str(ROOT / "Enhancement/AGC/agc_weighted.c"),
