@@ -52,7 +52,7 @@ static int hd_common_mem_init(const HD_COMMON_MEM_INIT_CONFIG *cfg) {
     assert(VCAP_OUTPUT_DEPTH == 3 && COUNT == 16);
     assert(cfg->pool_info[0].blk_cnt == COUNT + 2U + VCAP_OUTPUT_DEPTH);
     assert(cfg->pool_info[0].blk_size == 32 + 4 + 4 + ATTO640_INPUT_POOL_WIDTH * RAW_SIZE_H * 2U);
-    assert(cfg->pool_info[1].blk_cnt == 11);
+    assert(cfg->pool_info[1].blk_cnt == 14);
     assert(cfg->pool_info[2].blk_cnt == 5);
     for (unsigned i = 0; i < 5; ++i) {
         assert(cfg->pool_info[i].type == HD_COMMON_MEM_COMMON_POOL);
@@ -155,7 +155,7 @@ int main(void) {
         mem_error = 0;
         assert(mem_init() == HD_OK && mem_exit() == HD_OK);
     }
-    puts("PASS: RAW/YUV pools reserve 21/11 blocks at VCAP depth 3 across mirror changes and preserve SDK errors");
+    puts("PASS: RAW/YUV pools reserve 21/14 blocks at VCAP depth 3 across mirror changes and preserve SDK errors");
     for (fail_stage = GET_NULL; fail_stage <= CACHE; ++fail_stage) {
         for (fail_block = 1; fail_block <= COUNT; ++fail_block) {
             next = 0;
@@ -213,10 +213,11 @@ def main():
     source = fw.pipeline("liveview_internal.h")
     headers = source + (ROOT / "Correction/NUC/nuc.h").read_text(encoding="utf-8")
     headers += (ROOT / "ISP/VPE/vpe_mirror.h").read_text(encoding="utf-8")
+    headers += fw.pipeline("Processing/test_pattern.h")
     macros = re.findall(r"^#define (?:VCAP_OUTPUT_DEPTH|THERMAL_BUFFER_COUNT|RAW_INPUT_SLOT_COUNT|RAW_SCALE_PLANE_BYTES|"
-                        r"VPE_MIRROR_BUFFER_COUNT|NUC_GAIN_SHIFT|NUC_GAIN_ONE)\s+.+$", headers, re.M)
+                        r"VPE_MIRROR_BUFFER_COUNT|DISPLAY_TEST_PATTERN_BUFFER_COUNT|NUC_GAIN_SHIFT|NUC_GAIN_ONE)\s+.+$", headers, re.M)
     slot = re.search(r"typedef struct \{[^{}]*\} RAW_INPUT_SLOT;", source)
-    assert slot and len(macros) == 7
+    assert slot and len(macros) == 8
     fields = source[source.index("RAW_INPUT_SLOT raw_input_slots["):source.index("} VIDEO_LIVEVIEW;")]
     video = "typedef struct {\n" + fields.replace("UVC_OUTPUT uvc_output;", "") + "} VIDEO_LIVEVIEW;\n"
     # The two real buffer implementations run with the allocation and error mocks above.

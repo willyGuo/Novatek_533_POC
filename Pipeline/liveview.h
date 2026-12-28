@@ -20,6 +20,10 @@ typedef enum {
 int liveview_set_output_route(int route);
 int liveview_get_output_route(void);
 
+#define LIVEVIEW_TEST_PATTERN_MAX 10U
+/* 0 selects the camera. Positive numbers select a pattern for all active outputs. */
+const char *liveview_remote_test_pattern(unsigned pattern);
+
 static inline int liveview_fps_supported(long fps)
 {
 	return fps == LIVEVIEW_MIN_UVC_FPS || fps == LIVEVIEW_MAX_UVC_FPS;

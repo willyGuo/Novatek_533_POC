@@ -42,6 +42,7 @@ const VCOM_APP_EXEC vcom_app_operations[] = {
     {"ffc", "RUN", VCOM_OP_FFC_RUN, 0, 0},
     {"ffc", "SHADING", VCOM_OP_FFC_SHADING, 0, 0},
     {"liveview", "RESTART", VCOM_OP_LIVEVIEW_RESTART, 0, 0},
+    {"liveview", "TEST PATTERN", VCOM_OP_LIVEVIEW_TEST_PATTERN, 1, 1},
     {"firmware", "ENTER DFU", VCOM_OP_FIRMWARE_DFU, 0, 0},
 };
 const size_t vcom_app_operation_count = sizeof(vcom_app_operations)/sizeof(vcom_app_operations[0]);

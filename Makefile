@@ -106,6 +106,7 @@ SRC += \
 	Pipeline/Output/output_route.c \
 	Pipeline/Processing/display_pipeline.c \
 	Pipeline/Processing/raw_pipeline.c \
+	Pipeline/Processing/test_pattern.c \
 	Pipeline/Processing/tone_control.c \
 	Pipeline/liveview.c
 

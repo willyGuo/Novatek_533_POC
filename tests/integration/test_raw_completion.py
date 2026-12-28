@@ -112,14 +112,34 @@ static int mirror_reserved[2];
 static unsigned host_mask = 7U, host_failure_pull;
 static unsigned routes[3], dsi_submits, dsi_marks, dsi_fail_pull, last_colored;
 static const HD_VIDEO_FRAME *dsi_frame;
+static unsigned pattern_mask, pattern_completed;
+static int pattern_held;
+static int display_test_pattern_acquire(HD_VIDEO_FRAME *frame) {
+    assert(!pattern_held);
+    if (!(pattern_mask & (1U << (display_pulls - 1)))) return 0;
+    *frame = (HD_VIDEO_FRAME){.blk=17,.phy_addr={0x5000,0x6000}};
+    pattern_held = 1;
+    return 1;
+}
+static void display_test_pattern_complete(void) {
+    assert(pattern_held);
+    pattern_held = 0;
+    ++pattern_completed;
+}
 int output_route_get(void) {
     assert(display_pulls && display_pulls<=3);
     return routes[display_pulls-1];
 }
 int output_route_push_dsi(const HD_VIDEO_FRAME *frame) {
-    assert(last_colored==display_pulls && !jpeg_pending && frame->blk);
+    assert(!jpeg_pending && frame->blk);
     assert(frame->timestamp==(display_pulls==1 ? 97000U : 101000U));
-    assert(g_liveview_mirror ? mirror_held != 0 : display_stream->proc_lease.held);
+    if (pattern_held) {
+        assert(frame->blk==17 && !mirror_held && !display_stream->proc_lease.held);
+        assert(frame->count==(display_pulls==1 ? 97U : 101U));
+    } else {
+        assert(last_colored==display_pulls);
+        assert(g_liveview_mirror ? mirror_held != 0 : display_stream->proc_lease.held);
+    }
     dsi_frame=frame;
     ++dsi_submits;
     return dsi_fail_pull!=display_pulls;
@@ -199,6 +219,13 @@ static void expect_jpeg_frame(int *output, const HD_VIDEO_FRAME *out) {
 static HD_RESULT uvc_output_push_frame(int *output, HD_VIDEO_FRAME *out, UINT32 session) {
     assert(session == 40U + display_pulls);
     expect_jpeg_frame(output, out);
+    if (pattern_held) {
+        assert(out->blk==17 && !mirror_held && !display_stream->proc_lease.held);
+        assert(out->count==(display_pulls==1 ? 97U : 101U));
+        if (display_pulls==jpeg_submit_failure_pull) return HD_ERR_NG;
+        ++displayed;
+        return HD_OK;
+    }
     if (g_liveview_mirror)
         assert(mirror_held == 1 && out->blk == 2 && mirror_uv_alias);
     assert(display_stream->proc_lease.held);
@@ -229,6 +256,8 @@ static void reset_mirror_test(void) {
     memset(routes,0,sizeof(routes));
     dsi_submits=dsi_marks=dsi_fail_pull=last_colored=0;
     dsi_frame=NULL;
+    pattern_mask=pattern_completed=0;
+    pattern_held=0;
     jpeg_pending=NULL;
     display_release_failure=pseudo_failure_pull=mirror_failure_pull=jpeg_submit_failure_pull=jpeg_wait_failure=0;
 }
@@ -552,6 +581,41 @@ int main(void) {
     assert(dsi_submits==2 && dsi_marks==2 && jpeg_waits==2 && displayed==encoded_switch+2);
     assert(!mirror_held && !jpeg_pending && display_releases==3);
     puts("PASS: live UVC/DSI switching, DSI without a host and nonfatal display drops");
+
+    for (int mode=LIVEVIEW_OUTPUT_UVC;mode<=LIVEVIEW_OUTPUT_BOTH;++mode) {
+        display=(VIDEO_LIVEVIEW){.proc_path=1};
+        reset_mirror_test();
+        routes[0]=routes[1]=routes[2]=mode;
+        pattern_mask=7U;
+        const unsigned encoded=displayed, colors=pseudo_calls;
+        assert(raw_input_begin(&display,&input)==HD_OK);
+        display_pipeline_thread(&display);
+        assert(display_releases==3 && pattern_completed==3 && !pattern_held);
+        assert(dsi_submits==(mode == LIVEVIEW_OUTPUT_UVC ? 0U : 3U));
+        assert(displayed==encoded+(mode == LIVEVIEW_OUTPUT_DSI ? 0U : 3U));
+        assert(pseudo_calls==colors && !dsi_marks && !mirror_held);
+    }
+    display=(VIDEO_LIVEVIEW){.proc_path=1};
+    reset_mirror_test();
+    routes[0]=routes[1]=routes[2]=LIVEVIEW_OUTPUT_BOTH;
+    pattern_mask=2U; /* Camera, test pattern, camera again. */
+    const unsigned colors_before=pseudo_calls;
+    assert(raw_input_begin(&display,&input)==HD_OK);
+    display_pipeline_thread(&display);
+    assert(dsi_submits==3 && dsi_marks==2 && jpeg_waits==2 && pattern_completed==1);
+    assert(pseudo_calls==colors_before+2 && !pattern_held && !jpeg_pending && !mirror_held);
+
+    display=(VIDEO_LIVEVIEW){.proc_path=1};
+    reset_mirror_test();
+    pattern_mask=1U;
+    jpeg_submit_failure_pull=1;
+    before=fault_stops;
+    assert(raw_input_begin(&display,&input)==HD_OK);
+    display_pipeline_thread(&display);
+    assert(fault_stops==before+1 && pattern_held && !pattern_completed);
+    assert(!display.proc_lease.held && display_releases==1);
+    puts("PASS: one pattern for UVC and DSI, clean switching and JPEG failure retains the pattern lease");
+
     display=(VIDEO_LIVEVIEW){.proc_path=1};
     reset_mirror_test();
     host_mask=5U; /* First and third pulls have a host. The middle pull must retire the first JPEG. */

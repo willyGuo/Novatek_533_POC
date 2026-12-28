@@ -206,6 +206,7 @@ int app_list_commands(const char *module,char *out,size_t capacity)
         if (!strcmp(op->operation,"SNAPSHOT")) arguments=" [stage]";
         else if (!strcmp(op->operation,"RECORD")) arguments=" <stage> <count> [BPR]";
         else if (op->action == VCOM_OP_NUC_CAPTURE || op->action == VCOM_OP_NUC_FINISH) arguments=" <LOW|HIGH>";
+        else if (op->action == VCOM_OP_LIVEVIEW_TEST_PATTERN) arguments=" <0-10>";
         snprintf(text,sizeof(text),"EXEC %s %s%s",op->module,op->operation,arguments);
         if (app_list_item(out,capacity,&used,&first,text)) return -1;
     }
@@ -288,7 +289,7 @@ int app_status_json(const char *module,char *out,size_t capacity)
         return n<0 || (size_t)n>=capacity ? -1 : 0;
     }
     const char *const liveview[]={"liveview","fps","liveview_mirror","pseudo_color_mode",
-        "output_route_active","dsi_submitted","dsi_dropped","dsi_error",NULL};
+        "output_route_active","dsi_submitted","dsi_dropped","dsi_error","test_pattern",NULL};
     const char *const nuc[]={"nuc_active","nuc_table_loaded","nuc_phase",NULL};
     const char *const ffc[]={"ffc","ffc_ready","shutter_calibrating",NULL};
     const char *const raw[]={"capture_busy","recording","saved","skipped","target","reason",NULL};

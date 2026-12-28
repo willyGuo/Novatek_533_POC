@@ -638,6 +638,22 @@ static void execute_operation(uint32_t id, const VCOM_APP_COMMAND *cmd)
         /* A separate worker owns Restart; never join the CDC RX thread from itself. */
         else if (!response(id,"{\"ok\":true,\"accepted\":\"restart\",\"reconnect_required\":true}")) liveview_restart();
         break;
+    case VCOM_OP_LIVEVIEW_TEST_PATTERN: {
+        uint32_t pattern;
+        if (number(cmd->arguments[0], &pattern)) {
+            error_response(id,"INVALID_TEST_PATTERN");
+            break;
+        }
+        const char *error = liveview_remote_test_pattern(pattern);
+        if (error) {
+            error_response(id,error);
+            break;
+        }
+        char json[128];
+        snprintf(json,sizeof(json),"{\"ok\":true,\"test_pattern\":%" PRIu32 ",\"persistent\":false}",pattern);
+        response(id,json);
+        break;
+    }
     case VCOM_OP_FIRMWARE_DFU:
         execute_firmware_dfu(id);break;
     }

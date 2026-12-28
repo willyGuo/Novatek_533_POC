@@ -13,6 +13,7 @@
 */
 #include "../liveview_internal.h"
 #include "buffer_pool.h"
+#include "../Processing/test_pattern.h"
 #include "../../ISP/VPE/vpe_mirror.h"
 #include "vendor_videocapture.h"
 #include "../../Correction/TDC/tdc_files.h"
@@ -35,9 +36,10 @@ HD_RESULT mem_init(void)
 	HD_COMMON_MEM_INIT_CONFIG mem_cfg = { .pool_info = {
 		/* Match the parallel capture sample: two capture blocks plus the output queue. */
 		common_pool(raw_bytes, 2U + VCAP_OUTPUT_DEPTH + THERMAL_BUFFER_COUNT + RAW_INPUT_SLOT_COUNT),
-		/* Reserve space for LCD scanout and queued frames before CFG loads.
-		 * VideoOut holds VB references independently of VPE and JPEG. */
-		common_pool(yuv_bytes, 6U + VPE_MIRROR_BUFFER_COUNT + 3U),
+		/* Allow for LCD scanout and queued frames, and reserve blocks for
+		 * changing the shared test pattern while the current frame is in use. */
+		common_pool(yuv_bytes, 6U + VPE_MIRROR_BUFFER_COUNT + 3U +
+			DISPLAY_TEST_PATTERN_BUFFER_COUNT),
 		/* Two TDC coefficient tables, two correction banks and GFX scratch. */
 		common_pool(TDC_TABLE_BYTES, 5),
 		/* IVE pseudo color: 256-byte Y LUT and tightly packed Y output. */

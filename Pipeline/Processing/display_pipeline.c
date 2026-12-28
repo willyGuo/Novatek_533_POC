@@ -14,6 +14,7 @@
 #include "../liveview_internal.h"
 #include "../Buffer/frame_sync.h"
 #include "display_pipeline.h"
+#include "test_pattern.h"
 #include "../../ISP/Pseudo/pseudo.h"
 #include "../../ISP/VPE/vpe_mirror.h"
 #include "vendor_videoprocess.h"
@@ -224,22 +225,33 @@ void *display_pipeline_thread(void *arg)
 			continue;
 		}
 
+		/* Select the NV12 source once for both outputs. Camera frame timing
+		 * also paces the test pattern and timestamps each JPEG submission. */
+		HD_VIDEO_FRAME pattern;
+		const int use_pattern = display_test_pattern_acquire(&pattern);
 		HD_VIDEO_FRAME *mirrored = NULL;
 		HD_VIDEO_FRAME *display = &proc_frame;
 		int separate_output = 0;
-		if (mirror_enabled) {
-			ret = vpe_mirror_process(&proc_frame, &mirrored, &separate_output);
-			if (ret != HD_OK) {
-				printf("VPE mirror process failed=%d; stopping display worker\n", ret);
-				liveview_request_fault_stop(stream, 0);
-				break;
+		int color_result = 0;
+		if (use_pattern) {
+			pattern.timestamp = proc_frame.timestamp;
+			pattern.count = proc_frame.count;
+			display = &pattern;
+			if (liveview_proc_release(stream) != HD_OK) break;
+		} else {
+			if (mirror_enabled) {
+				ret = vpe_mirror_process(&proc_frame, &mirrored, &separate_output);
+				if (ret != HD_OK) {
+					printf("VPE mirror process failed=%d; stopping display worker\n", ret);
+					liveview_request_fault_stop(stream, 0);
+					break;
+				}
+				display = mirrored;
+				if (separate_output && liveview_proc_release(stream) != HD_OK) break;
 			}
-			display = mirrored;
-			if (separate_output && liveview_proc_release(stream) != HD_OK) break;
+			/* Prepare this frame while JPEG reads the previous mirror slot. */
+			color_result = PseudoColor_YUV420(display);
 		}
-
-		/* Prepare this frame while JPEG reads the previous mirror slot. */
-		int color_result = PseudoColor_YUV420(display);
 		if (liveview_retire_mirrored_jpeg(stream, &pending) != HD_OK) break;
 		if (color_result != 0) {
 			printf("PseudoColor YUV processing failed; frame dropped\n");
@@ -259,6 +271,7 @@ void *display_pipeline_thread(void *arg)
 				continue;
 			}
 		}
+		if (use_pattern) display_test_pattern_complete();
 		if (mirrored && liveview_release_mirrored_frame(stream, mirrored) != HD_OK) break;
 		if (liveview_proc_release(stream) != HD_OK) break;
 	}

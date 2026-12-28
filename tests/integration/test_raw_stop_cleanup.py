@@ -68,6 +68,10 @@ static HD_RESULT uvc_output_stop(UVC_OUTPUT *output) {
 }
 static int fail_dsi;
 static HD_RESULT output_route_stop(void) { assert(encoder_quiescent); return fail_dsi ? -25 : HD_OK; }
+static HD_RESULT display_test_pattern_stop(void) {
+    assert(encoder_quiescent && !fail_dsi);
+    return HD_OK;
+}
 static HD_RESULT vpe_mirror_stop(void) {
     assert(!fail_dsi);
     assert(encoder_quiescent);

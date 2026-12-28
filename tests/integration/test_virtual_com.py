@@ -248,6 +248,10 @@ int liveview_remote_status(char *p,size_t n) {
     snprintf(p,n,"{\"ok\":true,\"liveview\":true,\"gamma\":false,\"shutter\":\"open\",\"nuc_phase\":%d}",nuc_phase);
     return 0;
 }
+const char *liveview_remote_test_pattern(unsigned pattern) {
+    (void)pattern;
+    return "LIVEVIEW_REQUIRED";
+}
 const char *liveview_remote_nuc(LIVEVIEW_NUC_ACTION action, void *destination) {
     if (action == LIVEVIEW_NUC_START) {
         nuc_phase = NUC_WAIT_LOW;

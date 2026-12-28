@@ -184,13 +184,19 @@ SET sensor cint 0x0005
 | 指令 | 內容 |
 |---|---|
 | `GET system status` | 整體狀態與 firmware，包含目前 AGC 模式 |
-| `GET liveview status` | liveview、fps、liveview_mirror、pseudo_color_mode、output_route_active、dsi_submitted、dsi_dropped、dsi_error |
+| `GET liveview status` | liveview、fps、liveview_mirror、pseudo_color_mode、output_route_active、dsi_submitted、dsi_dropped、dsi_error、test_pattern |
 | `GET liveview tone_curve` | ISP API 讀回 Tone Curve 開關、模式、Y/V 混合及手動節點 |
 | `GET nuc status` | nuc_active、nuc_table_loaded、nuc_phase |
 | `GET tdc status` | tdc_active、sensor_active、lens_active、sensor_table_loaded、lens_table_loaded、interval_sec、sensor_reference_temperature_c、lens_reference_temperature_c、reference_update_pending |
 | `GET tdc diagnostic` | 10 點虛擬 TDC CPU 與 GFX 比對診斷 |
 | `GET ffc status` | ffc、ffc_ready、shutter_calibrating |
 | `GET raw status` | capture_busy、recording、saved、skipped、target、reason |
+
+### Test Pattern
+
+`EXEC liveview TEST PATTERN <0-10>` 在 UVC 和 MIPI DSI 分流前切換影像來源。`1`～`10` 選擇 12/26 範例的 640×480 NV12 灰階圖樣，`0` 恢復正常熱影像。任何輸出模式皆可使用，雙輸出時 DSI 與 UVC 的 MJPEG 編碼器接收同一張 NV12 圖樣。
+
+成功回覆含 `test_pattern` 和 `persistent:false`，`GET liveview status` 也會顯示目前選擇。切換輸出路徑會沿用目前的圖樣。停止 Liveview 會將選擇歸零，停止時送指令會回覆 `LIVEVIEW_REQUIRED`。
 
 ### Tone Curve 讀回
 

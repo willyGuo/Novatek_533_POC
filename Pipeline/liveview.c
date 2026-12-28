@@ -37,6 +37,7 @@
 #include "../Enhancement/Gamma/gamma.h"
 #include "../Device/Shutter/shutter.h"
 #include "Output/output_route.h"
+#include "Processing/test_pattern.h"
 #include "vendor_gfx.h"
 
 UINT32 g_fps = LIVEVIEW_MIN_UVC_FPS;
@@ -592,6 +593,8 @@ static HD_RESULT liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)
     if (ret != HD_OK) { printf("UVC output stop failed=%d; retry Stop\n", ret); goto failed; }
 	ret = output_route_stop();
 	if (ret != HD_OK) { printf("DSI stop failed=%d; retain buffers and retry Stop\n", ret); goto failed; }
+	ret = display_test_pattern_stop();
+	if (ret != HD_OK) { printf("Test pattern cleanup failed=%d; retry Stop\n", ret); goto failed; }
 	ret = vpe_mirror_stop();
 	if (ret != HD_OK) {
 		printf("VPE cleanup failed=%d; retain buffers, retry Liveview Stop\n", ret);

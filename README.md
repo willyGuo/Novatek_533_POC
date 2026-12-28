@@ -182,6 +182,12 @@ q. Quit
 3. 切到 `1`，確認只有面板收到新影像，Virtual COM 仍能回應。切回 `0` 檢查 UVC。分別測試 30／60 FPS、鏡像、FFC、重啟後的保存值及連續切換，測完恢復原設定。
 4. `output_route_active` 是目前路徑。`dsi_submitted` 和 `dsi_dropped` 記錄本次 Liveview 成功提交和失敗次數，`dsi_error` 是最近的 HDAL 結果。提交成功仍需檢查面板或接收端。切換時啟動面板失敗會拒絕寫入。開機啟動 DSI 失敗或連續 30 次送幀失敗會退回 UVC，保留原 CFG，可修復後再按 **Write** 重試。
 
+### Test Pattern
+
+Liveview 運行中，UART 從 **1. Liveview → 6. Test pattern** 輸入 `1`～`10` 選圖樣，輸入 `0` 回到熱影像。Toolkit 的 **Serial Terminal** 可送 `EXEC liveview TEST PATTERN 7`，切回時送 `EXEC liveview TEST PATTERN 0`。
+
+影像來源在 UVC 和 DSI 分流前選定。UVC Only、MIPI DSI Only 與雙輸出都可使用，雙輸出時兩路使用同一張 NV12 圖樣。重啟 Liveview 後回到熱影像。
+
 ### 操作選單
 
 Liveview 在程式啟動時已完成初始化，RAW pipeline 在工作 thread 中執行。選單用來查看或控制整條 pipeline：
@@ -193,6 +199,7 @@ Liveview menu
 3. Shutter control
 4. Snapshot RAW
 5. Recording RAW
+6. Test pattern
 7. Read current Tone Curve
 0. Back
 ```
@@ -601,7 +608,7 @@ VCAP、VideoProc 和 VPE 鏡像流程使用 `Pipeline/Buffer/frame_lease.h` 記�
 
 開啟預覽時，每個影格在鏡像處理前記下目前的 UVC session。JPEG 完成時核對 timestamp，複製和交付 USB 時核對 session。關閉再重開預覽會丟棄尚未交付的舊影格。每次最多一張 YUV 送入 JPEG，等待上限為 500 ms。逾時會停止管線並保留 YUV／VPE output，直到編碼器成功停止。實際 USB 重連、JPEG timestamp 和 FPS 仍需上板驗證。
 
-共用記憶體池配置 21 個 RAW block 與 11 個 YUV block。RAW 配置包含 14 個熱影像處理緩衝區、2 個 RAWALL 輸入位置，並依 SDK 平行擷取範例為 VCAP 預留 `2 + VCAP_OUTPUT_DEPTH` 個 block。輸出佇列深度為 3，因此 VCAP 預留 5 個 block。YUV 配置包含 2 個鏡像輸出位置，以及預留給 VideoOut 的 3 個 block，額外影像空間約 1.32 MiB，另計 SDK metadata 與對齊。初始化早於讀取 CFG，因此所有模式均預留。
+共用記憶體池配置 21 個 RAW block 與 14 個 YUV block。RAW 配置包含 14 個熱影像處理緩衝區、2 個 RAWALL 輸入位置，並依 SDK 平行擷取範例為 VCAP 預留 `2 + VCAP_OUTPUT_DEPTH` 個 block。輸出佇列深度為 3，因此 VCAP 預留 5 個 block。YUV 配置包含原有的 6 個 block、2 個鏡像輸出位置、3 個 VideoOut block 與 3 個 Test Pattern block。Test Pattern 新增的 3 個 block 約需 1.32 MiB 影像空間，另計 SDK metadata 與對齊。初始化早於讀取 CFG，因此所有模式均預留。
 
 停止時依序釋放資源。若模組、ISP、記憶體池或 HDAL common 釋放失敗，UART 會提示重試 Stop，並保留尚未完成的步驟。後續重試會略過已釋放的資源。
 
@@ -841,7 +848,7 @@ LUT 參數修改會保存至 CFG。調整未生效的增益參數時，背景建
 | 操作 | 作用 |
 |---|---|
 | 調整 Enable、滑桿或數值 | 透過 `IQT_ITEM_GAMMA_PARAM` 即時預覽，不寫檔。數值範圍為 0.10～3.00，間距 0.05 |
-| Read | 把已儲存值帶回控制項。Active 仍顯示當前預覽，Saved 顯示持久化設定 |
+| Read | 讀取已儲存的 Gamma 曲線與開關，若與預覽不同，立即套用至 ISP 並同步控制項。保留原有 CFG |
 | Write | 同時保存開關與曲線到 ISP CFG 的 `[GAMMA]`，可立即使用，無須重啟 |
 | Liveview Restart 或重新開機 | 從 ISP CFG 重新載入，捨棄未保存的預覽 |
 

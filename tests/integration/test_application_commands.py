@@ -37,13 +37,21 @@ int app_config_set_remote(const char *key,const char *value) {
 }
 '''
 STATUS = r'''
+static unsigned test_pattern;
+static int pattern_liveview_running = 1;
+const char *liveview_remote_test_pattern(unsigned pattern) {
+    if (pattern > LIVEVIEW_TEST_PATTERN_MAX) return "INVALID_TEST_PATTERN";
+    if (!pattern_liveview_running) return "LIVEVIEW_REQUIRED";
+    test_pattern = pattern;
+    return NULL;
+}
 int liveview_remote_status(char *p,size_t n) {
     snprintf(p,n,"{\"ok\":true,\"liveview\":true,\"fps\":30,\"liveview_mirror\":0,\"pseudo_color_mode\":0,"
-        "\"output_route_active\":2,\"dsi_submitted\":123,\"dsi_dropped\":4,\"dsi_error\":0,"
+        "\"output_route_active\":2,\"dsi_submitted\":123,\"dsi_dropped\":4,\"dsi_error\":0,\"test_pattern\":%u,"
         "\"agc\":\"weighted\",\"gamma\":%s,\"ffc\":true,\"ffc_ready\":true,\"capture_busy\":false,"
         "\"nuc_active\":true,\"nuc_table_loaded\":true,\"nuc_phase\":%d,\"recording\":false,"
         "\"shutter\":\"%s\",\"shutter_calibrating\":false,\"saved\":0,\"skipped\":0,\"target\":30,\"reason\":\"\"}",
-        gamma_enabled ? "true" : "false",nuc_phase,shutter_value);
+        test_pattern,gamma_enabled ? "true" : "false",nuc_phase,shutter_value);
     return 0;
 }
 '''
@@ -109,6 +117,17 @@ int main(int argc,char **argv)
     rx("@177 GET tdc diagnostic\r\n");wait_reply(177,"TDC_DIAGNOSTIC_LIVEVIEW_REQUIRED");
     mock_tdc_ready=1;
     rx("@6000 LIST liveview commands\r\n");wait_reply(6000,"GET liveview tone_curve");
+    assert(strstr(reply,"EXEC liveview TEST PATTERN <0-10>"));
+    rx("@6110 EXEC liveview TEST PATTERN 7\r\n");wait_reply(6110,"\"test_pattern\":7");
+    assert(strstr(reply,"\"persistent\":false"));
+    rx("@6111 GET liveview status\r\n");wait_reply(6111,"\"test_pattern\":7");
+    rx("@6112 EXEC liveview TEST PATTERN 11\r\n");wait_reply(6112,"INVALID_TEST_PATTERN");
+    rx("@6113 EXEC liveview TEST PATTERN a\r\n");wait_reply(6113,"INVALID_TEST_PATTERN");
+    rx("@6114 EXEC liveview TEST PATTERN\r\n");wait_reply(6114,"BAD_REQUEST");
+    rx("@6115 EXEC liveview TEST PATTERN 0\r\n");wait_reply(6115,"\"test_pattern\":0");
+    pattern_liveview_running=0;
+    rx("@6116 EXEC liveview TEST PATTERN 10\r\n");wait_reply(6116,"LIVEVIEW_REQUIRED");
+    pattern_liveview_running=1;
     rx("@6101 GET liveview performance\r\n");wait_reply(6101,"UNKNOWN_PARAMETER");
     rx("@6001 GET liveview tone_curve\r\n");wait_reply(6001,"\"manual_right\"");
     tone_read_state=1;
@@ -240,6 +259,10 @@ int main(int argc,char **argv)
     rx("@6302 SET gamma preview 1.50 1\r\n");wait_reply(6302,"\"persistent\":false");
     assert(mock_isp.gamma.manual_lut[64] == 644);
     rx("@6303 GET gamma value\r\n");wait_reply(6303,"\"saved_value\":0.70");
+    /* Toolkit Read restores the saved ISP curve only after the read-only query. */
+    assert(mock_isp.gamma.manual_lut[64] == 644);
+    rx("@6311 SET gamma preview keep 1\r\n");wait_reply(6311,"\"persistent\":false");
+    assert(mock_isp.gamma.enable && !memcmp(mock_isp.gamma.manual_lut,base.lut,sizeof(base.lut)));
     rx("@6304 SET gamma value 1.50 1\r\n");wait_reply(6304,"\"saved_value\":1.50");
     rx("@6305 SET gamma value 1.53 1\r\n");wait_reply(6305,"GAMMA_INVALID_VALUE");
     rx("@6306 SET gamma value 1.5 3\r\n");wait_reply(6306,"GAMMA_INVALID_VALUE");
@@ -504,6 +527,7 @@ def main():
         assert (tmp / "isp.cfg.bak").read_bytes() == profile.read_bytes()
         assert replies[6302]["curve"]["value"] == 1.5 and not replies[6302]["persistent"]
         assert replies[6303]["value"] == 0.7 and replies[6303]["curve"]["value"] == 1.5
+        assert replies[6311]["curve"]["value"] == replies[6311]["curve"]["saved_value"] == 0.7
         assert replies[6304]["persistent"] and replies[6304]["curve"]["saved_value"] == 1.5
         assert replies[6308]["value"] == 1.5 and replies[6308]["curve"]["value"] == 0.5
         schema = replies[101]["settings"]

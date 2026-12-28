@@ -16,6 +16,7 @@
 #include "../../Pipeline/Diagnostics/pipeline_profile.h"
 #include "../../Pipeline/Export/export_status.h"
 #include "../../Pipeline/Output/output_route.h"
+#include "../../Pipeline/Processing/test_pattern.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -229,6 +230,7 @@ int liveview_menu_run(void)
 		printf("3. Shutter control\n");
 		printf("4. Snapshot RAW\n");
 		printf("5. Recording RAW\n");
+		printf("6. Test pattern\n");
 		printf("7. Read current Tone Curve\n");
 		printf("0. Back\n");
 		printf("----------------------------------------\n");
@@ -247,6 +249,7 @@ int liveview_menu_run(void)
 				OUTPUT_ROUTE_STATUS status = output_route_status();
 				printf("Output=%d (0 UVC, 1 MIPI DSI, 2 Both), DSI submitted=%u dropped=%u error=%d\n",
 				       status.route, status.submitted, status.dropped, status.error);
+				printf("Test pattern=%u (0 Camera)\n", display_test_pattern_get());
 			}
 			raw_profile_print();
 			break;
@@ -267,6 +270,17 @@ int liveview_menu_run(void)
 		case 5:
 			ret = liveview_raw_recording_menu_run();
 			break;
+
+		case 6: {
+			printf("Video source (0 Camera, 1-%u Test pattern, q to cancel)\n",
+			       LIVEVIEW_TEST_PATTERN_MAX);
+			int pattern = menu_read_option();
+			if (pattern < 0) break;
+			const char *error = liveview_remote_test_pattern((unsigned)pattern);
+			if (error) printf("%s\n", error);
+			else printf("Video source set to %d (0 Camera)\n", pattern);
+			break;
+		}
 
         case 7: {
             LIVEVIEW_TONE_CURVE curve;
