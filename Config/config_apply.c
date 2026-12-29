@@ -102,7 +102,7 @@ int app_config_disable_agc(void)
     return ret;
 }
 
-int app_config_update_text_impl(const char *key, const char *value_text)
+int app_config_update_text_impl(const char *key, const char *value_text, OUTPUT_ERROR *error)
 {
 	APP_CONFIG_VALUES old_config;
 	int ret;
@@ -133,25 +133,39 @@ int app_config_update_text_impl(const char *key, const char *value_text)
     }
 	/* Probe the panel before persisting a live change. A failed boot may have
 	 * fallen back to UVC, so roll back to the actual route, not the old CFG. */
-	const int switching = !strcmp(key, "output_route");
+	const int route_change = !strcmp(key, "output_route");
+	const int source_change = !strcmp(key, "mipi_source");
+	const int switching = source_change || route_change;
 	if (switching && g_app_config_uploaded) {
 		g_app_config = old_config;
+		error->code = "OUTPUT_CFG_RESTART_REQUIRED";
 		printf("Reload the uploaded CFG before changing video output\n");
 		return -1;
 	}
 	const int previous_route = switching ? liveview_get_output_route() : LIVEVIEW_OUTPUT_UVC;
-	if (switching && liveview_set_output_route(g_app_config.output_route) != 0) {
+	/* Changing the image must not retry a failed DSI route during UVC fallback. */
+	const int next_route = route_change ? g_app_config.output_route : previous_route;
+	if (switching && liveview_set_output_route(next_route, g_app_config.mipi_source, error) != 0) {
 		g_app_config = old_config;
 		return -1;
 	}
 	if (app_config_save() != 0) {
 		g_app_config = old_config;
-		if (switching && liveview_set_output_route(previous_route) != 0)
-			printf("Output rollback failed. Check Liveview Status.\n");
+		if (switching) {
+			if (liveview_set_output_route(previous_route, old_config.mipi_source, error) != 0) {
+				error->code = "OUTPUT_CFG_RESTORE_FAILED";
+				printf("Output rollback failed. Check Liveview Status.\n");
+			} else {
+				error->code = "OUTPUT_CFG_SAVE_FAILED";
+			}
+		}
 		return -1;
 	}
 	if (switching) {
-		printf("Saved output: %s\n", output_names[g_app_config.output_route]);
+		/* A failed panel switch or CFG save must keep the old pattern. */
+		if (source_change) liveview_clear_test_pattern();
+		printf("Saved output: %s, MIPI source=%d\n",
+		       output_names[g_app_config.output_route], g_app_config.mipi_source);
 		return 0;
 	}
 

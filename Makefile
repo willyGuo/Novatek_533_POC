@@ -101,7 +101,10 @@ SRC += \
 	Pipeline/Export/snapshot.c \
 	Pipeline/Input/atto640_input.c \
 	Pipeline/Input/video_capture.c \
+	Pipeline/Output/DSI/dsi_frame.c \
 	Pipeline/Output/DSI/dsi_output.c \
+	Pipeline/Output/DSI/dsi_video.c \
+	Pipeline/Output/DSI/mipi_raw.c \
 	Pipeline/Output/UVC/uvc_output.c \
 	Pipeline/Output/output_route.c \
 	Pipeline/Processing/display_pipeline.c \

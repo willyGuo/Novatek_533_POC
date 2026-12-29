@@ -2,27 +2,25 @@
 #define LIVEVIEW_H
 #include <stddef.h>
 #include <stdint.h>
+#include "Output/output_types.h"
 #include "../Device/Sensor/ATTO640/atto640_register.h"
 #include "../Correction/TDC/tdc_diagnostic.h"
 
-/* Sensor timing is fixed. The configured FPS controls APP sampling and UVC. */
+/* Sensor timing is fixed. The configured FPS paces both UVC and MIPI. */
 #define LIVEVIEW_CAPTURE_FPS 60U
 #define LIVEVIEW_MIN_UVC_FPS 30U
 #define LIVEVIEW_MAX_UVC_FPS 60U
 
-typedef enum {
-    LIVEVIEW_OUTPUT_UVC = 0,
-    LIVEVIEW_OUTPUT_DSI = 1,
-    LIVEVIEW_OUTPUT_BOTH = 2
-} LIVEVIEW_OUTPUT_ROUTE;
-
 /* The host command and UART paths hold liveview_control_lock while updating CFG. */
-int liveview_set_output_route(int route);
+int liveview_set_output_route(int route, int source, OUTPUT_ERROR *error);
 int liveview_get_output_route(void);
 
 #define LIVEVIEW_TEST_PATTERN_MAX 10U
-/* 0 selects the camera. Positive numbers select a pattern for all active outputs. */
+/* Positive patterns replace MIPI RAW with video on all active outputs.
+ * Zero only clears the runtime pattern, leaving a RAW selection alone. */
 const char *liveview_remote_test_pattern(unsigned pattern);
+/* Called under the control lock after a successful video/RAW source write. */
+void liveview_clear_test_pattern(void);
 
 static inline int liveview_fps_supported(long fps)
 {

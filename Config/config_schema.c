@@ -190,6 +190,10 @@ int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char *value
 		if (cfg_parse_long(value, &int_value) || int_value < LIVEVIEW_OUTPUT_UVC ||
 		    int_value > LIVEVIEW_OUTPUT_BOTH) return -1;
 		config->output_route = (int)int_value;
+	} else if (!strcmp(key, "mipi_source")) {
+		if (cfg_parse_long(value, &int_value) || int_value < 0 || int_value > LIVEVIEW_MIPI_BPR)
+			return -1;
+		config->mipi_source = (int)int_value;
 	} else if (strcmp(key, "liveview_mirror") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0 ||
 		    (int_value != 0 && int_value != 1)) return -1;
@@ -279,16 +283,17 @@ size_t app_config_setting_count(void) { return sizeof(config_settings)/sizeof(co
 const APP_CONFIG_SETTING *app_config_setting(size_t index)
 { return index<app_config_setting_count() ? &config_settings[index] : NULL; }
 
-int app_config_set_remote(const char *key,const char *text)
+int app_config_set_remote(const char *key,const char *text,OUTPUT_ERROR *error)
 {
     const APP_CONFIG_SETTING *setting=NULL;
     char *end;
     double value;
+    *error = (OUTPUT_ERROR){0};
     if (!key || !text) return -1;
     for (size_t i=0;i<app_config_setting_count();++i)
         if (!strcmp(key,config_settings[i].key)) { setting=&config_settings[i]; break; }
     if (!setting) return -1;
     errno=0; value=strtod(text,&end);
     if (end==text || *end || errno || !isfinite(value) || value<setting->minimum || value>setting->maximum) return -1;
-    return app_config_update_text(key,text);
+    return cfg_update_text(key,text,error);
 }

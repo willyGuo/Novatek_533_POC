@@ -19,7 +19,7 @@ typedef uint64_t UINT64;
 typedef uintptr_t UINTPTR, HD_COMMON_MEM_VB_BLK;
 typedef int AGC_WEIGHTED_WORKER, AGC_WEIGHTED_TONE, TEMPORAL_NR, NR_WORKER;
 typedef struct { unsigned ddr_id, type, blk_size, blk_cnt; } HD_COMMON_MEM_POOL_INFO;
-typedef struct { HD_COMMON_MEM_POOL_INFO pool_info[5]; } HD_COMMON_MEM_INIT_CONFIG;
+typedef struct { HD_COMMON_MEM_POOL_INFO pool_info[6]; } HD_COMMON_MEM_INIT_CONFIG;
 #define HD_OK 0
 #define HD_ERR_NG (-1)
 #define HD_COMMON_MEM_VB_INVALID_BLK ((UINTPTR)-1)
@@ -52,9 +52,10 @@ static int hd_common_mem_init(const HD_COMMON_MEM_INIT_CONFIG *cfg) {
     assert(VCAP_OUTPUT_DEPTH == 3 && COUNT == 16);
     assert(cfg->pool_info[0].blk_cnt == COUNT + 2U + VCAP_OUTPUT_DEPTH);
     assert(cfg->pool_info[0].blk_size == 32 + 4 + 4 + ATTO640_INPUT_POOL_WIDTH * RAW_SIZE_H * 2U);
-    assert(cfg->pool_info[1].blk_cnt == 14);
+    assert(cfg->pool_info[1].blk_cnt == 11);
     assert(cfg->pool_info[2].blk_cnt == 5);
-    for (unsigned i = 0; i < 5; ++i) {
+    assert(cfg->pool_info[5].blk_cnt == 4 && cfg->pool_info[5].blk_size == 1280 * 480 * 3 / 2 + 32);
+    for (unsigned i = 0; i < 6; ++i) {
         assert(cfg->pool_info[i].type == HD_COMMON_MEM_COMMON_POOL);
         assert(cfg->pool_info[i].ddr_id == DDR_ID0);
     }
@@ -155,7 +156,7 @@ int main(void) {
         mem_error = 0;
         assert(mem_init() == HD_OK && mem_exit() == HD_OK);
     }
-    puts("PASS: RAW/YUV pools reserve 21/14 blocks at VCAP depth 3 across mirror changes and preserve SDK errors");
+    puts("PASS: RAW/YUV pools reserve 21/11 blocks at VCAP depth 3 across mirror changes and preserve SDK errors");
     for (fail_stage = GET_NULL; fail_stage <= CACHE; ++fail_stage) {
         for (fail_block = 1; fail_block <= COUNT; ++fail_block) {
             next = 0;
@@ -224,7 +225,7 @@ def main():
     pool = re.search(r"#define VCAP_BLOCK_BYTES .+?(?=\n\n)", source, re.S)[0] + "\n"
     pool += re.sub(r'^#include .+$', '', fw.pipeline("Buffer/buffer_pool.c"), flags=re.M)
     frames = re.sub(r'^#include .+$', '', fw.pipeline("Buffer/thermal_buffer.c"), flags=re.M)
-    code = "\n".join([HDAL, *macros, slot.group(), video, MOCK, pool, frames, CASES])
+    code = "\n".join([HDAL, fw.pipeline("Output/DSI/mipi_format.h"), *macros, slot.group(), video, MOCK, pool, frames, CASES])
     with tempfile.TemporaryDirectory(prefix="thermal_buffers_") as tmp:
         unit = Path(tmp) / "thermal_buffers.c"
         unit.write_text(code, encoding="utf-8")

@@ -21,6 +21,7 @@
 #include "../../Enhancement/Gamma/gamma.h"
 #include "../../Device/Shutter/shutter.h"
 #include "../../Pipeline/Output/output_route.h"
+#include "../../Pipeline/Output/DSI/dsi_output.h"
 #include "../../Pipeline/Processing/test_pattern.h"
 
 int liveview_remote_status(char *out,size_t capacity)
@@ -33,12 +34,13 @@ int liveview_remote_status(char *out,size_t capacity)
         shutter_state == GPIO_SHUTTER_CLOSED ? "closed" : "unknown";
     OUTPUT_ROUTE_STATUS display = output_route_status();
     int n=snprintf(out,capacity,"{\"ok\":true,\"liveview\":%s,\"fps\":%u,\"liveview_mirror\":%d,\"pseudo_color_mode\":%d,\"agc\":\"%s\",\"gamma\":%s,\"ffc\":%s,\"ffc_ready\":%s,\"capture_busy\":%s,"
-        "\"output_route_active\":%d,\"dsi_submitted\":%u,\"dsi_dropped\":%u,\"dsi_error\":%d,\"test_pattern\":%u,"
+        "\"output_route_active\":%d,\"dsi_submitted\":%u,\"dsi_dropped\":%u,\"dsi_error\":%d,\"test_pattern\":%u,\"mipi_source_active\":%u,\"mipi_raw_skipped\":%u,\"mipi_raw_mode\":%d,"
         "\"nuc_active\":%s,\"nuc_table_loaded\":%s,\"nuc_phase\":%d,"
         "\"recording\":%s,\"shutter\":\"%s\",\"shutter_calibrating\":%s,\"saved\":%llu,\"skipped\":%llu,\"target\":%llu,\"reason\":\"%s\"}",
         running?"true":"false",liveview_get_fps(),liveview_get_mirror(),pseudo_get_mode(),agc_mode_name(agc_mode_get()),gamma_is_enabled()?"true":"false",ffc_is_enabled()?"true":"false",
         ffc_table_is_ready()?"true":"false",raw.capture_busy?"true":"false",
         display.route,display.submitted,display.dropped,display.error,display_test_pattern_get(),
+        display.mipi_source,display.raw_skipped,dsi_output_panel_mode(),
         running && nuc_is_enabled() && !liveview_manual_calibration_busy()?"true":"false",
         running && nuc_table_is_loaded()?"true":"false",nuc_calibration_phase(),
         raw.active?"true":"false",shutter,
@@ -56,21 +58,6 @@ int liveview_remote_shutter(int open)
     ret = liveview_is_running() ? liveview_manual_shutter_command(open) : -1;
     liveview_control_unlock();
     return ret;
-}
-
-const char *liveview_remote_test_pattern(unsigned pattern)
-{
-    if (pattern > LIVEVIEW_TEST_PATTERN_MAX) return "INVALID_TEST_PATTERN";
-    liveview_control_lock();
-    if (!liveview_is_running()) {
-        liveview_control_unlock();
-        return "LIVEVIEW_REQUIRED";
-    }
-    HD_RESULT ret = display_test_pattern_set(pattern);
-    liveview_control_unlock();
-    if (ret == HD_OK) return NULL;
-    printf("Display test pattern %u failed=%d\n", pattern, ret);
-    return "TEST_PATTERN_FAILED";
 }
 
 int liveview_remote_gamma(int enabled)

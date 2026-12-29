@@ -20,6 +20,7 @@ void cfg_reset_sensor_overrides(APP_CONFIG_VALUES *config);
 void cfg_initialize_from_runtime(void);
 void cfg_profile_defaults(APP_CONFIG_VALUES *config);
 int cfg_apply_runtime(const APP_CONFIG_VALUES *config);
-int app_config_update_text_impl(const char *key, const char *value_text);
+int cfg_update_text(const char *key, const char *value, OUTPUT_ERROR *error);
+int app_config_update_text_impl(const char *key, const char *value_text, OUTPUT_ERROR *error);
 
 #endif

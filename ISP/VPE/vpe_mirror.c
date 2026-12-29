@@ -9,7 +9,7 @@
 typedef struct {
  HD_COMMON_MEM_VB_BLK block;
  FRAME_LEASE output;
- int reserved, displayed;
+ int reserved;
 } VPE_MIRROR_SLOT;
 
 static HD_PATH_ID control, path;
@@ -187,28 +187,12 @@ fail:
  return ret;
 }
 
-void vpe_mirror_mark_displayed(const HD_VIDEO_FRAME *output)
-{
- for (unsigned int i = 0; i < VPE_MIRROR_BUFFER_COUNT; ++i) {
-  VPE_MIRROR_SLOT *slot = &output_slots[i];
-  if (output == &slot->output.frame && slot->reserved && output->blk == slot->block)
-   slot->displayed = 1;
- }
-}
-
 HD_RESULT vpe_mirror_release(HD_VIDEO_FRAME *output)
 {
  for (unsigned int i = 0; i < VPE_MIRROR_BUFFER_COUNT; ++i) {
   VPE_MIRROR_SLOT *slot = &output_slots[i];
   if (output != &slot->output.frame || !slot->reserved) continue;
   HD_RESULT ret = frame_lease_release(&slot->output, hd_videoproc_release_out_buf, path);
-  if (ret == HD_OK && slot->displayed) {
-   ret = hd_common_mem_release_block(slot->block);
-   if (ret == HD_OK) {
-    slot->block = 0;
-    slot->displayed = 0;
-   }
-  }
   if (ret == HD_OK)
    slot->reserved = 0;
   else

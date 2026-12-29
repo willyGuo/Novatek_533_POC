@@ -104,6 +104,19 @@ static void liveview_request_fault_stop(VIDEO_LIVEVIEW *s, int shutter)
     assert(0 && "unexpected repair failure");
 }
 
+#include "Pipeline/Output/output_types.h"
+static unsigned source, nuc_tapped;
+static void mipi_copy_stage(VIDEO_LIVEVIEW *s, unsigned ticket, const HD_VIDEO_FRAME *cap,
+                            const HD_VIDEO_FRAME *out)
+{
+    assert(s && ticket==LIVEVIEW_MIPI_NUC && cap->timestamp==123);
+    const UINT16 *p=(const UINT16 *)out->phy_addr[0];
+    for (unsigned i=0;i<N;++i) {
+        int x=clip((raw[i]*gains[i])>>4);
+        assert(p[i]==clip(clip(x-nm[i])+np[i]));
+    }
+    ++nuc_tapped;
+}
 static int frame(int nuc_enabled, int ffc_enabled, int manual_calibration)
 {
     const int bpr_active = bpr_cpu_active();
@@ -115,6 +128,8 @@ static int frame(int nuc_enabled, int ffc_enabled, int manual_calibration)
     VIDEO_LIVEVIEW *p_stream0 = &stream;
     HD_RESULT ret;
     calls = builds = 0;
+    unsigned ticket=source;
+    const int raw_only=0;
 #include "live.inc"
     const UINT16 *pixels = (const UINT16 *)current_frame->phy_addr[0];
     assert(current_frame->timestamp == vcap_video_frame.timestamp);
@@ -137,6 +152,8 @@ static int frame(int nuc_enabled, int ffc_enabled, int manual_calibration)
             assert(x == pixels[i]);
     }
     return HD_OK;
+raw_delivered:
+    assert(!"dual output must continue to preview");
 release_vcap_frame:
     return ret;
 }
@@ -212,6 +229,10 @@ int main(void)
         assert(frame(1, 1, 1) == HD_OK && !calls);
         assert(frame(1, 1, 0) == HD_OK && calls == original - merged);
     }
+    source = LIVEVIEW_MIPI_NUC;
+    assert(frame(1,1,0)==HD_OK && nuc_tapped==1 && calls==6);
+    source = 0; /* Next preview skipped by the MIPI limiter can fuse again. */
+    assert(frame(1,1,0)==HD_OK && nuc_tapped==1 && calls==5);
     puts("PASS: 16 sign-plane combinations, per-step clipping, zero, bypass and cached GFX counts");
     memcpy(ffc_out, raw, sizeof(raw));
     calls = 0;

@@ -289,7 +289,8 @@ int app_status_json(const char *module,char *out,size_t capacity)
         return n<0 || (size_t)n>=capacity ? -1 : 0;
     }
     const char *const liveview[]={"liveview","fps","liveview_mirror","pseudo_color_mode",
-        "output_route_active","dsi_submitted","dsi_dropped","dsi_error","test_pattern",NULL};
+        "output_route_active","dsi_submitted","dsi_dropped","dsi_error","test_pattern",
+        "mipi_source_active","mipi_raw_skipped","mipi_raw_mode",NULL};
     const char *const nuc[]={"nuc_active","nuc_table_loaded","nuc_phase",NULL};
     const char *const ffc[]={"ffc","ffc_ready","shutter_calibrating",NULL};
     const char *const raw[]={"capture_busy","recording","saved","skipped","target","reason",NULL};

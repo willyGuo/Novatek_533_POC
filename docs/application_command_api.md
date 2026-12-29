@@ -13,12 +13,13 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 
 ## 設定參數
 
-下表 35 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 35 項及 Gamma、快門兩個即時開關，共 37 項。Gamma 項目另以 `curve` 回報 ISP 曲線。
+下表 36 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 36 項及 Gamma、快門兩個即時開關，共 38 項。Gamma 項目另以 `curve` 回報 ISP 曲線。
 
 | Module | Parameter | CFG key | apply |
 |---|---|---|---|
 | `liveview` | `fps` | `fps` | `restart` |
 | `liveview` | `output_route` | `output_route` | `frame` |
+| `liveview` | `mipi_source` | `mipi_source` | `frame` |
 | `liveview` | `mirror` | `liveview_mirror` | `restart` |
 | `liveview` | `pseudo_color_mode` | `pseudo_color_mode` | `frame` |
 | `liveview` | `temporal_nr_strength` | `temporal_nr_strength` | `frame` |
@@ -55,7 +56,7 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 
 `LIST bpr settings` 中的 `bpr_correction` 描述含 `"scope":"static"` 時，`bpr enable` 控制 Static BPR，`bpr runtime_enable` 控制 Runtime BPR 偵測與補點。兩者獨立。只補動態點時使用 `SET bpr enable 0` 與 `SET bpr runtime_enable 1`。若尚無動態表，需等一次成功的 FFC 或 Shading。單獨切換 `ffc enable` 不清除動態表。
 
-`SET liveview output_route 2` 啟用雙輸出，`1` 僅送 MIPI DSI，`0` 僅送 UVC。三種模式保留 CDC。`GET liveview output_route` 讀取 CFG 保存值。`GET liveview status` 的 `output_route_active` 回報目前路徑，請搭配 `liveview` 判斷是否運行。面板啟動失敗或連續 30 次送幀失敗時，運行路徑可能與保存值不同。`dsi_submitted` 是 HDAL 接受的影格數，`dsi_dropped` 是送幀失敗數，`dsi_error` 是最近的 HDAL 結果。
+`SET liveview output_route 2` 啟用雙輸出，`1` 僅送 MIPI DSI，`0` 僅送 UVC。三種模式保留 CDC。`GET liveview output_route` 讀取 CFG 保存值。`GET liveview status` 的 `output_route_active` 回報目前路徑，請搭配 `liveview` 判斷是否運行。面板啟動失敗或準備、提交影格連續失敗 30 次時，運行路徑可能與保存值不同。`dsi_submitted` 是 HDAL 接受的影格數，`dsi_dropped` 計入影像展開、RAW 準備及送幀失敗，`dsi_error` 是最近的 DSI 操作結果。正常節流和佇列忙碌不會觸發退回 UVC。
 
 `GET liveview temporal_nr_strength` 讀取 Temporal_NR（時間降噪）的設定。`SET liveview temporal_nr_strength 2` 設為 Medium，寫入 CFG 後於下一個處理幀套用。只接受整數 0 Off、1 Low、2 Medium、3 High。切換檔位時重新建立歷史。預設 High，關閉此項不會修改 ISP 3DNR。
 
@@ -184,7 +185,7 @@ SET sensor cint 0x0005
 | 指令 | 內容 |
 |---|---|
 | `GET system status` | 整體狀態與 firmware，包含目前 AGC 模式 |
-| `GET liveview status` | liveview、fps、liveview_mirror、pseudo_color_mode、output_route_active、dsi_submitted、dsi_dropped、dsi_error、test_pattern |
+| `GET liveview status` | liveview、fps、liveview_mirror、pseudo_color_mode、output_route_active、dsi_submitted、dsi_dropped、dsi_error、test_pattern、mipi_source_active、mipi_raw_skipped、mipi_raw_mode |
 | `GET liveview tone_curve` | ISP API 讀回 Tone Curve 開關、模式、Y/V 混合及手動節點 |
 | `GET nuc status` | nuc_active、nuc_table_loaded、nuc_phase |
 | `GET tdc status` | tdc_active、sensor_active、lens_active、sensor_table_loaded、lens_table_loaded、interval_sec、sensor_reference_temperature_c、lens_reference_temperature_c、reference_update_pending |
@@ -192,9 +193,17 @@ SET sensor cint 0x0005
 | `GET ffc status` | ffc、ffc_ready、shutter_calibrating |
 | `GET raw status` | capture_busy、recording、saved、skipped、target、reason |
 
+### MIPI RAW
+
+`SET liveview output_route 2` 啟用雙輸出。用 `SET liveview mipi_source 3` 讓 MIPI 傳送 NUC RAW，同時保留 UVC 正常預覽。來源依序為 0 Normal Video、1 Sensor、2 TDC、3 NUC、4 FFC、5 BPR。`fps` 統一設定 UVC 與 MIPI 的目標幀率，重啟 Liveview 後套用。
+
+`GET liveview mipi_source` 讀取保存值。用 `GET liveview status` 的 `output_route_active`、`mipi_source_active` 和 `mipi_raw_skipped` 核對實際輸出、取樣位置與略過張數。`mipi_raw_mode` 是驅動參數讀值，0 為一般影像、1 為 RAW、−1 表示找不到參數、−2 表示無法讀取有效值。僅啟用 UVC 時可預先保存來源。切換失敗時，請以當次 SET 回覆的 `error` 為準。所有 MIPI 來源共用 1280×480，均啟用 YCbCr → RGB。RAW 以相鄰兩個灰階 RGB888 像素依序傳送低、高位元組（little-endian），影格內不含位元組順序標記、來源或時間戳。詳見 [MIPI RAW](mipi_raw.md)。
+
 ### Test Pattern
 
-`EXEC liveview TEST PATTERN <0-10>` 在 UVC 和 MIPI DSI 分流前切換影像來源。`1`～`10` 選擇 12/26 範例的 640×480 NV12 灰階圖樣，`0` 恢復正常熱影像。任何輸出模式皆可使用，雙輸出時 DSI 與 UVC 的 MJPEG 編碼器接收同一張 NV12 圖樣。
+`EXEC liveview TEST PATTERN <0-10>` 在 UVC 和 MIPI DSI 分流前切換影像來源。`1`～`10` 選擇 12/26 範例的 640×480 NV12 灰階圖樣，`0` 關閉測試圖，若目前在傳 RAW 則保持 RAW。三種輸出模式均支援此功能。雙輸出時 UVC 將 640×480 圖樣編成 MJPEG，MIPI 將同一圖樣的每個像素水平送兩次。測試圖與一般影像都以 1280×480 RGB888 傳送，沒有資訊列，切換時不重開 LCD0。
+
+Toolkit 將兩種指令整合在 **Image Source**。從 RAW 選擇 `1`～`10` 的測試圖時，韌體先準備圖樣，再切回一般影像並保存 `mipi_source=0`，最後才顯示圖樣。若無法建立圖樣、切換面板或儲存 CFG，會回覆錯誤。`SET liveview mipi_source <0-5>` 成功時會清除圖樣，之後切回一般影像不會恢復舊圖樣。失敗後可用 `GET liveview status` 核對 `test_pattern` 與 `mipi_source_active`。
 
 成功回覆含 `test_pattern` 和 `persistent:false`，`GET liveview status` 也會顯示目前選擇。切換輸出路徑會沿用目前的圖樣。停止 Liveview 會將選擇歸零，停止時送指令會回覆 `LIVEVIEW_REQUIRED`。
 
@@ -296,7 +305,7 @@ FILE 指令仍需一般的非零 request ID。type 為 app_cfg／isp_cfg／dpc�
 
 Application 指令只有 GET／SET／EXEC／LIST 格式。舊版 GET key／SET key value、單獨的 LIST／HELP／STATUS，以及 GAMMA／SHUTTER／NUC／FFC／SNAPSHOT／RECORD／LIVEVIEW／FIRMWARE 入口均已移除，會回覆 `ok:false`。HELLO、FILE 及 ACK 為上節列出的特殊協定。
 
-- `Control/API/application_command.c/.h` 從 `Config/config_settings.def` 取得 35 項設定對照，並提供模組與 EXEC 註冊表，以及 Action／Module 解析。
+- `Control/API/application_command.c/.h` 從 `Config/config_settings.def` 取得 36 項設定對照，並提供模組與 EXEC 註冊表，以及 Action／Module 解析。
 - `Control/VirtualCOM/virtual_com.c` 依解析結果直接呼叫 CFG、runtime、狀態、溫度、RAW、校正與 DFU 功能，不重建或重新解析舊指令字串。
 - PC 使用 API 2 指令，並讀取 HELLO 回覆的裝置能力。Framing v1 定義封包格式。
 

@@ -14,6 +14,7 @@
 #include "../liveview_internal.h"
 #include "buffer_pool.h"
 #include "../Processing/test_pattern.h"
+#include "../Output/DSI/mipi_format.h"
 #include "../../ISP/VPE/vpe_mirror.h"
 #include "vendor_videocapture.h"
 #include "../../Correction/TDC/tdc_files.h"
@@ -36,15 +37,16 @@ HD_RESULT mem_init(void)
 	HD_COMMON_MEM_INIT_CONFIG mem_cfg = { .pool_info = {
 		/* Match the parallel capture sample: two capture blocks plus the output queue. */
 		common_pool(raw_bytes, 2U + VCAP_OUTPUT_DEPTH + THERMAL_BUFFER_COUNT + RAW_INPUT_SLOT_COUNT),
-		/* Allow for LCD scanout and queued frames, and reserve blocks for
-		 * changing the shared test pattern while the current frame is in use. */
-		common_pool(yuv_bytes, 6U + VPE_MIRROR_BUFFER_COUNT + 3U +
+		/* Camera, mirror and test pattern sources stay at 640x480. */
+		common_pool(yuv_bytes, 6U + VPE_MIRROR_BUFFER_COUNT +
 			DISPLAY_TEST_PATTERN_BUFFER_COUNT),
 		/* Two TDC coefficient tables, two correction banks and GFX scratch. */
 		common_pool(TDC_TABLE_BYTES, 5),
 		/* IVE pseudo color: 256-byte Y LUT and tightly packed Y output. */
 		common_pool(256, 1),
-		common_pool(RAW_ACTIVE_W * RAW_ACTIVE_H, 1)
+		common_pool(RAW_ACTIVE_W * RAW_ACTIVE_H, 1),
+		/* All LCD0 sources share one 1280x480 pool for writing and scanout. */
+		common_pool(MIPI_NV12_BYTES + DBGINFO_BUFSIZE(), MIPI_POOL_BLOCKS)
 	} };
 	return hd_common_mem_init(&mem_cfg);
 }

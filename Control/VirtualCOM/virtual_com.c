@@ -688,7 +688,14 @@ static void execute(char *line)
     case VCOM_APP_CFG_GET:
     case VCOM_APP_CFG_SET: {
         const APP_CONFIG_SETTING *d=app_cfg_descriptor(cmd.setting->key);
-        if (!d || (cmd.kind==VCOM_APP_CFG_SET && app_config_set_remote(d->key,cmd.value))) { error_response(id,"SETTING_REJECTED");return; }
+        OUTPUT_ERROR error = {0};
+        if (!d || (cmd.kind==VCOM_APP_CFG_SET && app_config_set_remote(d->key,cmd.value,&error))) {
+            if (!error.code) { error_response(id,"SETTING_REJECTED");return; }
+            snprintf(json,sizeof(json),"{\"ok\":false,\"error\":\"%s\",\"result\":%d,\"width\":%u,\"height\":%u}",
+                     error.code, error.result, error.width, error.height);
+            response(id,json);
+            return;
+        }
         if (app_config_get_text(d->key,value,sizeof(value))) { error_response(id,"UNKNOWN_SETTING");return; }
         snprintf(json,sizeof(json),"{\"ok\":true,\"key\":\"%s\",\"module\":\"%s\",\"parameter\":\"%s\",\"value\":\"%s\",\"apply\":\"%s\",\"persistent\":true}",
             d->key,cmd.module,cmd.parameter,value,d->apply);break;

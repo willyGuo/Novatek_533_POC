@@ -13,7 +13,7 @@ from test_virtual_com import HARNESS, ROOT, TDC_DIAGNOSTIC_SOURCE
 
 CONFIG = r'''
 #include "Control/API/application_command.h"
-#define CFG_SETTING_COUNT 35
+#define CFG_SETTING_COUNT 36
 static APP_CONFIG_SETTING fixture_settings[CFG_SETTING_COUNT];
 static char fixture_values[CFG_SETTING_COUNT][48], last_key[128];
 static int gamma_enabled;
@@ -26,7 +26,11 @@ int app_config_get_text(const char *key,char *p,size_t n) {
     }
     return -1;
 }
-int app_config_set_remote(const char *key,const char *value) {
+int app_config_set_remote(const char *key,const char *value,OUTPUT_ERROR *error) {
+    if (!strcmp(key,"mipi_source") && !strcmp(value,"5")) {
+        *error=(OUTPUT_ERROR){"MIPI_OUTPUT_SIZE_MISMATCH",-1,640,480};
+        return -1;
+    }
     for (size_t i=0;i<CFG_SETTING_COUNT;++i) if (!strcmp(key,fixture_settings[i].key)) {
         char *end;double parsed=strtod(value,&end);
         if (end==value || *end || parsed<fixture_settings[i].minimum || parsed>fixture_settings[i].maximum) return -1;
@@ -47,7 +51,7 @@ const char *liveview_remote_test_pattern(unsigned pattern) {
 }
 int liveview_remote_status(char *p,size_t n) {
     snprintf(p,n,"{\"ok\":true,\"liveview\":true,\"fps\":30,\"liveview_mirror\":0,\"pseudo_color_mode\":0,"
-        "\"output_route_active\":2,\"dsi_submitted\":123,\"dsi_dropped\":4,\"dsi_error\":0,\"test_pattern\":%u,"
+        "\"output_route_active\":2,\"dsi_submitted\":123,\"dsi_dropped\":4,\"dsi_error\":0,\"test_pattern\":%u,\"mipi_source_active\":3,\"mipi_raw_skipped\":6,\"mipi_raw_mode\":1,"
         "\"agc\":\"weighted\",\"gamma\":%s,\"ffc\":true,\"ffc_ready\":true,\"capture_busy\":false,"
         "\"nuc_active\":true,\"nuc_table_loaded\":true,\"nuc_phase\":%d,\"recording\":false,"
         "\"shutter\":\"%s\",\"shutter_calibrating\":false,\"saved\":0,\"skipped\":0,\"target\":30,\"reason\":\"\"}",
@@ -150,6 +154,8 @@ int main(int argc,char **argv)
     assert(strstr(reply,"\"sensor_c\":null"));
     rx("@180 EXEC tdc CAPTURE BOTH\r\n");wait_reply(180,"BAD_TDC_REQUEST");
     rx("@173 EXEC tdc RELOAD\r\n");wait_reply(173,"\"apply\":\"loaded\"");
+    rx("@9011 SET liveview mipi_source 5\r\n");wait_reply(9011,"MIPI_OUTPUT_SIZE_MISMATCH");
+    rx("@9012 SET liveview mipi_raw_fps 30\r\n");wait_reply(9012,"UNKNOWN_PARAMETER");
     char line[1025],expected[256];uint32_t id=200;
     for (size_t i=0;i<CFG_SETTING_COUNT;++i) {
         const VCOM_APP_SETTING *s=&vcom_app_settings[i];
@@ -523,6 +529,9 @@ def main():
             assert len(data) == size and zlib.crc32(data) == crc
             if kind == 1:
                 replies[request] = json.loads(data)
+        assert replies[9011] == dict(ok=False,error="MIPI_OUTPUT_SIZE_MISMATCH",result=-1,width=640,height=480)
+        assert replies[115]["mipi_raw_mode"] == 1
+        assert replies[115]["mipi_source_active"] == 3 and replies[115]["mipi_raw_skipped"] == 6
         assert [replies[115][k] for k in ("output_route_active", "dsi_submitted", "dsi_dropped", "dsi_error")] == [2, 123, 4, 0]
         assert (tmp / "isp.cfg.bak").read_bytes() == profile.read_bytes()
         assert replies[6302]["curve"]["value"] == 1.5 and not replies[6302]["persistent"]
@@ -533,7 +542,8 @@ def main():
         schema = replies[101]["settings"]
         assert next(s for s in schema if s["key"] == "gamma")["curve"]["saved_value"] == 0.7
         assert next(s for s in schema if s["key"] == "bpr_correction")["scope"] == "static"
-        assert len(schema) == 37 and sum(item["persistent"] for item in schema) == 35
+        assert len(schema) == 38 and sum(item["persistent"] for item in schema) == 36
+        assert {item["key"] for item in schema if item["key"].startswith("mipi_")} == {"mipi_source"}
         route = next(item for item in schema if item["key"] == "output_route")
         assert (route["module"], route["parameter"], route["min"], route["max"], route["apply"]) == ("liveview","output_route",0,2,"frame")
         for name in ("temporal_nr_strength", "spatial_nr_strength"):
@@ -594,7 +604,7 @@ def main():
                 assert result["persistent"] is bool(write)
                 assert result["apply"] == ("immediate" if write else "runtime_only")
         print("PASS: ATTO640 sensor commands, timing limits, replies and error names")
-        print("PASS: 37 setting descriptors, exact 35-CFG coverage and binary CRC/header")
+        print("PASS: 38 setting descriptors, exact 36-CFG coverage and binary CRC/header")
 
 
 if __name__ == "__main__":

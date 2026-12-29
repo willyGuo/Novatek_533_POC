@@ -195,17 +195,16 @@ int main(void)
     open_session();
     assert(vpe_mirror_process(&in, &out, &separate) == HD_OK && separate);
     jpeg_block = out->blk;
-    vpe_mirror_mark_displayed(out);
     assert(allocated && borrowed == returned + 1);
     jpeg_block = 0;
-    assert(vpe_mirror_release(out)==HD_OK && !allocated && borrowed==returned);
+    assert(vpe_mirror_release(out)==HD_OK && allocated && borrowed==returned+1);
     assert(vpe_mirror_process(&in, &out, &separate) == HD_OK && separate);
-    vpe_mirror_mark_displayed(out);
+    assert(vpe_mirror_release(out)==HD_OK && allocated && borrowed==returned+1);
     pool_release_error=-5;
-    assert(vpe_mirror_release(out)==-5 && allocated);
+    assert(vpe_mirror_stop()==-5 && allocated);
     pool_release_error=0;
     assert(vpe_mirror_stop()==HD_OK && !allocated && borrowed==returned);
-    puts("PASS: VOUT shared blocks are returned to the pool after JPEG, including retry");
+    puts("PASS: mirror slots are reusable after JPEG and released on Stop, including retry");
 }
 """
 

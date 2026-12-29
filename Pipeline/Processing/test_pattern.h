@@ -5,9 +5,8 @@
 
 #define DISPLAY_TEST_PATTERN_BUFFER_COUNT 3U
 
-HD_RESULT display_test_pattern_set(unsigned id);
 unsigned display_test_pattern_get(void);
-/* The display worker leases one descriptor at a time. After a failed JPEG
+/* Returns the leased pattern ID or zero. After a failed JPEG
  * completion it leaves the lease held until the encoder has stopped. */
 int display_test_pattern_acquire(HD_VIDEO_FRAME *frame);
 void display_test_pattern_complete(void);

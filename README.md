@@ -173,20 +173,42 @@ q. Quit
 
 三種模式均保留 USB 列舉、Virtual COM、校正和 RAW 傳輸。切到 DSI Only 時，電腦的 UVC 播放器可能停在最後一幀或因逾時關閉預覽。切回 UVC 後若播放器已結束串流，重新開啟預覽即可。`fps` 和鏡像設定仍依原規則重啟 Liveview 後生效。
 
-**板端條件**　參考程式使用 IDE1 的 `HD_VIDEOOUT_0_CTRL`、`LCD_0` 與 640×480 NV12。`Driver/S10_SysInit2` 第 72–88 行已包含 IDE、DSI PHY、DSI、VideoOut、KFlow 和 `disp_ifdsi_lcd1_nt35510.ko`。對應 SDK 的 `code/hdal/ext_devices/panel/display_panel/disp_ifdsi_lcd1_nt35510/panel.c` 設定 640×480 RGB565 Video Mode。NV12 是送入 HDAL 的格式。線上時序、像素封包與接腳由板端面板驅動與 DTB 決定。若實際韌體未包含這些模組或對應 DTB，需先補齊板級設定。
+**一般影像與測試圖**　兩路共用同一張 640×480 NV12。Normal Video 先完成選用的鏡像和偽彩。Test Pattern 使用所選的灰階圖樣。兩者都從第 1 列開始送影像，沒有資訊列或額外填零。
+
+| 輸出 | 影像處理 | 接收端格式 |
+|---|---|---|
+| UVC | 原尺寸送 JPEG 編碼 | 640×480 MJPEG |
+| MIPI DSI | 將每個像素水平複製一次，再由 VideoOut 轉成 RGB | 1280×480 RGB888 |
+
+每一列的前兩個原始像素會依下圖送出，列數維持 480。接收端要還原 640×480 時，每對取第一個即可。
+
+```text
+640   [ R1 G1 B1 ]               [ R2 G2 B2 ]              …
+1280  [ R1 G1 B1 ] [ R1 G1 B1 ] [ R2 G2 B2 ] [ R2 G2 B2 ] …
+```
+
+實際複製發生在 NV12 階段。Y 從 `Y1 Y2` 展開為 `Y1 Y1 Y2 Y2`，UV 從 `U1 V1 U2 V2` 展開為 `U1 V1 U1 V1 U2 V2 U2 V2`。顯示執行緒只在啟用 MIPI 影像輸出時做這項處理。一般影像逐幀展開，同一張測試圖重用已展開的像素並更新影格編號及時間戳。切換 Normal Video 和測試圖不需重開 LCD0。實際接收 FPS 需在板端量測。
+
+**板端條件**　請用 `Driver/Display/` 的 `panel.c` 和 `dispdev_ifdsi.c` 重建 `disp_ifdsi_lcd1_nt35510.ko`，搭配新版 APP 部署。開機腳本 `Driver/S10_SysInit2` 載入面板模組。APP 會檢查 IDE1 的 LCD0 輸出尺寸和 NV12 輸入格式，舊版 640×480 模組無法啟用新版 MIPI。詳見[板端整合](docs/mipi_raw.md#板端整合)。
 
 **上板檢查**
 
-1. 先讀 `GET liveview output_route`，記錄原設定。按 **Read** 或送 `GET liveview status` 核對目前輸出。
-2. 送 `SET liveview output_route 2`，開啟 UVC，確認兩端的方向、偽彩和熱影像一致。關閉電腦預覽，確認面板仍更新。
+1. 先讀 `GET liveview output_route` 及 `GET liveview mipi_source`，記錄原設定並選 Normal Video。按 **Read** 或送 `GET liveview status` 核對目前輸出。
+2. 送 `SET liveview output_route 2`，開啟 UVC，確認兩端的方向、偽彩和熱影像一致。切換 Test Pattern 5，核對 MIPI 每列灰階以兩個像素為一組變化，首列與末列都要有圖。切回 Normal Video，關閉電腦預覽，確認面板仍更新。
 3. 切到 `1`，確認只有面板收到新影像，Virtual COM 仍能回應。切回 `0` 檢查 UVC。分別測試 30／60 FPS、鏡像、FFC、重啟後的保存值及連續切換，測完恢復原設定。
-4. `output_route_active` 是目前路徑。`dsi_submitted` 和 `dsi_dropped` 記錄本次 Liveview 成功提交和失敗次數，`dsi_error` 是最近的 HDAL 結果。提交成功仍需檢查面板或接收端。切換時啟動面板失敗會拒絕寫入。開機啟動 DSI 失敗或連續 30 次送幀失敗會退回 UVC，保留原 CFG，可修復後再按 **Write** 重試。
+4. `output_route_active` 是目前路徑。`dsi_submitted` 和 `dsi_dropped` 記錄本次 Liveview 成功提交和失敗次數，`dsi_error` 是最近的 DSI 操作結果，包含 RAW 準備錯誤。提交成功仍需檢查面板或接收端。切換時啟動面板失敗會拒絕寫入。若開機時 DSI 啟動失敗，或連續 30 次無法準備或提交影格，系統會退回 UVC，保留原 CFG，可修復後再按 **Write** 重試。
+
+### MIPI RAW
+
+在 **Liveview** 將 **Video Output** 設為 **UVC + MIPI DSI** 並按 **Write**，再將 **Image Source** 設為所需的 RAW 階段並按 **Write**。UVC 持續送一般影像，MIPI 固定送 1280×480。第 1 列起全是 RAW16 像素，沒有資訊列。同一列的有效資料依序為 `P1_L P1_H P2_L P2_H … P640_L P640_H`。RAW 同樣啟用 YCbCr → RGB，Cb、Cr 固定為 `0x80`。例如 `0x1234` 的兩個 RGB888 像素預期依序為 `34 34 34`、`12 12 12`。請同步更新接收端，取出單一分量後直接依 little-endian 還原 RAW16。選 **Normal Video** 恢復預覽。
+
+UVC 和 MIPI 共用 **Liveview → FPS**。選擇 RAW 會清除測試圖，回到 Normal Video 時直接顯示熱影像。若封裝或提交端來不及，略過該張 RAW。用 `GET liveview status` 核對 `mipi_source_active`（實際來源）、`mipi_raw_mode`（驅動狀態）和 `mipi_raw_skipped`。例如雙輸出選 BPR RAW 成功時，三個欄位 `output_route_active`、`mipi_source_active`、`mipi_raw_mode` 應依序為 `2`、`5`、`1`。驅動更新、接收端解碼與上板驗收見 [MIPI RAW 傳輸與接收](docs/mipi_raw.md)。
 
 ### Test Pattern
 
 Liveview 運行中，UART 從 **1. Liveview → 6. Test pattern** 輸入 `1`～`10` 選圖樣，輸入 `0` 回到熱影像。Toolkit 的 **Serial Terminal** 可送 `EXEC liveview TEST PATTERN 7`，切回時送 `EXEC liveview TEST PATTERN 0`。
 
-影像來源在 UVC 和 DSI 分流前選定。UVC Only、MIPI DSI Only 與雙輸出都可使用，雙輸出時兩路使用同一張 NV12 圖樣。重啟 Liveview 後回到熱影像。
+Toolkit 的 **Device Settings → Liveview → Image Source** 可從任一 RAW 階段直接切到 **Test Pattern 1**～**Test Pattern 10**。韌體先準備圖樣，若原本選了 RAW，會把 `mipi_source` 切回 `0` 並保存，再讓所有啟用的輸出共用同一張圖樣。UVC 維持 640×480，MIPI 水平重複為 1280×480。圖樣只在本次 Liveview 生效，重啟後回到熱影像。UVC Only 隱藏 RAW 選項。
 
 ### 操作選單
 
@@ -264,9 +286,9 @@ VCAP RAW
   -> AGC Off (identity) / AGC On (ISP Tone Curve)
   -> VideoProc RAWCAP
      -> No active sink: release YUV
-     -> Optional VPE Mirror -> optional Pseudo Color -> NV12
-        |-> LCD0 / MIPI DSI TX (if selected)
-        |-> JPEG / UVC (if selected and streaming)
+     -> Camera (optional VPE mirror and pseudo color) or test pattern -> NV12 640x480
+        |-> Repeat pixels horizontally -> NV12 1280x480 -> LCD0 / DSI RGB888 (video)
+        |-> JPEG / UVC 640x480 (if selected and streaming)
 ```
 
 Corrected RAW 直接作為 AGC 或顯示縮放的輸入。RAW worker 在運算前先為錄影預留傳輸緩衝區。上一張仍在傳送時，這一張只處理預覽並增加 `skipped`，省去額外的 AGC output RAW12 寫入。預留後若停止錄影或影格處理失敗，會取消預留。已送出的檔案仍等 PC 回 ACK 才計入 `saved`。
@@ -344,9 +366,10 @@ agc_histogram_p1_p99_enable=0
 
 | Key | 說明 |
 |---|---|
-| `fps` | APP 抽幀目標及 UVC 幀率，可設 `30` 或 `60`，預設 `30`，開機或重啟 Liveview 時生效。若裝置上的 CFG 寫入無效幀率，會提示並採用 30 FPS |
+| `fps` | UVC 與 MIPI 共用的 Liveview 目標幀率，可設 `30` 或 `60`，預設 `30`，開機或重啟 Liveview 時生效。若裝置上的 CFG 寫入無效幀率，會提示並採用 30 FPS |
 | `startup_skip_frames` | 每次 Liveview Start／Restart 後先跳過的 frame 數，預設 `30` |
 | `output_route` | 0 UVC Only（預設）、1 MIPI DSI Only、2 UVC + MIPI DSI。運行時可切換 |
+| `mipi_source` | 0 Normal Video（預設）、1 Sensor RAW、2 TDC RAW、3 NUC RAW、4 FFC RAW、5 BPR RAW |
 | `temporal_nr_strength` | 預覽時間降噪。0 Off、1 Low、2 Medium、3 High（預設），下一幀套用 |
 | `spatial_nr_strength` | 預覽空間降噪。0 Off、1 Low、2 Medium、3 High。新建 CFG 預設 Low，既有 CFG 缺少此欄位時為 Off，下一幀套用 |
 | `sensor_gsk` | `off` 或 `0x0000–0x03FF` |
@@ -525,7 +548,7 @@ Liveview 啟動後，UART 選 `5. Run TDC GFX Diagnostic`，或由 Virtual COM �
 表格並列推算值 `Pred RAW` 和從輸出緩衝區實際讀回的 `GFX RAW`，兩者相等且 CPU 檢查一致時顯示 `PASS`。
 Toolkit 的 **Serial Terminal → Sensor & Lens** 也可透過 `GET sensor temperature`、`GET sensor vtemp` 和 `GET lens temperature` 分別讀取 ADC、VTEMP_D 和鏡頭溫度。
 
-Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 35 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
+Virtual COM 只接受 Application Command API 2，指令統一為 GET／SET／EXEC／LIST，直接使用 `weighted_mapping`、`percentile_linear` 等模組。完整指令與 36 項 CFG 設定對照見 [Application Command API 2](docs/application_command_api.md)。CFG、FILE、ACK 與 Framing v1 維持既有格式。
 
 ## FFC 與黑體／快門 Correction
 
@@ -602,17 +625,17 @@ RAW worker 使用兩個最終 RAWALL 輸入 buffer 交替送入 VideoProc。上�
 
 VCAP、VideoProc 和 VPE 鏡像流程使用 `Pipeline/Buffer/frame_lease.h` 記錄每張借用中的影格。歸還失敗時保留原始影格描述，供停止流程重試。UVC 使用兩個 2 MiB 傳輸 buffer。Encoder worker 複製後即可釋放 bitstream，USB worker 依序提交並等待完成。若顯示執行緒準備影格時兩個 buffer 都在使用，該幀略過 UVC 編碼，DSI 照常更新。已送入 JPEG 的影格仍要等編碼完成，複製前會再次確認傳輸空間。USB 等待失敗時保留正在傳輸的 buffer 至 UVAC 關閉。Stop 先 join CDC、encoder 與 USB worker，再關閉 USB、釋放記憶體。清理尚未成功時，Start／Restart 會要求先重試 Stop。
 
-選擇 UVC Only 且 PC 未開啟預覽時，若沒有快照、錄影或校正取像需求，RAW 執行緒會歸還感測器影格，省去逐幀校正、AGC、降噪及 VideoProc 提交。VCAP 仍持續讀取 VTEMP_D，Virtual COM、溫度補償表更新和快門校正照常運作。DSI 啟用時持續輸出至 LCD0。
+選擇 UVC Only 且 PC 未開啟預覽時，若沒有快照、錄影或校正取像需求，RAW 執行緒會歸還感測器影格，省去逐幀校正、AGC、降噪及 VideoProc 提交。VCAP 仍持續讀取 VTEMP_D，Virtual COM、溫度補償表更新和快門校正照常運作。DSI 啟用時持續輸出至 LCD0。若只有 MIPI RAW 需要影格，取到指定階段後就歸還影格，省去後續校正及預覽處理。
 
 進入閒置時會等上一張 VideoProc 完成，清除 AGC 和 Temporal_NR 歷史。顯示執行緒仍會歸還 YUV 及回收已送入編碼器的 JPEG。閒置期間讀回的 Tone Curve 反映 ISP 目前設定，曲線不隨場景更新。恢復預覽或啟動 RAW 擷取時，若已開啟 AGC，會等到新 LUT 完成才輸出第一張影格。
 
 開啟預覽時，每個影格在鏡像處理前記下目前的 UVC session。JPEG 完成時核對 timestamp，複製和交付 USB 時核對 session。關閉再重開預覽會丟棄尚未交付的舊影格。每次最多一張 YUV 送入 JPEG，等待上限為 500 ms。逾時會停止管線並保留 YUV／VPE output，直到編碼器成功停止。實際 USB 重連、JPEG timestamp 和 FPS 仍需上板驗證。
 
-共用記憶體池配置 21 個 RAW block 與 14 個 YUV block。RAW 配置包含 14 個熱影像處理緩衝區、2 個 RAWALL 輸入位置，並依 SDK 平行擷取範例為 VCAP 預留 `2 + VCAP_OUTPUT_DEPTH` 個 block。輸出佇列深度為 3，因此 VCAP 預留 5 個 block。YUV 配置包含原有的 6 個 block、2 個鏡像輸出位置、3 個 VideoOut block 與 3 個 Test Pattern block。Test Pattern 新增的 3 個 block 約需 1.32 MiB 影像空間，另計 SDK metadata 與對齊。初始化早於讀取 CFG，因此所有模式均預留。
+共用記憶體池配置 21 個 RAW block、11 個 640×480 YUV block，另預留 4 個由影像與 RAW 共用的 1280×480 NV12 block（約 3.52 MiB，未計對齊與 metadata）。啟用 MIPI RAW 時另配置兩張 600 KiB 的 RAW 暫存。RAW 配置包含 14 個熱影像處理緩衝區、2 個 RAWALL 輸入位置，並依 SDK 平行擷取範例為 VCAP 預留 `2 + VCAP_OUTPUT_DEPTH` 個 block。輸出佇列深度為 3，因此 VCAP 預留 5 個 block。YUV 配置包含原有的 6 個 block、2 個鏡像輸出位置與 3 個 Test Pattern block。Test Pattern 新增的 3 個 block 約需 1.32 MiB 影像空間，另計 SDK metadata 與對齊。初始化早於讀取 CFG，因此所有模式均預留。
 
 停止時依序釋放資源。若模組、ISP、記憶體池或 HDAL common 釋放失敗，UART 會提示重試 Stop，並保留尚未完成的步驟。後續重試會略過已釋放的資源。
 
-開啟水平鏡像後，SoC 交替使用兩個 VPE 輸出緩衝區。VPE 可以在上一張 JPEG 編碼時準備下一張，同時最多一張 YUV 已送 JPEG。UVC Only 會在 JPEG 完成後重用原 block。若 VideoOut 也接受了此幀，APP 會在 JPEG 完成後歸還該 block 的引用，下次從 VB pool 重新取用，避免覆寫面板正在讀取的像素。Liveview Stop 先停編碼器和 VideoOut，再關閉 VPE 並歸還緩衝區。
+開啟水平鏡像後，SoC 交替使用兩個 VPE 輸出緩衝區。VPE 可以在上一張 JPEG 編碼時準備下一張，同時最多一張 YUV 已送 JPEG。VideoOut 只使用獨立的 1280 像素寬緩衝區。啟用 UVC 時，JPEG 完成後即可重用鏡像緩衝區。Liveview Stop 先停編碼器和 VideoOut，再關閉 VPE 並歸還緩衝區。
 
 AGC、快照與錄影共用固定 RAW block 的既有映射。CPU 讀取硬體寫入的校正結果前執行 FROM_DEVICE cache 同步。CPU 完成 BPR 後先對校正輸出執行 TO_DEVICE 同步，再交給後續處理。寫好 VideoProc 輸入後也會執行 TO_DEVICE 同步。VCAP RAW 由持有該影格的 RAW worker 暫時映射。偽彩模式下，連續或共用頁面的 Y 與 UV 平面合併映射及快取同步，分離的平面分別處理。
 
@@ -910,7 +933,7 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 - `Pipeline/Export/` 在影格有效時複製 RAW，由 `raw_transfer.c` 的背景執行緒送出並等待 PC 保存確認。
 - CDC 與 UVC 同時開啟。Liveview Restart 會讓 COM 重新列舉，須在 PC 重新連線。
 
-Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 35 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 BPR 壞點表重載，以及 TDC 操作指引、重載與讀溫。
+Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 38 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 BPR 壞點表重載，以及 TDC 操作指引、重載與讀溫。
 
 Toolkit **File Transfer** 支援原樣上傳 Application CFG 與 ISP CFG，目的地對應上表。韌體校驗完整檔案後替換並保留上一版 `.bak`。收到 Saved 後執行 Liveview Restart 套用。
 

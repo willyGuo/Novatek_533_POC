@@ -160,7 +160,7 @@ static const APP_CONFIG_SETTING setting={"agc_weighted_clip_limit","Test","frame
 size_t app_config_setting_count(void) { return 1; }
 const APP_CONFIG_SETTING *app_config_setting(size_t i) { assert(!i); return &setting; }
 int app_config_get_text(const char *key,char *p,size_t n) { if(strcmp(key,"agc_weighted_clip_limit"))return -1;snprintf(p,n,"1.2");return 0; }
-int app_config_set_remote(const char *key,const char *value) { return strcmp(key,"agc_weighted_clip_limit")||strcmp(value,"1"); }
+int app_config_set_remote(const char *key,const char *value,OUTPUT_ERROR *error) { (void)error;return strcmp(key,"agc_weighted_clip_limit")||strcmp(value,"1"); }
 int liveview_is_running(void) { return 1; }
 int liveview_tdc_can_load_tables(void) { return 0; }
 int liveview_reload_tdc_tables(void) { return 0; }

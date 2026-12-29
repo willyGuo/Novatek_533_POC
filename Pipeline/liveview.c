@@ -28,7 +28,7 @@
 #include "../ISP/VPE/vpe_mirror.h"
 #include "vendor_videocapture.h"
 #include "vendor_videoprocess.h"
-#include "../Config/app_config.h"
+#include "../Config/config_view.h"
 #include "../Driver/I2C/i2c.h"
 #include "../Correction/BPR/bpr_table.h"
 #include "../Correction/FFC/ffc.h"
@@ -443,7 +443,7 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 		goto exit;
 	}
 
-	// VideoProc output is fixed because there is no VideoOut to provide a size.
+	// Keep VideoProc at camera resolution. Only the LCD0 branch expands the width.
 	main_dim.w = RAW_ACTIVE_W;
 	main_dim.h = RAW_ACTIVE_H;
 	ret = set_proc_param(stream[0].proc_path, &main_dim,
@@ -532,10 +532,12 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 	}
 
 	/* Start the workers once capture, VideoProc and UVC are ready. */
-	int route = LIVEVIEW_OUTPUT_UVC;
-	if (app_config_get_int("output_route", &route) == 0 && route != LIVEVIEW_OUTPUT_UVC &&
-	    output_route_set(route) != HD_OK)
-		printf("Saved output %d unavailable. Using UVC. Check LCD0/DSI and retry.\n", route);
+	const APP_CONFIG_VALUES cfg = cfg_snapshot();
+	const int route = cfg.output_route;
+	OUTPUT_ERROR error = {0};
+	if (route != LIVEVIEW_OUTPUT_UVC && output_route_set(route, cfg.mipi_source, &error) != HD_OK)
+		printf("Saved output %d unavailable (%s). Using UVC.\n", route,
+		       error.code ? error.code : "invalid setting");
 
 	ret = pthread_create(&stream[0].proc_thread_id, NULL, display_pipeline_thread, &stream[0]);
 	if (ret != 0) {
@@ -817,11 +819,11 @@ int liveview_get_output_route(void)
 	return output_route_get();
 }
 
-int liveview_set_output_route(int route)
+int liveview_set_output_route(int route, int source, OUTPUT_ERROR *error)
 {
 	/* Serialized against Start/Stop by the same lifecycle lock as CFG writes. */
 	if (!g_liveview.running) return 0;
-	return output_route_set(route) == HD_OK ? 0 : -1;
+	return output_route_set(route, source, error) == HD_OK ? 0 : -1;
 }
 
 int liveview_set_fps(unsigned int fps)

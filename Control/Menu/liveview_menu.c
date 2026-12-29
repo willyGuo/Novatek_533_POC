@@ -249,7 +249,8 @@ int liveview_menu_run(void)
 				OUTPUT_ROUTE_STATUS status = output_route_status();
 				printf("Output=%d (0 UVC, 1 MIPI DSI, 2 Both), DSI submitted=%u dropped=%u error=%d\n",
 				       status.route, status.submitted, status.dropped, status.error);
-				printf("Test pattern=%u (0 Camera)\n", display_test_pattern_get());
+				printf("MIPI source=%u, RAW skipped=%u\n", status.mipi_source, status.raw_skipped);
+				printf("Test pattern=%u (0 Off)\n", display_test_pattern_get());
 			}
 			raw_profile_print();
 			break;
@@ -272,13 +273,13 @@ int liveview_menu_run(void)
 			break;
 
 		case 6: {
-			printf("Video source (0 Camera, 1-%u Test pattern, q to cancel)\n",
+			printf("Test pattern (0 Off, 1-%u switches all outputs to video, q to cancel)\n",
 			       LIVEVIEW_TEST_PATTERN_MAX);
 			int pattern = menu_read_option();
 			if (pattern < 0) break;
 			const char *error = liveview_remote_test_pattern((unsigned)pattern);
 			if (error) printf("%s\n", error);
-			else printf("Video source set to %d (0 Camera)\n", pattern);
+			else printf("Test pattern set to %d (0 Off)\n", pattern);
 			break;
 		}
 

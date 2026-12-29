@@ -15,6 +15,8 @@ class ModuleLayout(unittest.TestCase):
         for folder in ("Config", "Control", "Correction", "Device", "Driver",
                        "Enhancement", "ISP", "Pipeline"):
             files.update(p.relative_to(ROOT).as_posix() for p in (ROOT / folder).rglob("*.c"))
+        # The NT35510 pair builds into the Linux panel module, not the HDAL app.
+        files -= {"Driver/Display/panel.c", "Driver/Display/dispdev_ifdsi.c"}
         files = {p for p in files if not p.startswith("Driver/Sensor/")}
         self.assertSetEqual(files, set(sources))
         for name in sources:

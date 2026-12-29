@@ -37,6 +37,7 @@ static int app_config_show_file(void)
 	printf("5. %-31s = %d (%s)\n", "temporal_nr_strength",
 	       view.temporal_nr_strength, noise_level_names[view.temporal_nr_strength]);
 	printf("6. %-31s = %d (%s)\n", "output_route", view.output_route, output_names[view.output_route]);
+	printf("   mipi_source=%d\n", view.mipi_source);
 	printf("7. %-31s = %d (%s)\n", "spatial_nr_strength",
 	       view.spatial_nr_strength, noise_level_names[view.spatial_nr_strength]);
 	printf("\n[BPR]\n");
@@ -182,6 +183,7 @@ static int app_config_liveview_menu_run(void)
 		       output_names[view.output_route], liveview_is_running() ?
 		       output_names[liveview_get_output_route()] : "stopped");
 		printf("5. Spatial NR (%s)\n", noise_level_names[view.spatial_nr_strength]);
+		printf("6. MIPI Source (%d)\n", view.mipi_source);
 		printf("0. Back\n");
 		printf("----------------------------------------\n");
 		printf("runtime: fps=%u, startup skip=%u\n",
@@ -213,6 +215,10 @@ static int app_config_liveview_menu_run(void)
 		case 5:
 			ret = app_config_prompt_int("Spatial NR [0 Off, 1 Low, 2 Medium, 3 High]",
 				"spatial_nr_strength", view.spatial_nr_strength, SPATIAL_NR_OFF, SPATIAL_NR_HIGH, "");
+			break;
+		case 6:
+			ret = app_config_prompt_int("MIPI Source [0 Video, 1 Sensor, 2 TDC, 3 NUC, 4 FFC, 5 BPR]",
+				"mipi_source", view.mipi_source, 0, LIVEVIEW_MIPI_BPR, "");
 			break;
 		case 0:
 		case -1:

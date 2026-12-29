@@ -32,22 +32,21 @@ CASES = r"""
 #include <assert.h>
 #include <stddef.h>
 #include <stdio.h>
-#include "hdal.h"
+#include "Pipeline/Processing/test_pattern.h"
 
-enum { Y_BYTES = 640 * 480, FRAME_BYTES = Y_BYTES * 3 / 2, FIRST_BLOCK = 21, SLOT_COUNT = 4 };
+enum { Y_BYTES = 640 * 480, FRAME_BYTES = Y_BYTES * 3 / 2, FIRST_BLOCK = 21, SLOT_COUNT = DISPLAY_TEST_PATTERN_BUFFER_COUNT };
 typedef struct {
     int owned, mapped, flushed;
     UINT8 pixels[FRAME_BYTES];
 } MOCK_BLOCK;
 static MOCK_BLOCK blocks[SLOT_COUNT];
-static unsigned scanout;
 static int flush_error, release_error;
 
 static HD_COMMON_MEM_VB_BLK hd_common_mem_get_block(int pool, unsigned bytes, int ddr)
 {
     assert(pool == HD_COMMON_MEM_COMMON_POOL && bytes == FRAME_BYTES && ddr == DDR_ID0);
     for (unsigned i = 0; i < SLOT_COUNT; ++i) {
-        if (!blocks[i].owned && scanout != FIRST_BLOCK + i) {
+        if (!blocks[i].owned) {
             assert(!blocks[i].mapped);
             blocks[i].owned = 1;
             blocks[i].flushed = 0;
@@ -67,7 +66,7 @@ static void *hd_common_mem_mmap(int type, UINTPTR pa, unsigned bytes)
     assert(type == HD_COMMON_MEM_MEM_TYPE_CACHE && bytes == FRAME_BYTES);
     for (unsigned i = 0; i < SLOT_COUNT; ++i) {
         if (pa != (UINTPTR)blocks[i].pixels) continue;
-        assert(blocks[i].owned && !blocks[i].mapped && scanout != FIRST_BLOCK + i);
+        assert(blocks[i].owned && !blocks[i].mapped);
         blocks[i].mapped = 1;
         return blocks[i].pixels;
     }
@@ -106,6 +105,32 @@ static HD_RESULT hd_common_mem_release_block(HD_COMMON_MEM_VB_BLK block)
 
 #include "Pipeline/Processing/test_pattern.c"
 
+static int running, control_locked, raw_source, cfg_writes, source_changes;
+void output_route_video_changed(void) { ++source_changes; }
+static const char *cfg_failure;
+void liveview_control_lock(void) { assert(!control_locked); control_locked = 1; }
+void liveview_control_unlock(void) { assert(control_locked); control_locked = 0; }
+int liveview_is_running(void) { return running; }
+int app_config_get_int(const char *key, int *value)
+{
+    assert(control_locked && !strcmp(key, "mipi_source"));
+    *value = raw_source;
+    return 0;
+}
+int app_config_set_remote(const char *key, const char *value, OUTPUT_ERROR *error)
+{
+    assert(control_locked && !strcmp(key, "mipi_source") && !strcmp(value, "0"));
+    assert(raw_source && !display_test_pattern_get());
+    ++cfg_writes;
+    if (cfg_failure) {
+        error->code = cfg_failure;
+        return -1;
+    }
+    raw_source = 0;
+    liveview_clear_test_pattern();
+    return 0;
+}
+
 static void check_pixels(const HD_VIDEO_FRAME *frame, unsigned id)
 {
     /* FNV-1a fingerprints of the ten original 640x480 luma planes. */
@@ -135,40 +160,58 @@ int main(void)
 {
     HD_VIDEO_FRAME frame;
     assert(!display_test_pattern_get() && !display_test_pattern_acquire(&frame));
+    assert(!strcmp(liveview_remote_test_pattern(2), "LIVEVIEW_REQUIRED"));
+    running = 1;
+    raw_source = 3;
+    assert(!liveview_remote_test_pattern(0) && raw_source == 3);
+    flush_error = -7;
+    assert(!strcmp(liveview_remote_test_pattern(2), "TEST_PATTERN_FAILED"));
+    assert(!cfg_writes && raw_source == 3);
+    flush_error = 0;
+    cfg_failure = "OUTPUT_CFG_SAVE_FAILED";
+    assert(!strcmp(liveview_remote_test_pattern(2), cfg_failure));
+    assert(raw_source == 3 && !display_test_pattern_acquire(&frame));
+    for (unsigned i = 0; i < SLOT_COUNT; ++i) assert(!blocks[i].owned && !blocks[i].mapped);
+    cfg_failure = NULL;
     for (unsigned id = 1; id <= LIVEVIEW_TEST_PATTERN_MAX; ++id) {
-        assert(!display_test_pattern_set(id));
-        assert(display_test_pattern_get() == id && display_test_pattern_acquire(&frame));
+        assert(!liveview_remote_test_pattern(id));
+        assert(display_test_pattern_get() == id && display_test_pattern_acquire(&frame) == (int)id);
         check_pixels(&frame, id);
-        scanout = frame.blk;
         display_test_pattern_complete();
     }
-    assert(display_test_pattern_set(11) == HD_ERR_NG && display_test_pattern_get() == 10);
+    assert(source_changes == 10 && !raw_source && cfg_writes == 2); /* Failed and successful RAW exit only. */
+    assert(!strcmp(liveview_remote_test_pattern(11), "INVALID_TEST_PATTERN"));
+    assert(display_test_pattern_get() == 10);
 
     /* A failed replacement preserves the last selection. While JPEG owns
      * a lease, later selections can be prepared without touching its block. */
     assert(display_test_pattern_acquire(&frame));
     flush_error = -7;
-    assert(display_test_pattern_set(7) == -7 && display_test_pattern_get() == 10);
+    assert(!strcmp(liveview_remote_test_pattern(7), "TEST_PATTERN_FAILED"));
+    assert(display_test_pattern_get() == 10);
     flush_error = 0;
-    assert(!display_test_pattern_set(7) && !display_test_pattern_set(8));
+    assert(!liveview_remote_test_pattern(7) && !liveview_remote_test_pattern(8));
     check_pixels(&frame, 10);
     display_test_pattern_complete();
+    assert(!blocks[frame.blk - FIRST_BLOCK].owned);
 
     assert(display_test_pattern_acquire(&frame));
     check_pixels(&frame, 8);
-    assert(!display_test_pattern_set(0) && !display_test_pattern_get());
+    assert(!liveview_remote_test_pattern(0) && !display_test_pattern_get());
     check_pixels(&frame, 8);
     display_test_pattern_complete();
     assert(!display_test_pattern_acquire(&frame));
 
-    assert(!display_test_pattern_set(7) && display_test_pattern_acquire(&frame));
+    assert(!liveview_remote_test_pattern(7) && display_test_pattern_acquire(&frame));
+    liveview_clear_test_pattern();
+    assert(!display_test_pattern_get());
+    check_pixels(&frame, 7);
     release_error = -9;
     assert(display_test_pattern_stop() == -9);
     release_error = 0;
-    scanout = 0;
     assert(!display_test_pattern_stop() && !display_test_pattern_get());
     for (unsigned i = 0; i < SLOT_COUNT; ++i) assert(!blocks[i].owned && !blocks[i].mapped);
-    puts("PASS: ten NV12 patterns, selected/in-flight ownership, failed switch and Stop retry");
+    puts("PASS: RAW to ten NV12 patterns, leases, failure rollback and Stop retry");
     return 0;
 }
 """

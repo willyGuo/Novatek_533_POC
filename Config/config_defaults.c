@@ -15,6 +15,12 @@ void cfg_reset_sensor_overrides(APP_CONFIG_VALUES *config)
 		config->sensor[i] = SENSOR_OVERRIDE_OFF;
 }
 
+static void cfg_output_defaults(APP_CONFIG_VALUES *config)
+{
+    config->output_route = LIVEVIEW_OUTPUT_UVC;
+    config->mipi_source = LIVEVIEW_MIPI_VIDEO;
+}
+
 void cfg_initialize_from_runtime(void)
 {
 	if (g_app_config.initialized) {
@@ -24,6 +30,7 @@ void cfg_initialize_from_runtime(void)
 	memset(&g_app_config, 0, sizeof(g_app_config));
 	cfg_reset_sensor_overrides(&g_app_config);
 	g_app_config.fps = liveview_get_fps();
+	cfg_output_defaults(&g_app_config);
 	g_app_config.liveview_mirror = liveview_get_mirror();
 	g_app_config.pseudo_color_mode = pseudo_get_mode();
 	g_app_config.temporal_nr_strength = (int)app_config_temporal_nr_strength();
@@ -56,6 +63,6 @@ void cfg_profile_defaults(APP_CONFIG_VALUES *config)
 {
     config->temporal_nr_strength = TEMPORAL_NR_DEFAULT;
     config->spatial_nr_strength = SPATIAL_NR_OFF;
-    config->output_route = LIVEVIEW_OUTPUT_UVC;
+    cfg_output_defaults(config);
     config->runtime_bpr_enable = 1;
 }

@@ -14,6 +14,7 @@ typedef struct {
 	unsigned int fps;
 	int liveview_mirror;
 	int output_route;
+	int mipi_source;
 	int pseudo_color_mode;
 	int temporal_nr_strength;
 	int spatial_nr_strength;

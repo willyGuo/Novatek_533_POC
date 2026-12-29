@@ -112,6 +112,16 @@ static uint16_t table[BPR_DPC_TABLE_BYTES/2+1] = {
 static uint16_t image[480][644];
 static uint16_t packed[480][640];
 static uint16_t planes[4][480][640]; /* VCAP, TDC, NUC (Q3), FFC */
+#include "Pipeline/Output/output_types.h"
+static unsigned tap, taps, tapped_pixel;
+static uintptr_t tapped_pa;
+static int raw_only, simulated;
+static void mipi_copy_stage(VIDEO_LIVEVIEW *stream, unsigned ticket, const HD_VIDEO_FRAME *cap,
+                            const HD_VIDEO_FRAME *frame) {
+    assert(stream && cap->phy_addr[0]==(UINTPTR)planes[0] && ticket==tap);
+    ++taps; tapped_pa=frame->phy_addr[0];
+    tapped_pixel=((const uint16_t *)tapped_pa)[115*640+180];
+}
 static int stages, forwarded, ready, fault_stops, expected_repair;
 enum { TDC = 1, NUC = 2, FFC = 4 };
 typedef struct { int table_ready, has_b_plus; } FFC_FRAME_STATE;
@@ -130,6 +140,7 @@ typedef struct { int table_ready, has_b_plus; } FFC_FRAME_STATE;
 /* Live BPR switches */
 static HD_RESULT simulate_stage(HD_VIDEO_FRAME *in, HD_VIDEO_FRAME *out, int bit, int index)
 {
+    ++simulated;
     *out=*in;
     /* The uncorrected defect must reach every enabled stage. */
     assert(((uint16_t *)in->phy_addr[0])[115*640+180]==0);
@@ -152,12 +163,17 @@ static int run_live(VIDEO_LIVEVIEW *p_stream0, int bpr_bypassed, int manual_cali
     HD_VIDEO_FRAME tdc_video_frame, nuc_video_frame, ffc_video_frame;
     HD_VIDEO_FRAME *current_frame=&vcap_video_frame, *snapshot_final_frame;
     HD_RESULT ret;
+    const unsigned ticket = (manual_calibration || bpr_bypassed) ? 0 : tap;
     /* Live correction code */
     (void)deferred_minus_pa;
     assert(repair_original==(expected_repair && snapshot_final_frame!=&vcap_video_frame));
     assert(p_stream0->corrected_q3==(!manual_calibration && !!(stages&NUC)));
     for (int i=0;i<4;++i)
         if (snapshot_final_frame->phy_addr[0]==(UINTPTR)planes[i]) return i;
+    assert(!"unexpected preview plane");
+raw_delivered:
+    assert(raw_only && tap && taps == 1);
+    return 4;
 release_vcap_frame:
     return -1;
 }
@@ -172,7 +188,19 @@ static void check_live(VIDEO_LIVEVIEW *stream, int enabled, int pass, int table_
         row[179]=1000+i*18000; row[180]=0; row[181]=row[179]+3;
     }
     int before_map=maps, before_from=from_device, before_to=to_device;
+    tap = enabled % 5 + 1;
+    taps = 0;
     assert(run_live(stream,bypass,manual)==expected);
+    assert(taps == (unsigned)(!bypass && !manual));
+    if (taps) {
+        unsigned selected=0;
+        if (tap>=2 && (enabled&TDC) && !(pass&TDC)) selected=1;
+        if (tap>=3 && (enabled&NUC)) selected=2;
+        if (tap>=4 && (enabled&FFC) && table_ready && !(pass&FFC)) selected=3;
+        assert(tapped_pa==(uintptr_t)planes[selected]);
+        assert(tapped_pixel==(tap==5 && expected_repair ? 1002+selected*18000 : 0));
+    }
+    tap=0;
     for (int i=0;i<4;++i) {
         unsigned target=i==expected && expected_repair ? 1002+i*18000 : 0;
         assert(planes[i][115][180]==target);
@@ -204,6 +232,19 @@ static void test_live_bpr(VIDEO_LIVEVIEW *s)
     RAW_INPUT_SLOT *out[]={&s->thermal_tdc_out,&s->thermal_nuc_out,&s->thermal_ffc_out};
     for (int i=0;i<3;++i) out[i]->blk=out[i]->pa=out[i]->va=(UINTPTR)planes[i+1];
     check_live(s,TDC|NUC|FFC,0,1,0,0,3);
+    /* A dedicated MIPI capture stops precisely at its selected stage. */
+    raw_only=1;
+    for (tap=1;tap<=5;tap++) {
+        taps=simulated=0;
+        for (int i=0;i<4;i++) planes[i][115][180]=0;
+        const int prior=to_device;
+        assert(run_live(s,0,0)==4);
+        assert(simulated==(tap<5?(int)tap-1:3));
+        assert(taps==1 && tapped_pa==(uintptr_t)planes[simulated]);
+        assert((tapped_pixel!=0)==(tap==5));
+        assert((to_device>prior)==(tap==5));
+    }
+    tap=raw_only=0;
     check_live(s,TDC|NUC|FFC,0,0,0,0,2); /* FFC table not ready */
     check_live(s,TDC|NUC|FFC,FFC,1,0,0,2);
     check_live(s,NUC,0,1,0,0,2);

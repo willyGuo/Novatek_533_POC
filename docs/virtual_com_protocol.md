@@ -36,7 +36,7 @@ RAW owner copies a valid frame → fixed RAM capture slot
 
 ## Application Command API 2
 
-韌體使用 Application Command API 2，HELLO 分別回報 Sensor ADC、VTEMP_D 與 Lens 的讀取能力（`sensor_temperature`、`sensor_vtemp`、`lens_temperature`），封包使用 Framing v1。完整指令、35 項 CFG 參數對照和操作說明見 [Application Command API 2](application_command_api.md)。
+韌體使用 Application Command API 2，HELLO 分別回報 Sensor ADC、VTEMP_D 與 Lens 的讀取能力（`sensor_temperature`、`sensor_vtemp`、`lens_temperature`），封包使用 Framing v1。完整指令、36 項 CFG 參數對照和操作說明見 [Application Command API 2](application_command_api.md)。
 
 ```text
 GET weighted_mapping clip_limit
@@ -45,7 +45,9 @@ GET sensor temperature
 GET sensor vtemp
 GET liveview output_route
 SET liveview output_route 2
+SET liveview mipi_source 3
 GET liveview status
+SET liveview mipi_source 0
 GET liveview temporal_nr_strength
 SET liveview temporal_nr_strength 2
 GET liveview spatial_nr_strength
@@ -56,6 +58,8 @@ EXEC raw RECORD corrected 30
 EXEC firmware ENTER DFU
 LIST system modules
 ```
+
+上述 `mipi_source 3` 讓雙輸出中的 MIPI 傳送 NUC RAW，`0` 恢復預覽。Virtual COM 只負責這項設定和狀態查詢。接收端要從 DSI 取得影格，像素排列見 [MIPI RAW](mipi_raw.md)。
 
 ## 指令格式
 
@@ -70,7 +74,7 @@ request_id 為非零 UINT32，由 PC 遞增；同時等待的要求最多 8 個�
 | 指令 | 行為 |
 |---|---|
 | `HELLO` | 回報 `protocol:1`、RAW 尺寸與位元格式、`chunk`、`link_session` 及裝置能力。每次重新連線時重新握手，結束舊 RAW session。 |
-| `LIST system settings` | 回傳 35 項 Application CFG 及 Gamma／快門設定，共 37 項。Gamma 另附[預覽與 ISP CFG 保存資訊](application_command_api.md#isp-gamma-曲線)。 |
+| `LIST system settings` | 回傳 36 項 Application CFG 及 Gamma／快門設定，共 38 項。Gamma 另附[預覽與 ISP CFG 保存資訊](application_command_api.md#isp-gamma-曲線)。 |
 | `GET <module> <parameter>` | 讀取設定或狀態。 |
 | `SET <module> <parameter> <value>` | 驗證、保存 CFG 或套用 runtime 控制，回覆 value、apply 與 persistent。 |
 | `EXEC <module> <operation> [arguments...]` | 直接執行 RAW 擷取、NUC、TDC、FFC、Liveview restart 或 DFU。完整名稱與參數見 [API 2 指令表](application_command_api.md)。 |
@@ -271,6 +275,7 @@ Histogram 與 Weighted enable 互斥；SET 後重新 LIST 取得連動的新值�
 | `temporal_nr_strength` | Display | 0..3 / 1 | frame |
 | `spatial_nr_strength` | Display | 0..3 / 1 | frame |
 | `output_route` | Liveview | 0..2 / 1 | frame |
+| `mipi_source` | Liveview | 0..5 / 1 | frame |
 | `fps` | Liveview | 30..60 / 30 | restart |
 | `startup_skip_frames` | Liveview | 0..2147483647 / 1 | restart |
 | `nuc_correction` | NUC | 0..1 / 1 | immediate |
@@ -312,7 +317,7 @@ Histogram 與 Weighted enable 互斥；SET 後重新 LIST 取得連動的新值�
 
 - `python tests/integration/test_virtual_com.py`：實際 C service 的指令分流、CRC/chunk、PC ACK、早期 NACK、提前／缺少 ACK、斷線、舊 session、停止取消；另用 Python struct/zlib 驗證完整 614400-byte RAW。
 - `python tests/integration/test_virtual_com_capture.py`：實際背景 writer thread、copy buffer、busy 跳幀、Stop 完成當前張、PC failure 不計數、三種階段。
-- `python tests/integration/test_app_config.py` 驗證 35 項 CFG 設定、保存與回復、數值和跨欄位限制。
+- `python tests/integration/test_app_config.py` 驗證 36 項 CFG 設定、保存與回復、數值和跨欄位限制。
 - `python tests/unit/test_cfg_upload.py`：上傳位元組一致性、上一版備份、CRC／序號與暫存清理。Toolkit 有同名測試，涵蓋兩種 CFG、進度、取消與逾時。
 - Toolkit：`python -m unittest discover -s tests -p test_virtual_com.py -v` 與 `test_serial_terminal.py`，涵蓋 Qt fake COM、自動握手、設定、RAW 存檔與結果路徑、CRC、磁碟錯誤、重連 ACK 隔離。
 

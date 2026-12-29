@@ -1,5 +1,8 @@
 #include "test_pattern.h"
 #include "../liveview.h"
+#include "../Output/output_route.h"
+#include "../../Config/app_config.h"
+#include <stdio.h>
 #include <pthread.h>
 #include <string.h>
 
@@ -107,43 +110,74 @@ static HD_RESULT prepare_buffer(TEST_PATTERN_BUFFER *buffer, unsigned id)
     return HD_OK;
 }
 
-HD_RESULT display_test_pattern_set(unsigned id)
+/* The control lock serializes source writes and Stop. The display worker
+ * only sees published buffers and can finish its JPEG during a DSI switch. */
+static void select_buffer(TEST_PATTERN_BUFFER *next)
 {
-    if (id > LIVEVIEW_TEST_PATTERN_MAX) return HD_ERR_NG;
-
     pthread_mutex_lock(&lock);
-    HD_RESULT ret = HD_OK;
-    if (id == (selected ? selected->id : 0)) goto done;
+    TEST_PATTERN_BUFFER *previous = selected;
+    selected = next;
+    /* A display worker that leased the previous source must not submit it
+     * to LCD0 after this change. Its source remains pinned until completion. */
+    if (previous != next) output_route_video_changed();
+    if (previous && previous != in_flight) (void)release_buffer(previous);
+    pthread_mutex_unlock(&lock);
+}
 
-    TEST_PATTERN_BUFFER *next = NULL;
+void liveview_clear_test_pattern(void)
+{
+    select_buffer(NULL);
+}
+
+static HD_RESULT prepare_pattern(unsigned id, TEST_PATTERN_BUFFER **next)
+{
+    pthread_mutex_lock(&lock);
+    HD_RESULT ret = HD_ERR_NG;
     for (unsigned i = 0; i < DISPLAY_TEST_PATTERN_BUFFER_COUNT; ++i) {
         TEST_PATTERN_BUFFER *buffer = &buffers[i];
         if (buffer == selected || buffer == in_flight) continue;
         ret = release_buffer(buffer);
-        if (ret != HD_OK) goto done;
-        next = buffer;
+        if (ret != HD_OK) break;
+        *next = buffer;
     }
-
-    if (id) {
-        if (!next) {
-            ret = HD_ERR_NG;
-            goto done;
-        }
-        ret = prepare_buffer(next, id);
-        if (ret != HD_OK) {
-            (void)release_buffer(next);
-            goto done;
-        }
+    if (ret == HD_OK) {
+        ret = prepare_buffer(*next, id);
+        if (ret != HD_OK) (void)release_buffer(*next);
     }
-
-    /* VideoOut takes its own VB reference. The pool only returns a block
-     * after both this module and the hardware have released it. */
-    TEST_PATTERN_BUFFER *previous = selected;
-    selected = id ? next : NULL;
-    if (previous && previous != in_flight) (void)release_buffer(previous);
-done:
     pthread_mutex_unlock(&lock);
     return ret;
+}
+
+const char *liveview_remote_test_pattern(unsigned id)
+{
+    if (id > LIVEVIEW_TEST_PATTERN_MAX) return "INVALID_TEST_PATTERN";
+
+    const char *failure = NULL;
+    liveview_control_lock();
+    if (!liveview_is_running()) {
+        failure = "LIVEVIEW_REQUIRED";
+    } else if (!id) {
+        liveview_clear_test_pattern();
+    } else if (id != display_test_pattern_get()) {
+        /* Allocate before leaving RAW. No pattern lock is held during CFG
+         * save or a source change. The private slot is never leased on failure. */
+        TEST_PATTERN_BUFFER *next = NULL;
+        HD_RESULT ret = prepare_pattern(id, &next);
+        int source;
+        OUTPUT_ERROR error = {0};
+        if (ret != HD_OK) {
+            printf("Display test pattern %u failed=%d\n", id, ret);
+            failure = "TEST_PATTERN_FAILED";
+        } else if (app_config_get_int("mipi_source", &source) ||
+                   (source && app_config_set_remote("mipi_source", "0", &error))) {
+            (void)release_buffer(next);
+            failure = error.code ? error.code : "TEST_PATTERN_FAILED";
+        } else {
+            select_buffer(next);
+        }
+    }
+    liveview_control_unlock();
+    return failure;
 }
 
 unsigned display_test_pattern_get(void)
@@ -157,7 +191,7 @@ unsigned display_test_pattern_get(void)
 int display_test_pattern_acquire(HD_VIDEO_FRAME *frame)
 {
     pthread_mutex_lock(&lock);
-    int acquired = selected != NULL;
+    int acquired = selected ? (int)selected->id : 0;
     if (acquired) {
         in_flight = selected;
         *frame = in_flight->frame;

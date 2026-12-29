@@ -20,6 +20,8 @@
 #include "../Export/recording.h"
 #include "../Export/snapshot.h"
 #include "../Input/video_capture.h"
+#include "../Output/DSI/mipi_raw.h"
+#include "../Output/output_route.h"
 #include "raw_pipeline.h"
 #include "tone_control.h"
 #include "vendor_videocapture.h"
@@ -107,11 +109,35 @@ static int liveview_vcap_rate_skip(VCAP_RATE_LIMIT *limit,
 
 /* Check USB and export state before taking the calibration lock. A request
  * racing this snapshot stays pending for the next VCAP frame. */
-static int liveview_output_idle(VIDEO_LIVEVIEW *stream)
+static int liveview_output_idle(VIDEO_LIVEVIEW *stream, unsigned raw_ticket)
 {
-	return liveview_get_output_route() == LIVEVIEW_OUTPUT_UVC &&
-		uvc_output_is_idle(&stream->uvc_output) &&
-		!__atomic_load_n(&stream->cap_snap, __ATOMIC_ACQUIRE) && !raw_recording_is_busy();
+	const int route = liveview_get_output_route();
+	if (route != LIVEVIEW_OUTPUT_UVC && !raw_ticket) return 0;
+	if (route != LIVEVIEW_OUTPUT_DSI && !uvc_output_is_idle(&stream->uvc_output)) return 0;
+	return !__atomic_load_n(&stream->cap_snap, __ATOMIC_ACQUIRE) && !raw_recording_is_busy();
+}
+
+/* Drain the last RAWALL input before dropping preview history. Both USB idle
+ * and a stand-alone RAW tap stop feeding the ISP until a consumer returns. */
+static int liveview_idle_preview(VIDEO_LIVEVIEW *stream, VCAP_RATE_LIMIT *rate)
+{
+	if (rate->idle) return 1;
+	if (raw_input_drain(stream) != HD_OK) return 0;
+	rate->idle = 1;
+	agc_lut_worker_clear(stream->agc_weighted_worker);
+	temporal_nr_reset(stream->temporal_nr);
+	return 1;
+}
+
+/* Snapshot at the stage boundary. Later CPU BPR can modify this very
+ * plane, and VCAP or GFX may reuse its storage on the next frame. */
+static void mipi_copy_stage(VIDEO_LIVEVIEW *stream, unsigned ticket,
+	const HD_VIDEO_FRAME *capture, const HD_VIDEO_FRAME *frame)
+{
+	_Static_assert(SNAPSHOT_FRAME_BYTES == MIPI_Y_BYTES, "MIPI RAW geometry");
+	uint8_t *dst = mipi_raw_reserve(ticket, capture);
+	if (dst)
+		mipi_raw_finish(copy_active_raw_frame(stream, frame, dst, MIPI_Y_BYTES, 0));
 }
 
 /* A submitted frame or an intentional skip succeeds. Only failures need backoff. */
@@ -152,7 +178,9 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 	/* Only RAW advances the index, and it does so when arming an idle ISP.
 	 * The selected slot therefore can't belong to the preceding submission. */
 	raw_slot = &p_stream0->raw_input_slots[p_stream0->raw_input_next_slot];
-	const int output_idle = liveview_output_idle(p_stream0);
+	const unsigned mipi_ticket = output_mipi_ticket();
+	const unsigned raw_ticket = (mipi_ticket & MIPI_SOURCE_MASK) ? mipi_ticket : 0;
+	const int output_idle = liveview_output_idle(p_stream0, raw_ticket);
 
 	/*
 	 * A calibration callback first waits for any in-flight correction here,
@@ -169,24 +197,25 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 	/* Calibration and requested RAW copies need the next capture. Drop early
 	 * preview frames before correction, recording reservations or ISP submission. */
 	const int calibration = bpr_bypassed || manual_calibration || liveview_raw_copy_pending();
-	const int idle = output_idle && !calibration;
+	const int idle = output_idle && !calibration && !raw_ticket;
+	const int raw_only = output_idle && !calibration && raw_ticket;
 	if (idle || liveview_vcap_rate_skip(rate, &vcap_video_frame, calibration)) {
 		pthread_mutex_unlock(&g_manual_calibration_lock);
 		if (liveview_cap_release(p_stream0) != HD_OK) return 0;
-		if (!idle || rate->idle) return 1;
-
-		/* VTEMP_D was already sampled. On entry to idle, finish the last
-		 * ISP submission and reset the deadline and image history once. */
-		if (raw_input_drain(p_stream0) != HD_OK) return 0;
-		rate->idle = 1;
+		if (!idle) return 1;
 		rate->next_us = 0;
-		agc_lut_worker_clear(p_stream0->agc_weighted_worker);
-		temporal_nr_reset(p_stream0->temporal_nr);
-		return 1;
+		return liveview_idle_preview(p_stream0, rate);
 	}
-	rate->idle = 0;
+	if (!raw_only) rate->idle = 0;
 
+	/* RAW and preview use the same Liveview capture cadence. */
+	const unsigned ticket = (manual_calibration || bpr_bypassed) ? 0 : raw_ticket;
 	const int bpr_active = !bpr_bypassed && bpr_cpu_active();
+	const unsigned source = ticket & MIPI_SOURCE_MASK;
+	if (source == LIVEVIEW_MIPI_SENSOR) {
+		mipi_copy_stage(p_stream0, ticket, &vcap_video_frame, current_frame);
+		if (raw_only) goto raw_delivered;
+	}
 	/* NUC and TDC calibration use a private copy of the capture. */
 	liveview_service_raw_copy(p_stream0, &vcap_video_frame, bpr_active);
 	const int tdc_active = tdc_is_active();
@@ -209,6 +238,10 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 		if (tdc_video_frame.phy_addr[0] != current_frame->phy_addr[0])
 			current_frame = &tdc_video_frame;
 	}
+	if (source == LIVEVIEW_MIPI_TDC) {
+		mipi_copy_stage(p_stream0, ticket, &vcap_video_frame, current_frame);
+		if (raw_only) goto raw_delivered;
+	}
 
 	const unsigned nuc_generation = nuc_correction_generation();
 	const unsigned tdc_generation = tdc_correction_generation();
@@ -221,7 +254,8 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 	const int apply_ffc = !manual_calibration && ffc_enabled && ffc_state.table_ready;
 	UINTPTR deferred_minus_pa = 0;
 	if (!manual_calibration && nuc_enabled) {
-		if (apply_ffc && ffc_state.has_b_plus && nuc_has_negative_offset())
+		/* A NUC tap needs both offset planes before FFC. */
+		if (source != LIVEVIEW_MIPI_NUC && apply_ffc && ffc_state.has_b_plus && nuc_has_negative_offset())
 			deferred_minus_pa = p_stream0->thermal_b_minus_pa;
 		ret = nuc_apply(current_frame,
 				&nuc_video_frame,
@@ -240,6 +274,10 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 		}
 
 		current_frame = &nuc_video_frame;
+	}
+	if (source == LIVEVIEW_MIPI_NUC) {
+		mipi_copy_stage(p_stream0, ticket, &vcap_video_frame, current_frame);
+		if (raw_only) goto raw_delivered;
 	}
 
 	if (apply_ffc) {
@@ -265,6 +303,10 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 		if (ffc_video_frame.phy_addr[0] != current_frame->phy_addr[0])
 			current_frame = &ffc_video_frame;
 	}
+	if (source == LIVEVIEW_MIPI_FFC) {
+		mipi_copy_stage(p_stream0, ticket, &vcap_video_frame, current_frame);
+		if (raw_only) goto raw_delivered;
+	}
 
 	/* A disabled or pass-through stage leaves current_frame at the last
 	 * available plane. Repair there, including Q3, before any AGC read. */
@@ -272,6 +314,10 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 		printf("CPU BPR could not access or synchronize the live frame\n");
 		liveview_request_fault_stop(p_stream0, 0);
 		goto release_vcap_frame;
+	}
+	if (source == LIVEVIEW_MIPI_BPR) {
+		mipi_copy_stage(p_stream0, ticket, &vcap_video_frame, current_frame);
+		if (raw_only) goto raw_delivered;
 	}
 	/* When every correction passed through, VCAP itself is already repaired. */
 	const int repair_original = bpr_active && current_frame != &vcap_video_frame;
@@ -462,6 +508,13 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 		raw_profile_record(times);
 	}
 	return 1;
+
+raw_delivered:
+	/* RAW has copied its own pixels. No USB preview or export needs this
+	 * capture, so neither later corrections nor display processing are due. */
+	pthread_mutex_unlock(&g_manual_calibration_lock);
+	if (liveview_cap_release(p_stream0) != HD_OK) return 0;
+	return liveview_idle_preview(p_stream0, rate);
 
 release_vcap_frame:
 	if (record_stages) raw_recording_cancel_reservation();

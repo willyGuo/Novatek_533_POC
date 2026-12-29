@@ -7,7 +7,7 @@ import sys
 
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parent
-SDK_TESTS = {"test_atto640_modes", "test_tone_frame_sync"}
+SDK_TESTS = {"test_atto640_modes", "test_tone_frame_sync", "test_mipi_panel"}
 
 
 def run_test(test, sdk):

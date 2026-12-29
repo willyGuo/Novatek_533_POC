@@ -2,6 +2,7 @@
 #define APP_CONFIG_H
 #include <stddef.h>
 #include <stdint.h>
+#include "../Pipeline/Output/output_types.h"
 #include "../Device/Sensor/ATTO640/atto640_register.h"
 
 typedef struct {
@@ -12,7 +13,7 @@ size_t app_config_setting_count(void);
 const APP_CONFIG_SETTING *app_config_setting(size_t index);
 int app_config_get_text(const char *key,char *out,size_t capacity);
 int app_config_update_text(const char *key,const char *value);
-int app_config_set_remote(const char *key,const char *value);
+int app_config_set_remote(const char *key,const char *value,OUTPUT_ERROR *error);
 const char *app_config_path(void);
 #define APP_CONFIG_INVALID_FPS (-2)
 #define APP_CONFIG_INVALID_SENSOR (-3)

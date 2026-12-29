@@ -240,6 +240,8 @@ static int app_config_get_int_impl(const char *key, int *value)
 		*value = (int)g_app_config.fps;
 	} else if (strcmp(key, "output_route") == 0) {
 		*value = g_app_config.output_route;
+	} else if (!strcmp(key, "mipi_source")) {
+		*value = g_app_config.mipi_source;
 	} else if (strcmp(key, "liveview_mirror") == 0) {
 		*value = g_app_config.liveview_mirror;
 	} else if (strcmp(key, "pseudo_color_mode") == 0) {
@@ -319,6 +321,7 @@ static int app_config_save_impl(void)
 	fprintf(fp, "fps=%u\n", g_app_config.fps);
 	fprintf(fp, "liveview_mirror=%d\n", g_app_config.liveview_mirror);
 	fprintf(fp, "output_route=%d\n", g_app_config.output_route);
+	fprintf(fp, "mipi_source=%d\n", g_app_config.mipi_source);
 	fprintf(fp, "pseudo_color_mode=%d\n", g_app_config.pseudo_color_mode);
 	fprintf(fp, "temporal_nr_strength=%d\n", g_app_config.temporal_nr_strength);
 	fprintf(fp, "spatial_nr_strength=%d\n", g_app_config.spatial_nr_strength);
@@ -490,10 +493,16 @@ done:
 int app_config_get_int(const char *key,int *value) { int ret; cfg_lock(); ret=app_config_get_int_impl(key,value); cfg_unlock(); return ret; }
 int app_config_update_text(const char *key,const char *value)
 {
+    OUTPUT_ERROR error = {0};
+    return cfg_update_text(key, value, &error);
+}
+
+int cfg_update_text(const char *key, const char *value, OUTPUT_ERROR *error)
+{
     int ret;
     if (!key || !value) return -1;
     liveview_control_lock();
-    cfg_lock(); ret=app_config_update_text_impl(key,value); cfg_unlock();
+    cfg_lock(); ret=app_config_update_text_impl(key,value,error); cfg_unlock();
     liveview_control_unlock();
     return ret;
 }
@@ -535,6 +544,7 @@ static int cfg_validate_upload(const char *path)
 		}
 		if ((!strcmp(key, "runtime_bpr_enable") || !strcmp(key, "temporal_nr_strength") ||
 		     !strcmp(key, "spatial_nr_strength") || !strcmp(key, "output_route") ||
+		     !strcmp(key, "mipi_source") ||
 		     !strncmp(key, "agc_weighted_adaptive_gain_", sizeof("agc_weighted_adaptive_gain_") - 1)) &&
 		    cfg_store_pair(&candidate, key, value) < 0) {
 			fclose(fp);

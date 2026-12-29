@@ -24,7 +24,7 @@ def main():
         harness = r'''
 #include <assert.h>
 #include <stdio.h>
-int app_config_update_text(const char *k,const char *v) { (void)k; (void)v; abort(); }
+int cfg_update_text(const char *k,const char *v,OUTPUT_ERROR *err) { (void)k; (void)v; (void)err; abort(); }
 int main(void) {
     APP_CONFIG_VALUES c = {0};
     FILE *fp = fopen("default.cfg", "r");

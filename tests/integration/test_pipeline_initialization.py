@@ -298,6 +298,58 @@ static void test_idle_preview(void)
     puts("PASS: idle UVC drains once, clears history and resumes for host, DSI, exports or calibration");
 }
 
+static void test_raw_only_pacing(void)
+{
+    VIDEO_LIVEVIEW stream={0};
+    VCAP_RATE_LIMIT rate=liveview_vcap_rate_init(60);
+    drain_status=drains=nr_resets=lut_resets=raw_samples=0;
+    route=LIVEVIEW_OUTPUT_DSI;
+    host_session=1;
+    raw_ticket=MIPI_GENERATION|LIVEVIEW_MIPI_NUC;
+    for (unsigned i=0;i<60;i++)
+        assert(preview_gate(&stream,&rate,1000000ULL+i*1000000ULL/60U)==SKIP);
+    assert(raw_samples==60 && drains==1 && lut_resets==1 && nr_resets==1);
+    assert(releases==60 && rate.idle);
+    /* An attached host only needs preview when USB is an active route. */
+    route=LIVEVIEW_OUTPUT_BOTH;
+    for (unsigned i=0;i<60;i++)
+        assert(preview_gate(&stream,&rate,2000000ULL+i*1000000ULL/60U)==KEEP);
+    assert(raw_samples==120 && !rate.idle && releases==60);
+    host_session=0;
+    assert(preview_gate(&stream,&rate,3000000)==SKIP && drains==2);
+    stream.cap_snap=1;
+    assert(preview_gate(&stream,&rate,3016667)==KEEP && !rate.idle);
+    stream.cap_snap=0;
+    int *consumers[]={&recording,&g_manual_calibration_active,&g_raw_copy_pending,&bpr_capture};
+    for (unsigned i=0;i<4;i++) {
+        *consumers[i]=1;
+        assert(preview_gate(&stream,&rate,3033333+i*16667)==KEEP);
+        *consumers[i]=0;
+    }
+    /* Changing the source does not introduce a separate sample timer. */
+    raw_ticket+=MIPI_GENERATION;
+    unsigned before=raw_samples;
+    assert(preview_gate(&stream,&rate,3100000)==SKIP && raw_samples==before+1);
+    raw_ticket+=MIPI_GENERATION;
+    assert(preview_gate(&stream,&rate,3116667)==SKIP && raw_samples==before+2);
+    rate=liveview_vcap_rate_init(30);
+    before=raw_samples;
+    for (unsigned i=0;i<60;i++) assert(preview_gate(&stream,&rate,4000000ULL+i*1000000ULL/60U)==SKIP);
+    assert(raw_samples==before+30);
+    host_session=1;
+    before=raw_samples;
+    for (unsigned i=0;i<60;i++) {
+        if (i==1) raw_ticket+=MIPI_GENERATION;
+        int accepted=preview_gate(&stream,&rate,5000000ULL+i*1000000ULL/60U);
+        assert(accepted==(i%2 ? SKIP:KEEP));
+        assert(raw_samples==before+(i+2)/2);
+    }
+    raw_ticket=raw_samples=releases=0;
+    route=LIVEVIEW_OUTPUT_UVC;
+    host_session=1;
+    puts("PASS: RAW only drains preview once, shared 60 or 30 FPS with dual output, capture overrides");
+}
+
 static void test_startup_skip(void)
 {
     VIDEO_LIVEVIEW stream = {0};
@@ -347,6 +399,7 @@ int main(void)
 {
     test_preview_pacing();
     test_idle_preview();
+    test_raw_only_pacing();
     test_startup_skip();
     HD_DIM dim = {640, 480}; HD_PATH_ID path;
     const unsigned cap_cfg[] = {CALL_CAP_OPEN, HD_VIDEOCAP_PARAM_DRV_CONFIG,
@@ -488,7 +541,8 @@ def main():
     selected += re.search(r"^#define STARTUP_VCAP_STALL_MS .+$", source, re.M)[0] + "\n"
     selected += extract_function(source, "liveview_is_stopping", "inline int")
     selected += fw.definitions(capture, "skip_vcap_frame")
-    selected += fw.declarations(raw, "VCAP_RATE_LIMIT") + fw.definitions(raw, "liveview_vcap_rate_init", "liveview_vcap_rate_skip")
+    selected += fw.declarations(raw, "VCAP_RATE_LIMIT")
+    selected += fw.definitions(raw, "liveview_vcap_rate_init", "liveview_vcap_rate_skip")
     # Run the production gate. A skip returns directly after unlocking and releasing VCAP.
     gate = raw.index("const int bpr_bypassed =", raw.index("static int liveview_process_live_frame("))
     selected += """
@@ -496,6 +550,7 @@ enum { FAILED=0, SKIP=1, KEEP=2 };
 static int g_raw_copy_pending, g_manual_calibration_active, bpr_capture, g_manual_calibration_lock;
 static int route, recording, drains, drain_status, lut_resets, nr_resets;
 static UINT32 host_session=1;
+static unsigned raw_ticket, raw_samples;
 int liveview_get_output_route(void) { return route; }
 static int uvc_output_is_idle(const UVC_OUTPUT *output)
 {
@@ -511,19 +566,22 @@ static HD_RESULT raw_input_drain(VIDEO_LIVEVIEW *stream)
     ++drains;
     return drain_status;
 }
-""" + fw.definitions(raw, "liveview_output_idle") + """
+""" + fw.definitions(raw, "liveview_output_idle", "liveview_idle_preview") + """
 static int liveview_bpr_capture_active(void) { return bpr_capture; }
 static int liveview_raw_copy_pending(void) { return g_raw_copy_pending; }
 static void pthread_mutex_unlock(int *lock) { assert(*lock == 1); *lock=0; }
 static int preview_gate(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMIT *rate, UINT64 timestamp)
 {
     HD_VIDEO_FRAME vcap_video_frame = {.timestamp=timestamp};
-    const int output_idle = liveview_output_idle(p_stream0);
+    const int output_idle = liveview_output_idle(p_stream0, raw_ticket);
     assert(!g_manual_calibration_lock);
     g_manual_calibration_lock=1;
 """ + raw[gate:raw.index("const int bpr_active =", gate)] + """
+    raw_samples += ticket != 0;
+    if (raw_only) goto raw_delivered;
     pthread_mutex_unlock(&g_manual_calibration_lock);
     return KEEP;
+""" + raw[raw.index("raw_delivered:", gate):raw.index("release_vcap_frame:", gate)] + """
 }
 """
     selected += source[source.index("/* Start acquires a prefix"):source.index("static HD_RESULT open_module(")]

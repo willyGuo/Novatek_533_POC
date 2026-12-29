@@ -47,12 +47,23 @@ int ffc_shading_is_ready(void) { abort(); }
 int ffc_shading_is_active(void) { abort(); }
 int videoproc_isp_menu_run(void) { abort(); }
 static int shading_requested, startup_requested, ffc_requested;
-static int route, reject_panel, route_changes;
+static int route, routed_source, reject_panel, route_changes, pattern;
+void liveview_clear_test_pattern(void) { pattern=0; }
 int liveview_is_running(void) { return 1; }
 int liveview_get_output_route(void) { return route; }
-int liveview_set_output_route(int next) {
-    if (reject_panel && next) return -1;
-    ++route_changes;route=next;return 0;
+static OUTPUT_ERROR last_error;
+static int set_remote(const char *key,const char *value) {
+    return app_config_set_remote(key,value,&last_error);
+}
+int liveview_set_output_route(int next, int source, OUTPUT_ERROR *error) {
+    if (reject_panel && next) {
+        *error=(OUTPUT_ERROR){"MIPI_PANEL_MISSING", -1, 0, 0};
+        return -1;
+    }
+    ++route_changes;
+    route=next;
+    routed_source=source;
+    return 0;
 }
 void liveview_control_lock(void) {}
 void liveview_control_unlock(void) {}
@@ -143,54 +154,82 @@ int main(void) {
     assert(app_config_spatial_nr_strength()==1);
     assert(!app_config_get_int("spatial_nr_strength",&value) && value==1);
     assert(!app_config_get_int("output_route",&value) && value==0);
+    assert(!app_config_get_int("mipi_source",&value) && !value);
+    assert(app_config_get_int("mipi_raw_fps",&value)<0);
+    assert(set_remote("mipi_source","6")<0);
+    assert(set_remote("mipi_raw_fps","30")<0);
+    assert(!set_remote("mipi_source","5"));
+    assert(!app_config_load() && g_app_config.mipi_source==5);
     for (int mode=0;mode<=2;++mode) {
         char text[2]={(char)('0'+mode),0}, saved[12];
-        assert(!app_config_set_remote("output_route",text) && route==mode);
+        assert(!set_remote("output_route",text) && route==mode && routed_source==5);
         assert(!app_config_load() && g_app_config.output_route==mode);
         assert(!app_config_get_text("output_route",saved,sizeof(saved)) && !strcmp(saved,text));
     }
     for (const char **bad=(const char*[]){"-1","3","1.5","1e0",NULL}; *bad; ++bad)
-        assert(app_config_set_remote("output_route",*bad)<0 && route==2);
+        assert(set_remote("output_route",*bad)<0 && route==2);
     fail_rename=1;
-    assert(app_config_set_remote("output_route","0")<0 && route==2);
+    assert(set_remote("output_route","0")<0 && route==2 && routed_source==5);
+    assert(!strcmp(last_error.code,"OUTPUT_CFG_SAVE_FAILED"));
     assert(!app_config_load() && g_app_config.output_route==2);
-    assert(!app_config_set_remote("output_route","0"));
+    assert(!set_remote("output_route","0"));
     reject_panel=1;
-    assert(app_config_set_remote("output_route","1")<0 && !route);
+    assert(set_remote("output_route","1")<0 && !route);
     assert(!app_config_load() && !g_app_config.output_route);
     reject_panel=0;
     assert(!app_config_update_int("output_route",2));
-    load_profile("output_mode=1\n");
-    assert(!g_app_config.output_route);
+    pattern=4;
+    assert(!set_remote("output_route","2") && pattern==4);
+    assert(!set_remote("mipi_source","0") && !pattern);
+    pattern=7;
+    fail_rename=1;
+    int before_failed_save=route_changes;
+    assert(set_remote("mipi_source","3")<0 && pattern==7 && !g_app_config.mipi_source);
+    assert(route_changes==before_failed_save+2 && route==2 && !routed_source);
+    assert(!strcmp(last_error.code,"OUTPUT_CFG_SAVE_FAILED"));
+    reject_panel=1;
+    assert(set_remote("mipi_source","5")<0 && !strcmp(last_error.code,"MIPI_PANEL_MISSING"));
+    assert(!app_config_load() && g_app_config.output_route==2 && g_app_config.mipi_source==0);
+    reject_panel=0;
+    assert(pattern==7);
+    assert(!set_remote("mipi_source","5") && routed_source==5 && !last_error.code && !pattern);
+    assert(!app_config_load() && g_app_config.mipi_source==5);
+    /* The camera fell back to UVC. Exiting RAW must not reopen the missing panel. */
+    route=0;
+    reject_panel=1;
+    assert(!set_remote("mipi_source","0") && !route && g_app_config.output_route==2);
+    reject_panel=0;
+    load_profile("output_mode=1\nfps=60\nmipi_raw_fps=30\n");
+    assert(g_app_config.fps==60 && !g_app_config.output_route && !g_app_config.mipi_source);
     route=0;
     for (unsigned level=0;level<4;++level) {
         char text[2]={(char)('0'+level),0}, saved[12];
-        assert(!app_config_set_remote("temporal_nr_strength",text));
+        assert(!set_remote("temporal_nr_strength",text));
         assert(app_config_temporal_nr_strength()==level);
         assert(!app_config_load() && app_config_temporal_nr_strength()==level);
         assert(!app_config_get_text("temporal_nr_strength",saved,sizeof(saved)) && !strcmp(saved,text));
     }
-    assert(app_config_set_remote("temporal_nr_strength","4")<0);
-    assert(app_config_set_remote("temporal_nr_strength","-1")<0);
-    assert(app_config_set_remote("temporal_nr_strength","1.5")<0);
-    assert(app_config_set_remote("temporal_nr_threshold_low","1")<0);
+    assert(set_remote("temporal_nr_strength","4")<0);
+    assert(set_remote("temporal_nr_strength","-1")<0);
+    assert(set_remote("temporal_nr_strength","1.5")<0);
+    assert(set_remote("temporal_nr_threshold_low","1")<0);
     assert(app_config_temporal_nr_strength()==3);
     assert(app_config_spatial_nr_strength()==0); /* Missing from the legacy profile. */
     check_spatial_nr_migration();
     for (unsigned level=0;level<4;++level) {
         char text[2]={(char)('0'+level),0}, saved[12];
-        assert(!app_config_set_remote("spatial_nr_strength",text));
+        assert(!set_remote("spatial_nr_strength",text));
         assert(app_config_spatial_nr_strength()==level);
         assert(!app_config_load() && app_config_spatial_nr_strength()==level);
         assert(!app_config_get_text("spatial_nr_strength",saved,sizeof(saved)) && !strcmp(saved,text));
         assert(app_config_temporal_nr_strength()==3);
     }
     for (const char **bad=(const char*[]){"-1","4","1.5","161","2junk",NULL}; *bad; ++bad)
-        assert(app_config_set_remote("spatial_nr_strength",*bad)<0 && app_config_spatial_nr_strength()==3);
+        assert(set_remote("spatial_nr_strength",*bad)<0 && app_config_spatial_nr_strength()==3);
     fail_rename=1;
-    assert(app_config_set_remote("spatial_nr_strength","0")<0 && app_config_spatial_nr_strength()==3);
+    assert(set_remote("spatial_nr_strength","0")<0 && app_config_spatial_nr_strength()==3);
     assert(!app_config_load() && app_config_spatial_nr_strength()==3);
-    assert(!app_config_set_remote("temporal_nr_strength","0") && app_config_spatial_nr_strength()==3);
+    assert(!set_remote("temporal_nr_strength","0") && app_config_spatial_nr_strength()==3);
     load_profile("temporal_nr_strength=0\n");
     assert(app_config_temporal_nr_strength()==0 && app_config_spatial_nr_strength()==0);
     assert(bpr_runtime_is_enabled());
@@ -222,7 +261,7 @@ int main(void) {
     assert(app_config_startup_sensor(ATTO_GSK)==-1);
     load_profile("fps=30\nsensor_gsk=0x016d\n");
     assert(app_config_startup_sensor(ATTO_GSK)==0x016D);
-    assert(app_config_set_remote("fps","60")==0);
+    assert(set_remote("fps","60")==0);
     assert(app_config_load()==0 && app_config_startup_sensor(ATTO_GSK)==0x016D);
     assert(app_config_set_sensor(ATTO_GSK, 0x02AB, 1)==NULL && host_sensor[ATTO_GSK]==0x02AB);
     assert(app_config_load()==0 && app_config_startup_sensor(ATTO_GSK)==0x02AB && host_fps==60);
@@ -246,7 +285,7 @@ int main(void) {
     load_profile("sensor_gfid=0x0018\nsensor_tint=0x05d6\nsensor_cint=0x0000\nfps=60\nsensor_gsk=0x0167\n");
     assert(app_config_startup_sensor(ATTO_GFID)==0x18 && app_config_startup_sensor(ATTO_TINT)==0x5d6);
     assert(app_config_startup_sensor(ATTO_CINT)==0 && app_config_startup_sensor(ATTO_GSK)==0x0167);
-    assert(app_config_set_remote("fps","30")==0 && host_fps==60);
+    assert(set_remote("fps","30")==0 && host_fps==60);
     assert(app_config_set_sensor(ATTO_TINT,0x05D6,1)==NULL);
     assert(app_config_load()==0 && host_fps==30 && app_config_startup_sensor(ATTO_TINT)==0x05D6);
     assert(app_config_set_sensor(ATTO_TINT,0x02D7,0)==NULL);
@@ -299,11 +338,11 @@ int main(void) {
     load_profile("fps=30\ntdc_sensor_enable=1\ntdc_correction=0\n");
     assert(host_tdc_sensor_enable && !host_tdc_lens_enable);
     fail_rename=1;
-    assert(app_config_set_remote("tdc_sensor_enable","0")<0 && host_tdc_sensor_enable);
-    assert(app_config_set_remote("tdc_lens_enable","2")<0 && !host_tdc_lens_enable);
-    assert(app_config_set_remote("tdc_lens_enable","1")==0 && host_tdc_lens_enable);
-    assert(app_config_set_remote("tdc_sensor_enable","0")==0 && !host_tdc_sensor_enable);
-    assert(app_config_set_remote("tdc_correction","1")<0);
+    assert(set_remote("tdc_sensor_enable","0")<0 && host_tdc_sensor_enable);
+    assert(set_remote("tdc_lens_enable","2")<0 && !host_tdc_lens_enable);
+    assert(set_remote("tdc_lens_enable","1")==0 && host_tdc_lens_enable);
+    assert(set_remote("tdc_sensor_enable","0")==0 && !host_tdc_sensor_enable);
+    assert(set_remote("tdc_correction","1")<0);
     assert(app_config_load()==0 && !host_tdc_sensor_enable && host_tdc_lens_enable);
     puts("PASS: legacy master migrates to both component switches, whose writes apply independently after save");
     const char *sensor_reference_key="tdc_sensor_reference_temperature_c";
@@ -317,16 +356,16 @@ int main(void) {
     load_profile("fps=30\ntdc_reference_temperature_c=27.5\ntdc_lens_reference_temperature_c=30.5\n");
     assert(host_tdc_sensor_reference_temperature_tenths==275 && host_tdc_lens_reference_temperature_tenths==305);
     fail_rename=1;
-    assert(app_config_set_remote(sensor_reference_key,"-10.5")<0);
+    assert(set_remote(sensor_reference_key,"-10.5")<0);
     assert(host_tdc_sensor_reference_temperature_tenths==275 && host_tdc_lens_reference_temperature_tenths==305);
-    assert(app_config_set_remote(sensor_reference_key,"-10.5")==0);
+    assert(set_remote(sensor_reference_key,"-10.5")==0);
     assert(host_tdc_sensor_reference_temperature_tenths==-105 && host_tdc_lens_reference_temperature_tenths==305);
     assert(app_config_load()==0);
     assert(host_tdc_sensor_reference_temperature_tenths==-105 && host_tdc_lens_reference_temperature_tenths==305);
     const char *invalid_references[]={"-40.1","125.1","20.55","nan","inf"," "};
     for (unsigned i=0; i<sizeof(invalid_references)/sizeof(invalid_references[0]); ++i) {
-        assert(app_config_set_remote(sensor_reference_key,invalid_references[i])<0);
-        assert(app_config_set_remote(lens_reference_key,invalid_references[i])<0);
+        assert(set_remote(sensor_reference_key,invalid_references[i])<0);
+        assert(set_remote(lens_reference_key,invalid_references[i])<0);
     }
     assert(app_config_get_text(sensor_reference_key,reference_value,sizeof(reference_value))==0);
     assert(!strcmp(reference_value,"-10.5"));
@@ -343,12 +382,12 @@ int main(void) {
     load_profile("fps=30\n");
     assert(host_tdc_sensor_reference_temperature_tenths==250 && host_tdc_lens_reference_temperature_tenths==250);
     puts("PASS: successful TDC saves request an immediate update and persist, with legacy and default fallback");
-    assert(app_config_set_remote("fps","30")==0);
+    assert(set_remote("fps","30")==0);
     assert(app_config_load()==0 && g_app_config.fps==30);
-    assert(app_config_set_remote("fps","60")==0 && host_fps==30);
+    assert(set_remote("fps","60")==0 && host_fps==30);
     assert(app_config_get_int("fps", &value)==0 && value==60);
     assert(app_config_load()==0 && host_fps==60);
-    assert(app_config_set_remote("fps","30")==0);
+    assert(set_remote("fps","30")==0);
     assert(app_config_load()==0 && host_fps==30);
     load_profile("fps=61\n");
     assert(g_app_config.fps==30 && host_fps==30);
@@ -363,7 +402,7 @@ int main(void) {
     assert(!app_config_liveview_menu_run() && app_config_spatial_nr_strength()==3);
     assert(!app_config_load() && app_config_temporal_nr_strength()==2 && app_config_spatial_nr_strength()==3);
     assert(app_config_load()==0 && host_fps==60);
-    assert(app_config_set_remote("fps","45")<0 && g_app_config.fps==60 && host_fps==60);
+    assert(set_remote("fps","45")<0 && g_app_config.fps==60 && host_fps==60);
     load_profile("fps=45\n");
     assert(g_app_config.fps==30 && host_fps==30);
     load_profile("fps=60\n");
@@ -372,9 +411,9 @@ int main(void) {
     load_profile("fps=30\nruntime_skip_frames=3\n");
     assert(g_app_config.fps==30 && host_fps==30);
     puts("PASS: CFG, direct update and UART menu enforce the two output rates and restart semantics");
-    assert(app_config_set_remote("runtime_skip_frames","2")<0);
+    assert(set_remote("runtime_skip_frames","2")<0);
     assert(app_config_get_int("runtime_skip_frames",&value)<0);
-    assert(app_config_set_remote("sensor_fps","60")<0);
+    assert(set_remote("sensor_fps","60")<0);
     assert(app_config_get_int("sensor_fps", &value)<0);
     load_profile("fps=30\nsensor_fps=0\n");
     assert(host_fps==30);
@@ -383,7 +422,7 @@ int main(void) {
     assert(app_config_update_int("ffc_startup_enable",0)==0 && startup_requested);
     assert(app_config_get_int("ffc_startup_enable", &value)==0 && value==0);
     assert(app_config_load()==0 && !startup_requested);
-    assert(app_config_set_remote("ffc_startup_enable","1")==0 && !startup_requested);
+    assert(set_remote("ffc_startup_enable","1")==0 && !startup_requested);
     assert(app_config_load()==0 && startup_requested);
     assert(app_config_update_int("shutter_interval_sec",0)==0 && shutter_interval==0);
     assert(app_config_update_int("shutter_close_wait_ms",321)==0 && shutter_wait==321);
@@ -397,9 +436,9 @@ int main(void) {
     agc_histogram_p1_p99_get_params(&histogram);
     assert(histogram.percentile_low==5 && histogram.percentile_high==95 && histogram.minimum_span_dn==100);
     assert(app_config_update_int("agc_histogram_p1_p99_lut_apply_mode",2)<0);
-    assert(app_config_set_remote("agc_histogram_p1_p99_lut_update_interval_frames","8")<0);
+    assert(set_remote("agc_histogram_p1_p99_lut_update_interval_frames","8")<0);
     assert(app_config_get_int("agc_histogram_p1_p99_lut_update_interval_frames",&value)<0);
-    assert(app_config_set_remote("agc_histogram_p1_p99_lut_apply_mode","0")<0);
+    assert(set_remote("agc_histogram_p1_p99_lut_apply_mode","0")<0);
     assert(app_config_load()==0);
     agc_histogram_p1_p99_get_params(&histogram);
     assert(app_config_get_int("ffc_shading_enable", &value)==0 && value==0);
@@ -416,7 +455,7 @@ int main(void) {
     for (size_t i=0; i<sizeof(retired_raw_keys)/sizeof(retired_raw_keys[0]); ++i) {
         const char *key=retired_raw_keys[i];
         assert(app_config_get_int(key,&value)<0);
-        assert(app_config_set_remote(key,"1")<0);
+        assert(set_remote(key,"1")<0);
         assert(app_config_update_int(key,1)<0);
         fprintf(fp,"%s=1\n",key);
     }
@@ -441,12 +480,13 @@ int main(void) {
     assert(app_config_load()==0);
     assert(!memcmp(&old_histogram,&g_app_config.histogram_p1_p99,sizeof(old_histogram)));
     char value_text[48];
-    assert(app_config_setting_count()==35);
+    assert(app_config_setting_count()==36);
     const APP_CONFIG_SETTING *fps_setting=NULL;
     unsigned required_settings=0;
     for (size_t i=0; i<app_config_setting_count(); ++i) {
         const APP_CONFIG_SETTING *setting=app_config_setting(i);
         assert(strcmp(setting->key,"sensor_fps"));
+        assert(strncmp(setting->key,"mipi_",5) || !strcmp(setting->key,"mipi_source"));
         if (!strcmp(setting->key,"temporal_nr_strength") || !strcmp(setting->key,"spatial_nr_strength")) {
             assert(!strcmp(setting->group,"Display") && !strcmp(setting->apply,"frame"));
             assert(setting->minimum==0 && setting->maximum==3 && setting->step==1);
@@ -468,61 +508,61 @@ int main(void) {
     assert(app_config_bpr_menu_run()==0 && !bpr_is_enabled() && !bpr_runtime_is_enabled());
     assert(app_config_load()==0 && !bpr_is_enabled() && !bpr_runtime_is_enabled());
     assert(!app_config_get_text("runtime_bpr_enable",value_text,sizeof(value_text)) && !strcmp(value_text,"0"));
-    assert(!app_config_set_remote("runtime_bpr_enable","1") && bpr_runtime_is_enabled());
+    assert(!set_remote("runtime_bpr_enable","1") && bpr_runtime_is_enabled());
     assert(app_config_load()==0 && !bpr_is_enabled() && bpr_runtime_is_enabled());
-    assert(!app_config_set_remote("bpr_correction","1") && bpr_is_enabled());
+    assert(!set_remote("bpr_correction","1") && bpr_is_enabled());
     assert(app_config_load()==0 && bpr_is_enabled() && bpr_runtime_is_enabled());
     assert(!app_config_get_int("runtime_bpr_enable",&value) && value==1);
-    assert(app_config_set_remote("runtime_bpr_enable","2")<0);
-    assert(app_config_set_remote("runtime_bpr_enable","0.5")<0);
-    assert(app_config_set_remote("runtime_bpr_threshold","15")<0);
-    assert(app_config_set_remote("bpr_threshold","15")<0);
+    assert(set_remote("runtime_bpr_enable","2")<0);
+    assert(set_remote("runtime_bpr_enable","0.5")<0);
+    assert(set_remote("runtime_bpr_threshold","15")<0);
+    assert(set_remote("bpr_threshold","15")<0);
     assert(app_config_get_text("bpr_threshold",value_text,sizeof(value_text))<0);
     assert(app_config_get_int("bpr_threshold",&value)<0);
     assert(app_config_load()==0 && bpr_runtime_is_enabled());
-    assert(app_config_set_remote(NULL,"1")<0 && app_config_set_remote("fps",NULL)<0);
-    assert(app_config_set_remote("fps","0")<0 && app_config_set_remote("fps","61")<0);
-    assert(app_config_set_remote("fps","nan")<0 && app_config_set_remote("fps","1.5")<0);
+    assert(set_remote(NULL,"1")<0 && set_remote("fps",NULL)<0);
+    assert(set_remote("fps","0")<0 && set_remote("fps","61")<0);
+    assert(set_remote("fps","nan")<0 && set_remote("fps","1.5")<0);
 
-    assert(app_config_set_remote("agc_weighted_clip_limit","2.3")==0);
+    assert(set_remote("agc_weighted_clip_limit","2.3")==0);
     assert(app_config_get_text("agc_weighted_clip_limit",value_text,sizeof(value_text))==0);
     assert(!strcmp(value_text,"2.3"));
-    assert(app_config_set_remote("agc_weighted_clip_limit","2.35")<0);
-    assert(app_config_set_remote("agc_weighted_lut_apply_mode","2")<0);
-    assert(app_config_set_remote("agc_weighted_lut_apply_mode","0")<0);
-    assert(app_config_set_remote("agc_weighted_cdf_mode","1")<0);
+    assert(set_remote("agc_weighted_clip_limit","2.35")<0);
+    assert(set_remote("agc_weighted_lut_apply_mode","2")<0);
+    assert(set_remote("agc_weighted_lut_apply_mode","0")<0);
+    assert(set_remote("agc_weighted_cdf_mode","1")<0);
     assert(app_config_get_text("agc_weighted_cdf_mode",value_text,sizeof(value_text))<0);
-    assert(app_config_set_remote("agc_weighted_lut_redistribution_enable","0")<0);
+    assert(set_remote("agc_weighted_lut_redistribution_enable","0")<0);
     assert(app_config_get_text("agc_weighted_lut_redistribution_enable",value_text,sizeof(value_text))<0);
     assert(g_app_config.weighted.adaptive_gain_enable==1);
     assert(g_app_config.weighted.adaptive_min_tenths==20 && g_app_config.weighted.adaptive_max_tenths==80);
     assert(g_app_config.weighted.adaptive_target_span==160);
-    assert(app_config_set_remote("agc_weighted_adaptive_gain_target_span","0")<0);
-    assert(app_config_set_remote("agc_weighted_adaptive_gain_target_span","256")<0);
-    assert(app_config_set_remote("agc_weighted_adaptive_gain_target_span","1.5")<0);
-    assert(app_config_set_remote("agc_weighted_adaptive_gain_target_span","140")==0);
+    assert(set_remote("agc_weighted_adaptive_gain_target_span","0")<0);
+    assert(set_remote("agc_weighted_adaptive_gain_target_span","256")<0);
+    assert(set_remote("agc_weighted_adaptive_gain_target_span","1.5")<0);
+    assert(set_remote("agc_weighted_adaptive_gain_target_span","140")==0);
     assert(app_config_get_text("agc_weighted_adaptive_gain_target_span",value_text,sizeof(value_text))==0);
     assert(!strcmp(value_text,"140"));
-    assert(app_config_set_remote("agc_weighted_linear_blend_percent","20")<0);
-    assert(app_config_set_remote("agc_weighted_histogram_power","0.75")<0);
+    assert(set_remote("agc_weighted_linear_blend_percent","20")<0);
+    assert(set_remote("agc_weighted_histogram_power","0.75")<0);
     assert(g_app_config.weighted.hot_memory_enable==1);
-    assert(app_config_set_remote("agc_weighted_hot_memory_enable","2")<0);
-    assert(app_config_set_remote("agc_weighted_hot_memory_enable","-1")<0);
-    assert(app_config_set_remote("agc_weighted_hot_memory_enable","0")==0);
+    assert(set_remote("agc_weighted_hot_memory_enable","2")<0);
+    assert(set_remote("agc_weighted_hot_memory_enable","-1")<0);
+    assert(set_remote("agc_weighted_hot_memory_enable","0")==0);
     assert(app_config_get_text("agc_weighted_hot_memory_enable",value_text,sizeof(value_text))==0);
     assert(!strcmp(value_text,"0"));
     assert(app_config_weighted_menu_run()==0);
     assert(g_app_config.weighted.hot_memory_enable==1);
     assert(!g_app_config.weighted.adaptive_gain_enable);
     assert(g_app_config.weighted.adaptive_min_tenths==15 && g_app_config.weighted.adaptive_max_tenths==48);
-    assert(app_config_set_remote("agc_weighted_adaptive_gain_min","5.1")<0);
-    assert(app_config_set_remote("agc_weighted_adaptive_gain_max","1.3")<0);
-    assert(app_config_set_remote("agc_weighted_adaptive_gain_min","1.45")<0);
-    assert(app_config_set_remote("agc_weighted_adaptive_gain_max","255.1")<0);
-    assert(app_config_set_remote("agc_weighted_adaptive_gain_enable","2")<0);
-    assert(app_config_set_remote("agc_weighted_adaptive_gain_enable","0")==0);
-    assert(app_config_set_remote("agc_weighted_adaptive_gain_min","1.7")==0);
-    assert(app_config_set_remote("agc_weighted_adaptive_gain_max","6.1")==0);
+    assert(set_remote("agc_weighted_adaptive_gain_min","5.1")<0);
+    assert(set_remote("agc_weighted_adaptive_gain_max","1.3")<0);
+    assert(set_remote("agc_weighted_adaptive_gain_min","1.45")<0);
+    assert(set_remote("agc_weighted_adaptive_gain_max","255.1")<0);
+    assert(set_remote("agc_weighted_adaptive_gain_enable","2")<0);
+    assert(set_remote("agc_weighted_adaptive_gain_enable","0")==0);
+    assert(set_remote("agc_weighted_adaptive_gain_min","1.7")==0);
+    assert(set_remote("agc_weighted_adaptive_gain_max","6.1")==0);
     assert(app_config_get_text("agc_weighted_adaptive_gain_min",value_text,sizeof(value_text))==0);
     assert(!strcmp(value_text,"1.7"));
     AGC_WEIGHTED_PARAMS live_weighted;
@@ -532,12 +572,12 @@ int main(void) {
     assert(live_weighted.adaptive_min_tenths==17 && live_weighted.adaptive_max_tenths==61);
     assert(app_config_get_text("agc_weighted_lut_apply_mode",value_text,sizeof(value_text))<0);
     assert(app_config_get_text("agc_histogram_p1_p99_lut_apply_mode",value_text,sizeof(value_text))<0);
-    assert(app_config_set_remote("agc_weighted_lut_update_interval_frames","8")<0);
+    assert(set_remote("agc_weighted_lut_update_interval_frames","8")<0);
     assert(app_config_get_text("agc_weighted_lut_update_interval_frames",value_text,sizeof(value_text))<0);
     const char *retired_band_keys[] = {"agc_weighted_band_weight",
         "agc_weighted_band_low_percentile", "agc_weighted_band_high_percentile"};
     for (size_t i=0;i<sizeof(retired_band_keys)/sizeof(retired_band_keys[0]);++i) {
-        assert(app_config_set_remote(retired_band_keys[i],"1")<0);
+        assert(set_remote(retired_band_keys[i],"1")<0);
         assert(app_config_get_text(retired_band_keys[i],value_text,sizeof(value_text))<0);
     }
     fp=fopen(APP_CONFIG_PATH,"w"); assert(fp);
@@ -574,6 +614,7 @@ int main(void) {
     assert(!strstr(old_file,"raw_temporal_denoise_"));
     assert(strstr(old_file,"agc_histogram_p1_p99_temporal_previous_percent=83"));
     assert(!strstr(old_file,"sensor_fps="));
+    assert(!strstr(old_file,"mipi_raw_"));
     assert(!strstr(old_file,"agc_weighted_fast_optimize_"));
     assert(!strstr(old_file,"agc_weighted_band_"));
     assert(!strstr(old_file,"_lut_update_interval_frames="));
@@ -631,21 +672,22 @@ int main(void) {
     original=fopen(backup,"rb");assert(original);
     size_t backup_size=fread(current_file,1,sizeof(current_file),original);fclose(original);
     assert(backup_size==old_size && !memcmp(current_file,old_file,old_size));
-    assert(app_config_save()<0 && app_config_set_remote("fps","30")<0 && g_app_config.fps==30);
-    assert(app_config_set_remote("runtime_skip_frames","1")<0);
+    assert(app_config_save()<0 && set_remote("fps","30")<0 && g_app_config.fps==30);
+    assert(set_remote("mipi_source","5")<0 && !strcmp(last_error.code,"OUTPUT_CFG_RESTART_REQUIRED"));
+    assert(set_remote("runtime_skip_frames","1")<0);
     original=fopen(APP_CONFIG_PATH,"rb");assert(original);
     size_t new_size=fread(current_file,1,sizeof(current_file),original);fclose(original);
     assert(new_size==sizeof(profile)-1 && !memcmp(current_file,profile,new_size));
     assert(app_config_load()==0 && g_app_config.fps==60 && host_apply_calls==before_apply+1);
     assert(app_config_get_int("runtime_skip_frames",&value)<0);
-    assert(app_config_set_remote("fps","30")==0 && g_app_config.fps==30);
+    assert(set_remote("fps","30")==0 && g_app_config.fps==30);
     original=fopen(APP_CONFIG_PATH,"rb");assert(original);
     new_size=fread(current_file,1,sizeof(current_file)-1,original);fclose(original);current_file[new_size]=0;
     assert(strstr(current_file,"fps=30") && !strstr(current_file,"output_mode="));
     assert(!strstr(current_file,"runtime_skip_frames="));
     assert(!strstr(current_file,"bpr_threshold=") && strstr(current_file,"runtime_bpr_enable=1"));
-    assert(app_config_set_remote("tdc_sensor_enable","1")==0);
-    assert(app_config_set_remote("tdc_lens_enable","1")==0);
+    assert(set_remote("tdc_sensor_enable","1")==0);
+    assert(set_remote("tdc_lens_enable","1")==0);
     incoming=fopen(staged,"wb");assert(incoming);
     assert(fputs("# fps=45\nunknown=1\nruntime_skip_frames=5\nsensor_tint=0x05D6\nfps=30\n",incoming)!=EOF && !fclose(incoming));
     assert(app_config_install_file(staged)==0);
@@ -659,7 +701,7 @@ int main(void) {
     host_fps=0;
     load_profile("fps=45\n");
     assert(g_app_config.fps==30 && host_fps==30);
-    assert(app_config_set_remote("agc_weighted_enable","1") == 0);
+    assert(set_remote("agc_weighted_enable","1") == 0);
     assert(agc_mode_take_request() == AGC_MODE_WEIGHTED);
     fail_rename = 1;
     assert(app_config_disable_agc() < 0 && cfg_snapshot().agc_weighted_enable);
@@ -668,7 +710,7 @@ int main(void) {
     assert(!cfg_snapshot().agc_weighted_enable && !cfg_snapshot().agc_histogram_p1_p99_enable);
     puts("PASS: application CFG migrates once, remote SET replaces values, and restart prefers new path");
     puts("PASS: whole-file CFG upload, byte-exact backup, protection until restart and normal CFG loading");
-    puts("PASS: 35 persistent Virtual COM settings, retired keys ignored on load and omitted on save");
+    puts("PASS: 36 persistent Virtual COM settings, retired keys ignored on load and omitted on save");
     puts("PASS: legacy sensor_fps loads safely, is omitted on save and is unavailable for GET or SET");
     puts("PASS: startup FFC deferred, interval/wait/FFC immediate and Histogram cross-field bounds");
     puts("PASS: previous RAW filter keys ignored, Histogram smoothing preserved across save and reload");

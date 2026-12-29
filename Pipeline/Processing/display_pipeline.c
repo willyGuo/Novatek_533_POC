@@ -218,6 +218,9 @@ void *display_pipeline_thread(void *arg)
 			break;
 		}
 		OUTPUT_TARGETS targets = output_route_targets(output_route_get(), host_session != 0);
+		const unsigned mipi_ticket = output_mipi_ticket();
+		const int raw_dsi = (mipi_ticket & MIPI_SOURCE_MASK) != 0;
+		if (raw_dsi) targets.dsi = 0; /* RAW worker owns LCD0, UVC keeps the preview. */
 		if (!targets.uvc && !targets.dsi) {
 			/* Drain the previous JPEG even if the host stopped or USB is full. */
 			if (liveview_proc_release(stream) != HD_OK) break;
@@ -228,12 +231,12 @@ void *display_pipeline_thread(void *arg)
 		/* Select the NV12 source once for both outputs. Camera frame timing
 		 * also paces the test pattern and timestamps each JPEG submission. */
 		HD_VIDEO_FRAME pattern;
-		const int use_pattern = display_test_pattern_acquire(&pattern);
+		const unsigned pattern_id = raw_dsi ? 0 : display_test_pattern_acquire(&pattern);
 		HD_VIDEO_FRAME *mirrored = NULL;
 		HD_VIDEO_FRAME *display = &proc_frame;
 		int separate_output = 0;
 		int color_result = 0;
-		if (use_pattern) {
+		if (pattern_id) {
 			pattern.timestamp = proc_frame.timestamp;
 			pattern.count = proc_frame.count;
 			display = &pattern;
@@ -256,8 +259,8 @@ void *display_pipeline_thread(void *arg)
 		if (color_result != 0) {
 			printf("PseudoColor YUV processing failed; frame dropped\n");
 		} else if (targets.dsi) {
-			int submitted = output_route_push_dsi(display);
-			if (submitted && mirrored) vpe_mirror_mark_displayed(mirrored);
+			/* LCD0 reads its own expanded block. JPEG retains the 640x480 source. */
+			(void)output_route_push_dsi(display, mipi_ticket, pattern_id);
 		}
 		if (!color_result && targets.uvc) {
 			ret = separate_output ? uvc_output_submit_frame(&stream->uvc_output, display, host_session)
@@ -271,7 +274,7 @@ void *display_pipeline_thread(void *arg)
 				continue;
 			}
 		}
-		if (use_pattern) display_test_pattern_complete();
+		if (pattern_id) display_test_pattern_complete();
 		if (mirrored && liveview_release_mirrored_frame(stream, mirrored) != HD_OK) break;
 		if (liveview_proc_release(stream) != HD_OK) break;
 	}
