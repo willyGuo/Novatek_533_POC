@@ -173,42 +173,45 @@ q. Quit
 
 三種模式均保留 USB 列舉、Virtual COM、校正和 RAW 傳輸。切到 DSI Only 時，電腦的 UVC 播放器可能停在最後一幀或因逾時關閉預覽。切回 UVC 後若播放器已結束串流，重新開啟預覽即可。`fps` 和鏡像設定仍依原規則重啟 Liveview 後生效。
 
-**一般影像與測試圖**　兩路共用同一張 640×480 NV12。Normal Video 先完成選用的鏡像和偽彩。Test Pattern 使用所選的灰階圖樣。兩者都從第 1 列開始送影像，沒有資訊列或額外填零。
+**一般影像與測試圖**　兩路共用同一張 640×480 NV12。Normal Video 先完成選用的鏡像和偽彩。Test Pattern 使用所選的灰階圖樣。兩者都從第 1 列開始送影像，沒有資訊列。
 
 | 輸出 | 影像處理 | 接收端格式 |
 |---|---|---|
 | UVC | 原尺寸送 JPEG 編碼 | 640×480 MJPEG |
-| MIPI DSI | 將每個像素水平複製一次，再由 VideoOut 轉成 RGB | 1280×480 RGB888 |
+| MIPI DSI | VideoOut 疊加黑色與透明交錯的遮罩，每對先送黑色再送原像素 | 1280×480 RGB888 |
 
-每一列的前兩個原始像素會依下圖送出，列數維持 480。接收端要還原 640×480 時，每對取第一個即可。
+一般影像與測試圖的接收端要取每對的**第二個像素**。以 1 開始編號，位置 1、3、5… 的三個分量都應為零，位置 2、4、6… 依序是 P1、P2、P3…。480 列都採用相同排列。
 
 ```text
-640   [ R1 G1 B1 ]               [ R2 G2 B2 ]              …
-1280  [ R1 G1 B1 ] [ R1 G1 B1 ] [ R2 G2 B2 ] [ R2 G2 B2 ] …
+位置       1            2            3            4        …      1279           1280
+RGB   [ 00 00 00 ] [ R1 G1 B1 ] [ 00 00 00 ] [ R2 G2 B2 ] … [ 00 00 00 ] [ R640 G640 B640 ]
 ```
 
-實際複製發生在 NV12 階段。Y 從 `Y1 Y2` 展開為 `Y1 Y1 Y2 Y2`，UV 從 `U1 V1 U2 V2` 展開為 `U1 V1 U1 V1 U2 V2 U2 V2`。顯示執行緒只在啟用 MIPI 影像輸出時做這項處理。一般影像逐幀展開，同一張測試圖重用已展開的像素並更新影格編號及時間戳。切換 Normal Video 和測試圖不需重開 LCD0。實際接收 FPS 需在板端量測。
+MIPI 的 NV12 緩衝區仍保留 `Y1 Y1 Y2 Y2` 及成對展開的 UV。相鄰像素共用色度，直接把 Y 寫成 0 可能留下偽彩。因此 LCD0 用 FB0 的 ARGB4444 遮罩蓋住每對的第一個像素。所有來源共用已開啟的 LCD0。首次選擇一般影像或測試圖時建立遮罩，切到 RAW 時停用遮罩，兩個位置都用來送資料。切回影像時直接啟用原遮罩。
 
-**板端條件**　請用 `Driver/Display/` 的 `panel.c` 和 `dispdev_ifdsi.c` 重建 `disp_ifdsi_lcd1_nt35510.ko`，搭配新版 APP 部署。開機腳本 `Driver/S10_SysInit2` 載入面板模組。APP 會檢查 IDE1 的 LCD0 輸出尺寸和 NV12 輸入格式，舊版 640×480 模組無法啟用新版 MIPI。詳見[板端整合](docs/mipi_raw.md#板端整合)。
+雙輸出時，若板子有獨立供電，拔除 USB 或電腦關閉預覽後 MIPI 會繼續送圖。重新接上 USB 並開啟 UVC 預覽後，韌體等 SDK 確認舊傳輸已結束，再送新的影格。
+
+**板端條件**　請用 `Driver/Display/` 的 `panel.c` 和 `dispdev_ifdsi.c` 重建 `disp_ifdsi_lcd1_nt35510.ko`，搭配新版 APP 部署。開機腳本 `Driver/S10_SysInit2` 已列入面板模組及 `nvt_fb.ko`。所有 MIPI 來源都需要新版面板回報 `full_range=Y`，一般影像與測試圖另需可用的 FB0。詳見[板端整合](docs/mipi_raw.md#板端整合)。
 
 **上板檢查**
 
 1. 先讀 `GET liveview output_route` 及 `GET liveview mipi_source`，記錄原設定並選 Normal Video。按 **Read** 或送 `GET liveview status` 核對目前輸出。
-2. 送 `SET liveview output_route 2`，開啟 UVC，確認兩端的方向、偽彩和熱影像一致。切換 Test Pattern 5，核對 MIPI 每列灰階以兩個像素為一組變化，首列與末列都要有圖。切回 Normal Video，關閉電腦預覽，確認面板仍更新。
+2. 送 `SET liveview output_route 2`，開啟 UVC，確認 MIPI 偶數位置還原出的熱影像和 UVC 方向、偽彩一致。切換 Test Pattern 5，依[板端驗收](docs/mipi_raw.md#板端驗收)逐列檢查零值與灰階斜坡。切回 Normal Video，關閉電腦預覽，確認面板仍更新。
 3. 切到 `1`，確認只有面板收到新影像，Virtual COM 仍能回應。切回 `0` 檢查 UVC。分別測試 30／60 FPS、鏡像、FFC、重啟後的保存值及連續切換，測完恢復原設定。
-4. `output_route_active` 是目前路徑。`dsi_submitted` 和 `dsi_dropped` 記錄本次 Liveview 成功提交和失敗次數，`dsi_error` 是最近的 DSI 操作結果，包含 RAW 準備錯誤。提交成功仍需檢查面板或接收端。切換時啟動面板失敗會拒絕寫入。若開機時 DSI 啟動失敗，或連續 30 次無法準備或提交影格，系統會退回 UVC，保留原 CFG，可修復後再按 **Write** 重試。
+4. 用 `GET liveview status` 核對 `output_route_active`，間隔幾秒再讀一次。確認 `dsi_submitted` 持續增加，並在接收端確認畫面有更新。`dsi_dropped` 記錄失敗次數，其中 `dsi_overruns` 是送幀時佇列已滿（`-55`）的次數。`dsi_error` 是最近的 DSI 操作結果。
+5. 偶發佇列滿只略過當幀。連續滿 2 秒會在背景重啟 LCD0，成功重啟時 `dsi_restarts` 加 1。若啟動或復原失敗，或其他準備、提交錯誤連續發生 30 次，系統退回 UVC 並保留 CFG。排除原因後再按 **Write** 重試。
 
 ### MIPI RAW
 
 在 **Liveview** 將 **Video Output** 設為 **UVC + MIPI DSI** 並按 **Write**，再將 **Image Source** 設為所需的 RAW 階段並按 **Write**。UVC 持續送一般影像，MIPI 固定送 1280×480。第 1 列起全是 RAW16 像素，沒有資訊列。同一列的有效資料依序為 `P1_L P1_H P2_L P2_H … P640_L P640_H`。RAW 同樣啟用 YCbCr → RGB，Cb、Cr 固定為 `0x80`。例如 `0x1234` 的兩個 RGB888 像素預期依序為 `34 34 34`、`12 12 12`。請同步更新接收端，取出單一分量後直接依 little-endian 還原 RAW16。選 **Normal Video** 恢復預覽。
 
-UVC 和 MIPI 共用 **Liveview → FPS**。選擇 RAW 會清除測試圖，回到 Normal Video 時直接顯示熱影像。若封裝或提交端來不及，略過該張 RAW。用 `GET liveview status` 核對 `mipi_source_active`（實際來源）、`mipi_raw_mode`（驅動狀態）和 `mipi_raw_skipped`。例如雙輸出選 BPR RAW 成功時，三個欄位 `output_route_active`、`mipi_source_active`、`mipi_raw_mode` 應依序為 `2`、`5`、`1`。驅動更新、接收端解碼與上板驗收見 [MIPI RAW 傳輸與接收](docs/mipi_raw.md)。
+UVC 和 MIPI 共用 **Liveview → FPS**。選擇 RAW 會清除測試圖，回到 Normal Video 時直接顯示熱影像。若封裝或提交端來不及，略過該張 RAW，計入 `mipi_raw_skipped`。用 `GET liveview status` 核對實際輸出。例如雙輸出選 BPR RAW 成功時，`output_route_active=2`、`mipi_source_active=5`、`test_pattern=0`。驅動更新、接收端解碼與上板驗收見 [MIPI RAW 傳輸與接收](docs/mipi_raw.md)。
 
 ### Test Pattern
 
 Liveview 運行中，UART 從 **1. Liveview → 6. Test pattern** 輸入 `1`～`10` 選圖樣，輸入 `0` 回到熱影像。Toolkit 的 **Serial Terminal** 可送 `EXEC liveview TEST PATTERN 7`，切回時送 `EXEC liveview TEST PATTERN 0`。
 
-Toolkit 的 **Device Settings → Liveview → Image Source** 可從任一 RAW 階段直接切到 **Test Pattern 1**～**Test Pattern 10**。韌體先準備圖樣，若原本選了 RAW，會把 `mipi_source` 切回 `0` 並保存，再讓所有啟用的輸出共用同一張圖樣。UVC 維持 640×480，MIPI 水平重複為 1280×480。圖樣只在本次 Liveview 生效，重啟後回到熱影像。UVC Only 隱藏 RAW 選項。
+Toolkit 的 **Device Settings → Liveview → Image Source** 可從任一 RAW 階段直接切到 **Test Pattern 1**～**Test Pattern 10**。韌體先準備圖樣，若原本選了 RAW，會把 `mipi_source` 切回 `0` 並保存，再讓所有啟用的輸出共用同一張圖樣。UVC 維持 640×480，MIPI 以 1280×480 送出 `黑、P1、黑、P2…`。圖樣只在本次 Liveview 生效，重啟後回到熱影像。UVC Only 隱藏 RAW 選項。
 
 ### 操作選單
 
@@ -287,7 +290,7 @@ VCAP RAW
   -> VideoProc RAWCAP
      -> No active sink: release YUV
      -> Camera (optional VPE mirror and pseudo color) or test pattern -> NV12 640x480
-        |-> Repeat pixels horizontally -> NV12 1280x480 -> LCD0 / DSI RGB888 (video)
+        |-> Repeat pixels -> NV12 1280x480 -> LCD0 + FB0 -> DSI RGB888 (black, P1, black, P2, ...)
         |-> JPEG / UVC 640x480 (if selected and streaming)
 ```
 
@@ -623,7 +626,9 @@ RAW worker 使用兩個最終 RAWALL 輸入 buffer 交替送入 VideoProc。上�
 
 讀取 Tone Curve 與寫入 ISP 曲線、更新曲線版本及切換 AGC 模式共用同一把鎖，讀回的曲線與版本可相互對應。Histogram 與 Weighted 失敗時丟棄當張。RAWALL 前張完成後，先恢復 baseline ISP tone，成功才將 runtime AGC 設為 Off；CFG 不變。若 tone 恢復失敗，保留原 AGC 模式，下一張重試。UVC 只宣告實際可提供的 MJPEG 格式，不再宣告 H.264。
 
-VCAP、VideoProc 和 VPE 鏡像流程使用 `Pipeline/Buffer/frame_lease.h` 記錄每張借用中的影格。歸還失敗時保留原始影格描述，供停止流程重試。UVC 使用兩個 2 MiB 傳輸 buffer。Encoder worker 複製後即可釋放 bitstream，USB worker 依序提交並等待完成。若顯示執行緒準備影格時兩個 buffer 都在使用，該幀略過 UVC 編碼，DSI 照常更新。已送入 JPEG 的影格仍要等編碼完成，複製前會再次確認傳輸空間。USB 等待失敗時保留正在傳輸的 buffer 至 UVAC 關閉。Stop 先 join CDC、encoder 與 USB worker，再關閉 USB、釋放記憶體。清理尚未成功時，Start／Restart 會要求先重試 Stop。
+VCAP、VideoProc 和 VPE 鏡像流程使用 `Pipeline/Buffer/frame_lease.h` 記錄每張借用中的影格。歸還失敗時保留原始影格描述，供停止流程重試。UVC 使用兩個 2 MiB 傳輸 buffer。Encoder worker 複製後即可釋放 bitstream，USB worker 依序提交並等待完成。若顯示執行緒準備影格時兩個 buffer 都在使用，該幀略過 UVC 編碼，DSI 照常更新。已送入 JPEG 的影格仍要等編碼完成，複製前會再次確認傳輸空間。
+
+若 `UVAC_WaitStrmDone` 失敗，USB worker 保留正在傳輸的 buffer，丟棄尚未送出的舊影格，暫停新 UVC 影格並繼續等待同一筆傳輸。SDK 回報完成或同步關閉 UVAC 後，該 buffer 才能重用或釋放。Stop 先 join CDC、encoder 與 USB worker，再關閉 USB、釋放記憶體。清理尚未成功時，Start／Restart 會要求先重試 Stop。
 
 選擇 UVC Only 且 PC 未開啟預覽時，若沒有快照、錄影或校正取像需求，RAW 執行緒會歸還感測器影格，省去逐幀校正、AGC、降噪及 VideoProc 提交。VCAP 仍持續讀取 VTEMP_D，Virtual COM、溫度補償表更新和快門校正照常運作。DSI 啟用時持續輸出至 LCD0。若只有 MIPI RAW 需要影格，取到指定階段後就歸還影格，省去後續校正及預覽處理。
 
@@ -631,7 +636,9 @@ VCAP、VideoProc 和 VPE 鏡像流程使用 `Pipeline/Buffer/frame_lease.h` 記�
 
 開啟預覽時，每個影格在鏡像處理前記下目前的 UVC session。JPEG 完成時核對 timestamp，複製和交付 USB 時核對 session。關閉再重開預覽會丟棄尚未交付的舊影格。每次最多一張 YUV 送入 JPEG，等待上限為 500 ms。逾時會停止管線並保留 YUV／VPE output，直到編碼器成功停止。實際 USB 重連、JPEG timestamp 和 FPS 仍需上板驗證。
 
-共用記憶體池配置 21 個 RAW block、11 個 640×480 YUV block，另預留 4 個由影像與 RAW 共用的 1280×480 NV12 block（約 3.52 MiB，未計對齊與 metadata）。啟用 MIPI RAW 時另配置兩張 600 KiB 的 RAW 暫存。RAW 配置包含 14 個熱影像處理緩衝區、2 個 RAWALL 輸入位置，並依 SDK 平行擷取範例為 VCAP 預留 `2 + VCAP_OUTPUT_DEPTH` 個 block。輸出佇列深度為 3，因此 VCAP 預留 5 個 block。YUV 配置包含原有的 6 個 block、2 個鏡像輸出位置與 3 個 Test Pattern block。Test Pattern 新增的 3 個 block 約需 1.32 MiB 影像空間，另計 SDK metadata 與對齊。初始化早於讀取 CFG，因此所有模式均預留。
+共用記憶體池配置 21 個 RAW block、11 個 640×480 YUV block，另預留 4 個由影像與 RAW 共用的 1280×480 NV12 block（約 3.52 MiB，未計對齊與 metadata）。RAW 配置包含 14 個熱影像處理緩衝區、2 個 RAWALL 輸入位置，並依 SDK 平行擷取範例為 VCAP 預留 `2 + VCAP_OUTPUT_DEPTH` 個 block。輸出佇列深度為 3，因此 VCAP 預留 5 個 block。YUV 配置包含原有的 6 個 block、2 個鏡像輸出位置與 3 個 Test Pattern block。Test Pattern 新增的 3 個 block 約需 1.32 MiB 影像空間，另計 SDK metadata 與對齊。初始化早於讀取 CFG，因此所有模式均預留。
+
+MIPI 首次使用一般影像或測試圖時配置一張 1,200 KiB 的 FB0 遮罩，保留至關閉 MIPI。RAW 額外使用兩張各 600 KiB 的暫存，離開 RAW 時釋放。直接啟動 RAW 時不需要遮罩。UVC Only 不配置這兩類記憶體。
 
 停止時依序釋放資源。若模組、ISP、記憶體池或 HDAL common 釋放失敗，UART 會提示重試 Stop，並保留尚未完成的步驟。後續重試會略過已釋放的資源。
 
@@ -763,7 +770,9 @@ Clip Limit 設為 0 時直接使用原始計數。啟用時，令 N 為總像素
 
 Weighted Mapping 在 Gain Limit 後、ISP Tone Curve 擬合前固定執行亮度穩定。背景執行緒使用當前影像的直方圖，排除最暗及最亮各 2% 的像素，計算 RAW 與映射亮度的平均值。映射亮度以 LUT 值除以 16 估算。Hot Memory 補入的計數不參與統計。
 
-首次更新、裁尾後 RAW 平均值與參考相差超過 6 DN，或偵測到換景時，直接採用當次曲線並重建兩個參考值。換景判斷取相鄰兩次更新的原始 P25、P50、P75，至少兩項變化超過 6 DN，或四分位距變化超過 12 DN 即視為換景。單純映射亮度改變不會重設參考。其餘每次 LUT 更新，RAW 參考照常追蹤差值的 1/16。令 d 為當前映射平均亮度與亮度參考的絕對差（Gray）。d ≤ 0.5 時固定亮度參考，仍套用偏移補償。0.5 < d < 2 時以 `(d − 0.5) / 24` 的比例向當前亮度移動，d ≥ 2 時恢復 1/16。持續的小幅變化可留下約 0.5 Gray 的參考偏差。將更新後的亮度參考減去當前平均亮度，換算成整數 LUT 偏移量，限制在 ±128（±8 Gray）。整條 LUT 加上相同偏移並限制在 0～4095。未飽和區間的灰階差維持不變。切換模式或重設 LUT 歷史也會清除參考。
+首次更新、裁尾後 RAW 平均值與參考相差超過 6 DN，或偵測到換景時，直接採用當次曲線並重建兩個參考值。換景判斷在原始直方圖的 P25、P50、P75 各向兩側取 floor(N/200) 個排名求平均（640×480 時各 3,073 個像素）。至少兩項比上次變動超過 6 DN 時立即換景。若只有四分位距變動超過 12 DN，下一次更新仍相對原參考同方向超過 12 DN 才確認。Hot Memory 共用當次的區間平均值。
+
+單純映射亮度改變不會重設參考。其餘每次 LUT 更新，RAW 參考照常追蹤差值的 1/16。令 d 為當前映射平均亮度與亮度參考的絕對差（Gray）。d ≤ 0.5 時固定亮度參考，仍套用偏移補償。0.5 < d < 2 時以 `(d − 0.5) / 24` 的比例向當前亮度移動，d ≥ 2 時恢復 1/16。持續的小幅變化可留下約 0.5 Gray 的參考偏差。將更新後的亮度參考減去當前平均亮度，換算成整數 LUT 偏移量，限制在 ±128（±8 Gray）。整條 LUT 加上相同偏移並限制在 0～4095。未飽和區間的灰階差維持不變。切換模式或重設 LUT 歷史也會清除參考。
 
 AGC output RAW 與 ISP 擬合共用穩定後的 LUT。Corrected RAW 和 Percentile Linear 不受影響。無獨立 CFG 或選單開關。
 
@@ -782,12 +791,15 @@ Weighted Mapping 啟用時，預設採用 Adaptive Gain，Weighted Mapping 的�
 1. Hot Memory、Adaptive Gain 和 ISP 擬合共用原始直方圖的一次百分位掃描。Adaptive 的 P1、P99、P99.9 分別以低端第 k、高端第 k、高端第 m 個像素為中心，向兩側各取排名的 10%（向下取整）求平均。k = max(1, floor(N/100))，m = max(1, floor(N/1000))。640×480 時涵蓋 615、615、61 個像素。非 Adaptive 保留單點百分位。
    - N ≥ 100 時，以低端第 2k 個像素同法估計 P2。P1 下限為 P2 − max(6, P50 − P2)，避免孤立冷區佔用過多灰階。Adaptive ISP 擬合共用受保護的低端點，限制在實際最小值至原始 P99 之間。
    - Adaptive Gain 保留端點平滑。在同場景、P99−P1 至少 12 DN 時，P1 每次向目標移動最多 1 + floor((P99 − P1)/64) DN，受當前有效範圍及中位數約束。P99、P99.9 每次向目標移動最多 `1 + floor((上一端點−當前 P1)/64)` DN，端點不得低於前一個百分位。換景、重設或跨度不足時直接使用當次值。
-2. 每次更新 LUT 計算一次 `S=P99−P1`（RAW12 DN）。基準增益上限 `G=clamp(有效 Target/S,Min,Max)`，單位為 Gray/DN。S ≤ 6 時直接使用 Min，避免除零和放大近均勻畫面的雜訊。6 < S < 12 時改用 `Min+(G−Min)×(S−6)/6`。6 和 12 DN 是暫定門檻，仍需均勻場實測。細節充足且預設 2／8／160 時，12～20 DN 使用 8，40 DN 使用 4，80 DN 以上使用 2。Target 控制斜率上限，實際輸出跨度取決於 Weighted LUT 和 ISP 擬合。
+2. 每次更新 LUT 先用整數端點判斷 P99−P1 是否 ≤ 6 DN。此時直接使用 Min，避免除零和放大近均勻畫面的雜訊。其餘情況以 Q14 保留 P99 與 P1 取整前的平均差 S，若仍有端點受移動步長限制，則用當次受限端點的差值。細節目標與除法共用 S，算出基準增益上限 `G=clamp(有效 Target/S,Min,Max)`，再套用低對比保護及變化限制。單位為 Gray/DN。實際輸出跨度取決於 Weighted LUT 和 ISP 擬合。
+   - 低對比保護使用當前量測的 Q14 跨度，P1 仍遵守 P2 下限。換景或重設時，以當次測量值初始化參考跨度 R。相同場景中，測量值低於 R 時立即下修 R，高於 R 超過 1 DN 時才將 R 調至測量值減 1 DN。整數跨度 ≤ 6 時 R 重設為 6，此後測量值在 6、7 DN 間反覆變動時，增益維持 Min。
+   - R 在 6～12 DN 時使用 `Min+(G−Min)×(R−6)/6`，達 12 DN 時使用完整 G。若整數跨度 ≥ 14 DN，直接離開保護區。這些門檻仍需實機驗證。細節充足、跨度為整數且以預設 2／8／160 初始化時，12～20 DN 使用 8，40 DN 使用 4，80 DN 以上使用 2。
+   - 以 Min 1、Max 6、Target 120 且細節充足的畫面為例，當 P1 為 2400，P99 從 2408.5008 變為 2408.4992 時，整數跨度從 9 變為 8。使用小數跨度後，兩次增益上限都接近 3.08 Gray/DN，避免因單一像素變化從 3.50 跳至 2.67。
    - 僅在 6 < S < 48 且可能改變增益時，背景 Worker 每兩次有效更新量一次空間細節。中央寬高各 80% 每 12×12 區域交錯取 8×8，分成四個 4×4 平均值。水平與垂直方向分別比較兩條平行邊，取兩條邊中較小的絕對差，0.75 DN 以下不計，至 1.75 DN 線性增加到 16 分。同向加分、反向扣分。淨分再扣掉 floor(sqrt(32 × 反向分數的平方和)) 作為隨機波動餘量，再除以總滿分。有效票率 ≤4‰ 視為平坦，≥12‰ 保留完整 Target，中間線性內插。少於 96 個取樣區時沿用設定值。
    - 平坦區以 min(設定 Target, 60, 3×S) 為目標，24～48 DN 漸退至設定值。細節權重使用 3/4 歷史，切景或重設後立即重測。Min、Max 及原有增益變化限制仍生效。這只改變映射，不會對 RAW 或顯示像素做時間降噪。
-   - 同場景下，跨度至少 12 DN 時，基準增益每次更新最多變化前次上限的 1/32（Q8 向上取整，調整步長至少 128 個 Q8 單位，約 0.031 Gray/DN）。熱源進出會逐步改變背景亮度，實際收斂時間取決於 LUT 更新速率。
-   - 同次統計取中位數 P50（偶數像素取較低者）。令 C=P50−P1、W=P99−P50。當 C>2W 且 W>6 DN 時，低溫區如天空可能占去大部分灰階。在 P1～P50 減少斜率，將同等灰階分給 P50～P99。兩側仍受 Min、Max 限制。區間外維持基準上限。
-   - 移轉量為 `G × min((C−W)/2, C−2W)`，W 在 6～12 DN 之間時乘上 `(W−6)/6`。移轉量不超過 `(G−Min)×C` 或 `(Max−G)×W`。基準已達 Min 或 Max 時不移轉。此處按全圖直方圖分段，無法區分天空和其他低溫物體。低溫區局部對比會下降。
+   - 同場景下，基準增益每次更新最多變化前次上限的 1/32（Q8 向上取整，調整步長至少 128 個 Q8 單位，約 0.031 Gray/DN）。整數跨度 ≤ 6 或 S < 12 且新上限較前次下降至少 20% 時立即降低增益。升高增益時仍會限速，對比恢復時間取決於 LUT 更新速率。
+   - 冷暖分界以 P50 區間平均值初始化，保留 Q8 精度。分段啟用期間，同一場景的分界變動在 ±0.5 DN 內時維持原值，超出時每次跟隨超出量的 1/4。換景時立即重算。令 C=分界−P1、W=P99−分界，當 C>2W、W>6 DN 且當次 P99−P50>6 DN 時，從冷區移轉部分灰階給暖區。跨越分界的 1 DN 步階依冷暖區各自占比混合斜率，兩側仍受 Min、Max 限制。
+   - 移轉量為 `G × min((C−W)/2, C−2W)`，W 在 6～12 DN 之間時乘上 `(W−6)/6`。移轉量不超過 `(G−Min)×C` 或 `(Max−G)×W`。同場景移轉量增加時每次跟隨差額的 1/4，縮減時立即遵守新上限。基準已達 Min 或 Max 時不移轉。此處按全圖直方圖分段，無法區分天空和其他低溫物體。低溫區局部對比會下降。
 3. 將當次曲線的相鄰差值轉成 Q8。將各步階適用的 G 乘上 `4095×256/255`，取最近偶數捨入至 RAW12 Q8。對每個差值取 `L=min(OriginalStep,G)`，全曲線被限制的總量為 `E=Σ(OriginalStep−L)`。Adaptive 不疊加 High、Low 或 High Span。
 4. Adaptive Gain 固定執行 LUT Redistribution。只在 `P1 < i ≤ P99.9` 分配額外灰階，原本的 Histogram Clipping 與計數重新分配保持獨立。從黑點累加後才取整至 RAW12，不做末端 MinMax 拉伸。
    - 各步階依加權剩餘容量 C 的比例分配，空 bin 也參與。至平滑後的 P99 為止使用 `C=G−L`，超過 P99 至 P99.9 使用 `C=floor((G−L)/2)`（Q8）。只折半額外分配的容量，原始受限步階 L 與後續高灰階補償上限維持不變。分配總量為 `R=min(E,ΣC)`，以 64 位整數傳遞除法餘數。沒有剩餘容量時略過。
@@ -795,7 +807,8 @@ Weighted Mapping 啟用時，預設採用 Adaptive Gain，Weighted Mapping 的�
    - P85 以下維持原斜率。P85 至 P90 的目標倍率由 1 線性升到 1.25，至 P97 升到 1.75，維持至 P99。其後降至 P99.9 的約 1.35，再用 8 DN 降回 1，避免離群最大值拉長尾端。
    - 額外步階不得超過目前斜率上限至 Adaptive Max 的餘量。P99−P1 ≤ 24 DN 或 P99.9−P50 ≤ 6 DN 時停用，24～34 DN 線性開放。已有空間細節分數時依分數降低平坦場景增強量，36～48 DN 逐步解除這項抑制。
    - 額外總量受 P99.9 距 220 Gray 的餘量和全曲線距 255 Gray 的餘量限制，包含尾端過渡。同場景增加時每次更新補差額的 1/4，減少時立即遵守新上限。換景時直接採用新值。輸出仍會受亮度穩定和 ISP 擬合影響。
-6. Adaptive 的 81 點 ISP 曲線依 `x=offset+X/(1<<shift)` 將節點還原至 RAW DN。每段的最大灰階差是有效 RAW12 區間寬度乘該段內最小的 Q8 上限，換回整數時向下取整。兩種取樣倍率、擬合過程及最後取整的節點都遵守此限制。對含離群值的場景，若 P1～P99 能用更高展開倍率，另試這組候選。以全直方圖及 P1/P99 權重比較，只有成本較低時才採用。超出候選範圍的極端值可能落在同一端點，失去尾端細節。
+6. Adaptive 的 81 點 ISP 曲線依 `x=offset+X/(1<<shift)` 將節點還原至 RAW DN。每段的最大灰階差是有效 RAW12 區間寬度乘該段內最小的 Q8 上限，換回整數時向下取整。Adaptive 展開倍率以 32 倍為上限，此時左側每 1 RAW DN 已有一個節點，可減少細分後的整數捨去誤差。大範圍場景仍會比較全圖與 P1～P99 的候選取樣範圍，極端值可能落在同一端點。
+   - 若同場景的候選倍率改變，且上次取樣範圍能涵蓋當次全部輸入，會用最新 LUT 與斜率限制重新擬合上次的倍率及偏移。若加權平方誤差相較新方案多出不超過 `25 × 像素數`（以 RAW12 輸出碼計），沿用原取樣範圍。換景、均勻場或重設時清除倍率歷史。
 
 在 Toolkit 的 **Device Settings → Weighted Mapping** 設定，或在 Serial Terminal 逐行輸入以下指令。使用新版設定清單時需同步更新 Toolkit。變更 Clip Limit、切換 Adaptive Gain 或調整目前模式使用的增益參數會重設亮度參考與高溫區記憶。Adaptive 比對 Min／Max／Target Span。關閉 Adaptive 時，High 為 0 會忽略 Low 和 High Span，High Span 為 0 則忽略 Low。
 
@@ -926,6 +939,7 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 - `hd_gfx_init()`／`hd_gfx_uninit()` 已納入 liveview start/stop；shutter GPIO fd 目前仍沒有公開的 deinit/close 流程。
 ## USB Virtual COM 控制與 RAW 傳輸
 
+- `GET raw points` 讀取同一張校正後 RAW 的 Min、Max、Center 與原始座標。只在查詢時掃描，`DN = value / counts_per_dn`。詳見 [三點讀值與回覆範例](docs/application_command_api.md#校正後-raw-的-minmaxcenter)。
 - `Driver/CDC/cdc.c/.h`：CDC class、DMA/cache、RX worker 與序列化 TX；Stop 先 abort/join RX 並等待 TX，再關閉 USB。
 - `Control/VirtualCOM/command.c/.h` 使用 CRLF 分行，每行最多 1024 bytes。一般文字 echo 由 Virtual COM 回覆。
 - `Control/VirtualCOM/vcom_protocol.c/.h`：獨立的長度、CRC32 與封包編碼。

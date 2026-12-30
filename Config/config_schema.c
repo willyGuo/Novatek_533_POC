@@ -72,7 +72,7 @@ static int cfg_parse_long(const char *value, long *parsed)
 	return 0;
 }
 
-int cfg_parse_fps(const char *value, unsigned int *fps)
+static int cfg_parse_fps(const char *value, unsigned int *fps)
 {
 	long parsed;
 	if (cfg_parse_long(value, &parsed) || !liveview_fps_supported(parsed))
@@ -106,7 +106,7 @@ static int cfg_weighted_tenths(const char *text, uint32_t max, uint32_t *out)
     return 0;
 }
 
-int cfg_parse_tdc_enable(const char *text, int *enabled)
+int cfg_parse_switch(const char *text, int *enabled)
 {
 	long value;
 	if (cfg_parse_long(text, &value) || value < 0 || value > 1) return -1;
@@ -195,9 +195,7 @@ int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char *value
 			return -1;
 		config->mipi_source = (int)int_value;
 	} else if (strcmp(key, "liveview_mirror") == 0) {
-		if (cfg_parse_long(value, &int_value) != 0 ||
-		    (int_value != 0 && int_value != 1)) return -1;
-		config->liveview_mirror = (int)int_value;
+		return cfg_parse_switch(value, &config->liveview_mirror);
 	} else if (strcmp(key, "pseudo_color_mode") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0 || int_value < 0 || int_value > 3) return -1;
 		config->pseudo_color_mode = (int)int_value;
@@ -210,62 +208,41 @@ int cfg_store_pair(APP_CONFIG_VALUES *config, const char *key, const char *value
 			return -1;
 		config->spatial_nr_strength = (int)int_value;
 	} else if (strcmp(key, "startup_skip_frames") == 0) {
-		if (cfg_parse_long(value, &int_value) != 0 || int_value < 0) return -1;
+		if (cfg_parse_long(value, &int_value) != 0 || int_value < 0 || int_value > INT_MAX) return -1;
 		config->startup_skip_frames = (unsigned int)int_value;
 	} else if (strcmp(key, "nuc_correction") == 0) {
-		if (cfg_parse_long(value, &int_value) != 0) return -1;
-		config->nuc_correction = int_value ? 1 : 0;
+		return cfg_parse_switch(value, &config->nuc_correction);
 	} else if (strcmp(key, "bpr_correction") == 0) {
-		if (cfg_parse_long(value, &int_value) != 0) return -1;
-		config->bpr_correction = int_value ? 1 : 0;
+		return cfg_parse_switch(value, &config->bpr_correction);
 	} else if (strcmp(key, "runtime_bpr_enable") == 0) {
-		if (cfg_parse_long(value, &int_value) != 0 || (int_value != 0 && int_value != 1))
-			return -1;
-		config->runtime_bpr_enable = (int)int_value;
+		return cfg_parse_switch(value, &config->runtime_bpr_enable);
 	} else if (strcmp(key, "ffc_correction") == 0) {
-		if (cfg_parse_long(value, &int_value) != 0) return -1;
-		config->ffc_correction = int_value ? 1 : 0;
-    } else if (strcmp(key, "ffc_startup_enable") == 0) {
-        if (cfg_parse_long(value, &int_value) != 0 || int_value < 0 || int_value > 1) return -1;
-        config->ffc_startup_enable = (int)int_value;
-    } else if (strcmp(key, "ffc_shading_enable") == 0) {
-        if (cfg_parse_long(value, &int_value) != 0 || int_value < 0 || int_value > 1) return -1;
-        config->ffc_shading_enable = (int)int_value;
+		return cfg_parse_switch(value, &config->ffc_correction);
+	} else if (strcmp(key, "ffc_startup_enable") == 0) {
+		return cfg_parse_switch(value, &config->ffc_startup_enable);
+	} else if (strcmp(key, "ffc_shading_enable") == 0) {
+		return cfg_parse_switch(value, &config->ffc_shading_enable);
 	} else if (strcmp(key, "shutter_interval_sec") == 0 ||
 		   strcmp(key, "ffc_interval_sec") == 0) {
 		if (cfg_parse_long(value, &int_value) != 0 || int_value < 0 || int_value > INT_MAX) return -1;
 		config->shutter_interval_sec = (unsigned int)int_value;
 	} else if (strcmp(key, "shutter_close_wait_ms") == 0) {
-		if (cfg_parse_long(value, &int_value) != 0 || int_value <= 0) return -1;
+		if (cfg_parse_long(value, &int_value) != 0 || int_value <= 0 || int_value > INT_MAX) return -1;
 		config->shutter_close_wait_ms = (unsigned int)int_value;
 	} else if (strcmp(key, "tdc_sensor_enable") == 0) {
-		return cfg_parse_tdc_enable(value, &config->tdc_sensor_enable);
+		return cfg_parse_switch(value, &config->tdc_sensor_enable);
 	} else if (strcmp(key, "tdc_lens_enable") == 0) {
-		return cfg_parse_tdc_enable(value, &config->tdc_lens_enable);
+		return cfg_parse_switch(value, &config->tdc_lens_enable);
 	} else if (strcmp(key, "tdc_interval_sec") == 0) {
-		if (cfg_parse_long(value, &int_value) != 0 || int_value <= 0) return -1;
+		if (cfg_parse_long(value, &int_value) != 0 || int_value <= 0 || int_value > INT_MAX) return -1;
 		config->tdc_interval_sec = (unsigned int)int_value;
 	} else if (strcmp(key, "tdc_sensor_reference_temperature_c") == 0) {
 		return cfg_parse_tdc_reference_temperature(value, &config->tdc_sensor_reference_temperature_tenths);
 	} else if (strcmp(key, "tdc_lens_reference_temperature_c") == 0) {
 		return cfg_parse_tdc_reference_temperature(value, &config->tdc_lens_reference_temperature_tenths);
 	} else if (strcmp(key, "agc_histogram_p1_p99_enable") == 0) {
-		if (cfg_parse_long(value, &int_value) != 0) return -1;
-		config->agc_histogram_p1_p99_enable = int_value ? 1 : 0;
-		if (int_value) config->agc_weighted_enable = 0;
-
-	} else if (strcmp(key,
-			   "agc_histogram_p1_p99_temporal_previous_percent") == 0) {
-		AGC_HISTOGRAM_P1_P99_PARAMS params = config->histogram_p1_p99;
-		if (cfg_parse_long(value, &int_value) != 0 ||
-		    int_value < 0 || int_value > 99) {
-			return -1;
-		}
-		params.temporal_previous_percent = (uint32_t)int_value;
-		if (agc_histogram_p1_p99_validate_params(&params) != 0) {
-			return -1;
-		}
-		config->histogram_p1_p99 = params;
+		if (cfg_parse_switch(value, &config->agc_histogram_p1_p99_enable)) return -1;
+		if (config->agc_histogram_p1_p99_enable) config->agc_weighted_enable = 0;
 	} else {
 		return 1;
 	}
@@ -283,15 +260,20 @@ size_t app_config_setting_count(void) { return sizeof(config_settings)/sizeof(co
 const APP_CONFIG_SETTING *app_config_setting(size_t index)
 { return index<app_config_setting_count() ? &config_settings[index] : NULL; }
 
+size_t cfg_setting_index(const char *key)
+{
+    for (size_t i = 0; i < app_config_setting_count(); ++i)
+        if (!strcmp(key, config_settings[i].key)) return i;
+    return app_config_setting_count();
+}
+
 int app_config_set_remote(const char *key,const char *text,OUTPUT_ERROR *error)
 {
-    const APP_CONFIG_SETTING *setting=NULL;
     char *end;
     double value;
     *error = (OUTPUT_ERROR){0};
     if (!key || !text) return -1;
-    for (size_t i=0;i<app_config_setting_count();++i)
-        if (!strcmp(key,config_settings[i].key)) { setting=&config_settings[i]; break; }
+    const APP_CONFIG_SETTING *setting = app_config_setting(cfg_setting_index(key));
     if (!setting) return -1;
     errno=0; value=strtod(text,&end);
     if (end==text || *end || errno || !isfinite(value) || value<setting->minimum || value>setting->maximum) return -1;

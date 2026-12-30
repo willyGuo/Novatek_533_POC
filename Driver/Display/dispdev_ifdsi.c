@@ -10,7 +10,10 @@
 #include "dispdev_ifdsi.h"
 
 #ifdef __KERNEL__
-extern T_LCD_PARAM nt35510_raw_panel;
+#include <linux/moduleparam.h>
+static bool full_range;
+module_param(full_range, bool, 0444);
+MODULE_PARM_DESC(full_range, "DSI TX started with RGB conversion, no YCC clamp and no display gamma");
 static DEFINE_SPINLOCK(my_lock);
 #define loc_cpu(flags)   spin_lock_irqsave(&my_lock, flags)
 #define unl_cpu(flags)   spin_unlock_irqrestore(&my_lock, flags)
@@ -30,7 +33,8 @@ static  VK_DEFINE_SPINLOCK(my_lock);
 static BOOL b_te_on = FALSE;
 static BOOL b_te_ext_pin = FALSE;
 
-static void     disp_device_init(T_LCD_PARAM *p_mode);
+extern ER nt35510_configure_dsi(void);
+static ER disp_device_init(T_LCD_PARAM *p_mode);
 
 static ER       dispdev_open_if_dsi(void);
 static ER       dispdev_close_if_dsi(void);
@@ -44,14 +48,13 @@ static ER       dispdev_get_lcd_dsi_size(PDISPDEV_GET_PRESIZE t_lcd_size);
 static UINT8    dsi_cmd_param[MAX_DSI_CMD];
 
 #define LOG_DSI_CFG_MSG DISABLE
+#define DSI_ERR_MSG(...)      DBG_ERR(__VA_ARGS__)
 
 #if LOG_DSI_CFG_MSG == ENABLE
 #define DSI_CFG_MSG(...)      DBG_IND(__VA_ARGS__)
-#define DSI_ERR_MSG(...)      DBG_ERR(__VA_ARGS__)
 #define DSI_IND_MSG(...)      DBG_IND(__VA_ARGS__)
 #else
 #define DSI_CFG_MSG(...)
-#define DSI_ERR_MSG(...)
 #define DSI_IND_MSG(...)
 #endif
 
@@ -278,12 +281,12 @@ static ER dsi_lp_read_cmd(DSI_LANESEL ui_data_lane, UINT32 ui_dsc_cmd, UINT8 * p
     return E_OK;
 }
 
-static void disp_device_init(T_LCD_PARAM *p_mode)
+static ER disp_device_init(T_LCD_PARAM *p_mode)
 {
 	DSI_CMD_RW_CTRL_PARAM   dcs_context;
 	DSI_CMD_CTRL_PARAM      dcs_ctrl_context;
 	UINT32                  i, data_cnt;
-	DISPDEV_IOCTRL_PARAM    dev_io_ctrl;
+	DISPDEV_IOCTRL_PARAM    dev_io_ctrl = {0};
 	DISPDEV_IOCTRL          p_disp_dev_control = p_ifdsi_io_control1;
 	BOOL                    b_eopt = TRUE;
 
@@ -326,6 +329,7 @@ static void disp_device_init(T_LCD_PARAM *p_mode)
 			} else if (p_mode->p_cmd_queue[i].ui_address == CMDTEON) {
 				if (dsi_set_config(DSI_CONFIG_ID_SYNC_EN, (BOOL)p_mode->p_cmd_queue[i].ui_value) != E_OK) {
 					DSI_ERR_MSG(" Configure pixel TE fail\r\n");
+					return E_SYS;
 				} else {
 					DSI_CFG_MSG(" Configure pixel TE %d success\r\n", (BOOL)p_mode->p_cmd_queue[i].ui_value);
 				}
@@ -334,6 +338,7 @@ static void disp_device_init(T_LCD_PARAM *p_mode)
 			} else if (p_mode->p_cmd_queue[i].ui_address == CMDTEEXTPIN) {
 				if (dsi_set_config(DSI_CONFIG_ID_SYNC_SRC, (BOOL)p_mode->p_cmd_queue[i].ui_value) != E_OK) {
 					DSI_ERR_MSG(" Configure pixel TE ext pin fail\r\n");
+					return E_SYS;
 				} else {
 					DSI_CFG_MSG(" Configure pixel TE ext pin %d success\r\n", (BOOL)p_mode->p_cmd_queue[i].ui_value);
 				}
@@ -342,6 +347,7 @@ static void disp_device_init(T_LCD_PARAM *p_mode)
 			} else if (p_mode->p_cmd_queue[i].ui_address == CMDTEONEACHFRAME) {
 				if (dsi_set_config(DSI_CONFIG_ID_SYNC_WITH_SETTEON, (BOOL)p_mode->p_cmd_queue[i].ui_value) != E_OK) {
 					DSI_ERR_MSG(" Configure pixel TE ON each frame fail\r\n");
+					return E_SYS;
 				} else {
 					DSI_CFG_MSG(" Configure pixel TE TE ON each frame %d success\r\n", (BOOL)p_mode->p_cmd_queue[i].ui_value);
 				}
@@ -349,6 +355,7 @@ static void disp_device_init(T_LCD_PARAM *p_mode)
 			} else if (p_mode->p_cmd_queue[i].ui_address == CMDTEONEACHFRAMERTY) {
 				if (dsi_set_config(DSI_CONFIG_ID_SYNC_WITH_SETTEON_RTY, (BOOL)p_mode->p_cmd_queue[i].ui_value) != E_OK) {
 					DSI_ERR_MSG(" Configure pixel TE ON each frame retry fail\r\n");
+					return E_SYS;
 				} else {
 					DSI_CFG_MSG(" Configure pixel TE TE ON each frame %d retry success\r\n", (BOOL)p_mode->p_cmd_queue[i].ui_value);
 				}
@@ -356,6 +363,7 @@ static void disp_device_init(T_LCD_PARAM *p_mode)
 			} else if (p_mode->p_cmd_queue[i].ui_address == CMDTEONEACHFRAMERTYTWICE) {
 				if (dsi_set_config(DSI_CONFIG_ID_SYNC_WITH_SETTEON_RTY_TWICEBTA, (BOOL)p_mode->p_cmd_queue[i].ui_value) != E_OK) {
 					DSI_ERR_MSG(" Configure pixel TE ON each frame retry twice fail\r\n");
+					return E_SYS;
 				} else {
 					DSI_CFG_MSG(" Configure pixel TE TE ON each frame %d retry twice success\r\n", (BOOL)p_mode->p_cmd_queue[i].ui_value);
 				}
@@ -410,7 +418,26 @@ static void disp_device_init(T_LCD_PARAM *p_mode)
 			}
 		}
 	}
+	return E_OK;
 }
+
+#ifdef __KERNEL__
+/* dispdev_set_display does not propagate these individual control errors.
+ * Both transparent-mask video and RAW need the same full byte range. */
+static ER configure_full_range(DISPDEV_IOCTRL control)
+{
+	DISPDEV_IOCTRL_PARAM ctrl = {0};
+	ctrl.SEL.SET_ICST_EN.b_en = TRUE;
+	ctrl.SEL.SET_ICST_EN.select = CST_YCBCR2RGB;
+	if (control(DISPDEV_IOCTRL_SET_ICST_EN, &ctrl) != E_OK)
+		return E_SYS;
+	ctrl.SEL.SET_CLAMP.ui_clamp = IDE_YCCCLAMP_NOCLAMP;
+	if (control(DISPDEV_IOCTRL_SET_CLAMP, &ctrl) != E_OK)
+		return E_SYS;
+	ctrl.SEL.SET_GAMMA_EN.b_en = FALSE;
+	return control(DISPDEV_IOCTRL_SET_GAMMA_EN, &ctrl);
+}
+#endif
 
 /*
     Display Device API of open LCD with DSI interface
@@ -425,12 +452,20 @@ static void disp_device_init(T_LCD_PARAM *p_mode)
      - @b E_OK:     LCD Open done and success.
 */
 
+#define SET_DSI_OR_FAIL(id, value) do { \
+	ret = dsi_set_config((id), (value)); \
+	if (ret != E_OK) { \
+		DSI_ERR_MSG("%s failed=%d\r\n", #id, (int)ret); \
+		goto failed; \
+	} \
+} while (0)
+
 static ER dispdev_open_if_dsi(void)
 {
 	T_LCD_PARAM              *p_mode      = NULL;
 	T_LCD_PARAM              *p_config_mode = NULL;
 	UINT32                  mode_number;
-	DSI_CONFIG              dsi_config;
+	ER                      ret;
 	PINMUX_FUNC_ID          pin_func_id;
 	DISPDEV_IOCTRL          p_disp_dev_control = p_ifdsi_io_control1;
 #ifndef __KERNEL__
@@ -457,6 +492,9 @@ static ER dispdev_open_if_dsi(void)
 
 	dispanl_debug(("^GopenIFDsi START\r\n"));
 
+#ifdef __KERNEL__
+	WRITE_ONCE(full_range, false);
+#endif
 	ui_hsa = 0;
 
 	if (p_disp_dev_control == NULL) {
@@ -479,46 +517,25 @@ static ER dispdev_open_if_dsi(void)
 		return E_NOSPT;
 	}
 
-	if (dsi_is_opened()) {
-		dsi_close();
-	}
-
-	if (dsi_open() != 0) return E_NOSPT;
+	if (dsi_is_opened() && dsi_close() != E_OK) return E_SYS;
+	ret = dsi_open();
+	if (ret != E_OK) return ret;
 
 	// Config & Enable Display physical engine (ide engine)
-	if (dispdev_set_display(p_disp_dev_control, T_LCD_INF_MIPI_DSI, p_mode, pin_func_id) != E_OK) {
-		dsi_close();
-		return E_SYS;
-	}
+	ret = dispdev_set_display(p_disp_dev_control, T_LCD_INF_MIPI_DSI, p_mode, pin_func_id);
+	if (ret != E_OK) goto failed;
 #ifdef __KERNEL__
-	if (p_mode == &nt35510_raw_panel) {
-		/* Keep the same YCbCr-to-RGB conversion as video. With neutral
-		 * Cb/Cr each RAW byte should appear equally in R, G and B.
-		 * Check the request here because dispdev_set_display ignores its result. */
-		DISPDEV_IOCTRL_PARAM ctrl = {0};
-		ctrl.SEL.SET_ICST_EN.b_en = TRUE;
-		ctrl.SEL.SET_ICST_EN.select = CST_YCBCR2RGB;
-		if (p_disp_dev_control(DISPDEV_IOCTRL_SET_ICST_EN, &ctrl) != E_OK) {
-			dsi_close();
-			return E_SYS;
-		}
-		ctrl.SEL.SET_GAMMA_EN.b_en = FALSE;
-		if (p_disp_dev_control(DISPDEV_IOCTRL_SET_GAMMA_EN, &ctrl) != E_OK) {
-			dsi_close();
-			return E_SYS;
-		}
-	}
+	ret = configure_full_range(p_disp_dev_control);
+	if (ret != E_OK) goto failed;
 #endif
-
 	if (dsi_is_running()) {
-		return E_OK;
+		ret = dsi_set_tx_en(FALSE, TRUE);
+		if (ret != E_OK) goto failed;
 	}
+	ret = nt35510_configure_dsi();
+	if (ret != E_OK) goto failed;
 
-	dispdev_set_dsi_config(&dsi_config);
-
-	if (dsi_set_config(DSI_CONFIG_ID_MODE, DSI_MODE_MANUAL_MODE) != E_OK) {
-		DSI_ERR_MSG("Configure manual mode fail\r\n");
-	}
+	SET_DSI_OR_FAIL(DSI_CONFIG_ID_MODE, DSI_MODE_MANUAL_MODE);
 
 	if ((p_mode->panel.lcd_mode >= PINMUX_DSI_1_LANE_CMD_MODE_RGB565) && (p_mode->panel.lcd_mode <= PINMUX_DSI_1_LANE_VDO_SYNC_EVENT_RGB888)) {
 		if (p_mode->panel.lcd_mode <= PINMUX_DSI_1_LANE_CMD_MODE_RGB888) {
@@ -529,14 +546,13 @@ static ER dispdev_open_if_dsi(void)
 			DSI_CFG_MSG(" panel is video mode\r\n");
 		}
 		DSI_CFG_MSG(" panel is one lane configuration\r\n");
-		if (dsi_set_config(DSI_CONFIG_ID_DATALANE_NO, DSI_DATA_LANE_0)) {
-			DSI_ERR_MSG("DSI_CONFIG_ID_DATALANE_NO fail\r\n");
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_DATALANE_NO, DSI_DATA_LANE_0);
 		ui_lane_cnt = 1;
 	}
 
 	// Config & Enable display device, send manual mode command
-	disp_device_init(p_mode);
+	ret = disp_device_init(p_mode);
+	if (ret != E_OK) goto failed;
 
 	DSI_CFG_MSG("=====ide configuration====== \r\n");
 	DSI_CFG_MSG("=VSyncBackPorch      = %04d=\r\n", (int)p_mode->panel.ui_vsync_back_porch_odd);
@@ -556,9 +572,7 @@ static ER dispdev_open_if_dsi(void)
 			DSI_CFG_MSG(" panel is video mode\r\n");
 		}
 		DSI_CFG_MSG(" panel is two lane configuration\r\n");
-		if (dsi_set_config(DSI_CONFIG_ID_DATALANE_NO, DSI_DATA_LANE_1)) {
-			DSI_ERR_MSG("DSI_CONFIG_ID_DATALANE_NO fail\r\n");
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_DATALANE_NO, DSI_DATA_LANE_1);
 		ui_lane_cnt = 2;
 	}
 
@@ -571,9 +585,7 @@ static ER dispdev_open_if_dsi(void)
 			DSI_CFG_MSG(" panel is video mode\r\n");
 		}
 		DSI_CFG_MSG(" panel is four lane configuration\r\n");
-		if (dsi_set_config(DSI_CONFIG_ID_DATALANE_NO, DSI_DATA_LANE_3)) {
-			DSI_ERR_MSG("DSI_CONFIG_ID_DATALANE_NO fail\r\n");
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_DATALANE_NO, DSI_DATA_LANE_3);
 		ui_lane_cnt = 4;
 	}
 
@@ -678,20 +690,12 @@ static ER dispdev_open_if_dsi(void)
 		}
 	}
 
-	if (dsi_set_config(DSI_CONFIG_ID_PIXEL_FMT, ui_pixel_fmt) != E_OK) {
-		DSI_ERR_MSG(" Configure pixel format fail\r\n");
-	} else {
-		DSI_CFG_MSG(" Configure pixel format 0x%02x success\r\n", (uint)ui_pixel_fmt);
-	}
+	SET_DSI_OR_FAIL(DSI_CONFIG_ID_PIXEL_FMT, ui_pixel_fmt);
 
 	if (ui_pixel_pkt_mode_sel == DSI_PIXMODE_COMMAND_MODE) {
-		if (dsi_set_config(DSI_CONFIG_ID_BLANK_CTRL, TRUE)) {
-			DSI_ERR_MSG("DSI_CONFIG_ID_BLANK_CTRL fail\r\n");
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_BLANK_CTRL, TRUE);
 
-		if (dsi_set_config(DSI_CONFIG_ID_INTER_PKT_LP, TRUE)) {
-			DSI_ERR_MSG("DSI_CONFIG_ID_INTER_PKT_LP fail\r\n");
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_INTER_PKT_LP, TRUE);
 		if (ui_pixel_fmt == DSI_PIXEL_RGB_666_PACKETED) {
 			ui_hact_byte_count = (p_mode->panel.ui_hsync_active_period * 9) / 4 ;
 			ui_hfp_byte_count = (p_mode->panel.ui_hsync_back_porch * 9) / 4;
@@ -713,78 +717,38 @@ static ER dispdev_open_if_dsi(void)
 			ui_bllp_byte_count = ui_hact_byte_count + ui_hfp_byte_count + ui_hbp_byte_count;
 		}
 
-		if (dsi_set_config(DSI_CONFIG_ID_HFP, ui_hfp_byte_count) != E_OK) {
-			DSI_ERR_MSG(" Configure HFP as 0x%08x error\r\n", (uint)ui_hfp_byte_count);
-		} else {
-			DSI_CFG_MSG(" Configure HFP as %03d success\r\n", (int)ui_hfp_byte_count);
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_HFP, ui_hfp_byte_count);
 
-		if (dsi_set_config(DSI_CONFIG_ID_HBP, ui_hbp_byte_count) != E_OK) {
-			DSI_ERR_MSG(" Configure HPB as 0x%08x error\r\n", (uint)ui_hbp_byte_count);
-		} else {
-			DSI_CFG_MSG(" Configure HPB as %03d success\r\n", (int)ui_hbp_byte_count);
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_HBP, ui_hbp_byte_count);
 
-		if (dsi_set_config(DSI_CONFIG_ID_HACT, ui_hact_byte_count) != E_OK) {
-			DSI_ERR_MSG(" Configure HACT as %3d fail\r\n", (int)ui_hact_byte_count);
-		} else {
-			DSI_CFG_MSG(" Configure HACT as %03d success\r\n", (int)ui_hact_byte_count);
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_HACT, ui_hact_byte_count);
 
-		if (dsi_set_config(DSI_CONFIG_ID_VSA, p_mode->panel.ui_vsync_back_porch_even) != E_OK) {
-			DSI_ERR_MSG(" Configure VSA as 0x%08x\r\n", (uint)p_mode->panel.ui_vsync_back_porch_even);
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_VSA, p_mode->panel.ui_vsync_back_porch_even);
 
-		if (dsi_set_config(DSI_CONFIG_ID_PIXPKT_PH_DT, DATA_TYPE_LONG_WRITE) != E_OK) {
-			DSI_ERR_MSG(" Configure pkt packet header data type fail\r\n");
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_PIXPKT_PH_DT, DATA_TYPE_LONG_WRITE);
 
-		if (dsi_set_config(DSI_CONFIG_ID_PIXPKT_PH_VC, 0) != E_OK) {
-			DSI_ERR_MSG(" Configure pkt packet header vc fail\r\n");
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_PIXPKT_PH_VC, 0);
 
-		if (dsi_set_config(DSI_CONFIG_ID_DCS_CT0, DCS_CMD_MEMORY_WRITE) != E_OK) {
-			DSI_ERR_MSG(" Configure CT0 as mem write fail\r\n");
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_DCS_CT0, DCS_CMD_MEMORY_WRITE);
 
-		if (dsi_set_config(DSI_CONFIG_ID_DCS_CT1, DCS_CMD_MEMORY_WRITE_CONT) != E_OK) {
-			DSI_ERR_MSG(" Configure CT1 as mem write cont fail\r\n");
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_DCS_CT1, DCS_CMD_MEMORY_WRITE_CONT);
 
-		if (dsi_set_config(DSI_CONFIG_ID_VTOTAL, p_mode->panel.ui_vsync_total_period + 10 * PORCH_ALIGN) != E_OK) {
-			DSI_ERR_MSG(" Configure VTotal as %03d\r\n", (int)p_mode->panel.ui_vsync_total_period);
-		} else {
-			DSI_CFG_MSG(" Configure VTotal as %03d success\r\n", (int)p_mode->panel.ui_vsync_total_period);
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_VTOTAL, p_mode->panel.ui_vsync_total_period + 10 * PORCH_ALIGN);
 
-		if (dsi_set_config(DSI_CONFIG_ID_VVALID_START, p_mode->panel.ui_vsync_back_porch_even + PORCH_ALIGN) != E_OK) {
-			DSI_ERR_MSG(" Configure VStart as 0x%08x error\r\n", (uint)p_mode->panel.ui_vsync_back_porch_even);
-		} else {
-			DSI_CFG_MSG(" Configure VStart as %03d success\r\n", (int)p_mode->panel.ui_vsync_back_porch_even);
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_VVALID_START, p_mode->panel.ui_vsync_back_porch_even + PORCH_ALIGN);
 
-		if (dsi_set_config(DSI_CONFIG_ID_VVALID_END, (p_mode->panel.ui_vsync_active_period + p_mode->panel.ui_vsync_back_porch_even + PORCH_ALIGN) - 1) != E_OK) {
-			DSI_ERR_MSG(" Configure VEnd as %03d error\r\n", (int)((p_mode->panel.ui_vsync_active_period + p_mode->panel.ui_vsync_back_porch_even + PORCH_ALIGN) - 1));
-		} else {
-			DSI_CFG_MSG(" Configure VEnd as %03d success\r\n", (int)((p_mode->panel.ui_vsync_active_period + p_mode->panel.ui_vsync_back_porch_even + PORCH_ALIGN) - 1));
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_VVALID_END, (p_mode->panel.ui_vsync_active_period + p_mode->panel.ui_vsync_back_porch_even + PORCH_ALIGN) - 1);
 	}
 
 	else {
 		if ((p_mode->panel.lcd_mode >= PINMUX_DSI_4_LANE_VDO_SYNC_PULSE_RGB565) &&
 			((p_mode->panel.lcd_mode <= PINMUX_DSI_4_LANE_VDO_SYNC_EVENT_RGB888))) {
-			if (dsi_set_config(DSI_CONFIG_ID_BLANK_CTRL, TRUE)) {
-				DSI_ERR_MSG("DSI_CONFIG_ID_BLANK_CTRL fail\r\n");
-			}
+			SET_DSI_OR_FAIL(DSI_CONFIG_ID_BLANK_CTRL, TRUE);
 		} else {
-			if (dsi_set_config(DSI_CONFIG_ID_BLANK_CTRL, FALSE)) {
-				DSI_ERR_MSG("DSI_CONFIG_ID_BLANK_CTRL fail\r\n");
-			}
+			SET_DSI_OR_FAIL(DSI_CONFIG_ID_BLANK_CTRL, FALSE);
 		}
 
-		if (dsi_set_config(DSI_CONFIG_ID_INTER_PKT_LP, FALSE)) {
-			DSI_ERR_MSG("DSI_CONFIG_ID_INTER_PKT_LP fail\r\n");
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_INTER_PKT_LP, FALSE);
 
 		ui_vsa = p_mode->panel.ui_vsync_back_porch_odd / 2;
 
@@ -807,11 +771,7 @@ static ER dispdev_open_if_dsi(void)
 				ui_hbp_byte_count = (p_mode->panel.ui_hsync_back_porch * 9) / 4;
 				ui_bllp_byte_count = ui_hact_byte_count + ui_hfp_byte_count + ui_hbp_byte_count + 12;
 			}
-			if (dsi_set_config(DSI_CONFIG_ID_PIXPKT_PH_DT, DATA_TYPE_PACKET_STREAM_RGB_666_PACKED) != E_OK) {
-				DSI_ERR_MSG(" Configure pixel packet header error [0x%02x]\r\n", (uint)DATA_TYPE_PACKET_STREAM_RGB_565_PACKED);
-			} else {
-				DSI_CFG_MSG(" Configure pixel packet header success [0x%02x]\r\n", (uint)DATA_TYPE_PACKET_STREAM_RGB_565_PACKED);
-			}
+			SET_DSI_OR_FAIL(DSI_CONFIG_ID_PIXPKT_PH_DT, DATA_TYPE_PACKET_STREAM_RGB_666_PACKED);
 		} else if (ui_pixel_fmt == DSI_PIXEL_RGB_565) {
 			if (ui_video_sync_mode == DSI_VIDEOPKT_TYPE_SYNC_PULSE) {
 				ui_hact_byte_count = p_mode->panel.ui_hsync_active_period * 2;
@@ -828,11 +788,7 @@ static ER dispdev_open_if_dsi(void)
 				ui_hbp_byte_count = (p_mode->panel.ui_hsync_back_porch + PORCH_ALIGN) * 2;
 				ui_bllp_byte_count = ui_hact_byte_count + ui_hfp_byte_count + ui_hbp_byte_count + 12;
 			}
-			if (dsi_set_config(DSI_CONFIG_ID_PIXPKT_PH_DT, DATA_TYPE_PACKET_STREAM_RGB_565_PACKED) != E_OK) {
-				DSI_ERR_MSG(" Configure pixel packet header error [0x%02x]\r\n", (uint)DATA_TYPE_PACKET_STREAM_RGB_565_PACKED);
-			} else {
-				DSI_CFG_MSG(" Configure pixel packet header success [0x%02x]\r\n", (uint)DATA_TYPE_PACKET_STREAM_RGB_565_PACKED);
-			}
+			SET_DSI_OR_FAIL(DSI_CONFIG_ID_PIXPKT_PH_DT, DATA_TYPE_PACKET_STREAM_RGB_565_PACKED);
 		} else {
 			UINT32 ui_hbp_hfp_sum;
 
@@ -869,17 +825,9 @@ static ER dispdev_open_if_dsi(void)
 			}
 
 			if (ui_pixel_fmt == DSI_PIXEL_RGB_666_LOOSELY) {
-				if (dsi_set_config(DSI_CONFIG_ID_PIXPKT_PH_DT, DATA_TYPE_PACKET_STREAM_RGB_666_LOOSELY) != E_OK) {
-					DSI_ERR_MSG(" Configure pixel packet header error [0x%02x]\r\n", (uint)DATA_TYPE_PACKET_STREAM_RGB_666_LOOSELY);
-				} else {
-					DSI_CFG_MSG(" Configure pixel packet header success [0x%02x]\r\n", (uint)DATA_TYPE_PACKET_STREAM_RGB_666_LOOSELY);
-				}
+				SET_DSI_OR_FAIL(DSI_CONFIG_ID_PIXPKT_PH_DT, DATA_TYPE_PACKET_STREAM_RGB_666_LOOSELY);
 			} else {
-				if (dsi_set_config(DSI_CONFIG_ID_PIXPKT_PH_DT, DATA_TYPE_PACKET_STREAM_RGB_888_PACKED) != E_OK) {
-					DSI_ERR_MSG(" Configure pixel packet header error [0x%02x]\r\n", (uint)DATA_TYPE_PACKET_STREAM_RGB_888_PACKED);
-				} else {
-					DSI_CFG_MSG(" Configure pixel packet header success [0x%02x]\r\n", (uint)DATA_TYPE_PACKET_STREAM_RGB_888_PACKED);
-				}
+				SET_DSI_OR_FAIL(DSI_CONFIG_ID_PIXPKT_PH_DT, DATA_TYPE_PACKET_STREAM_RGB_888_PACKED);
 			}
 			if ((p_mode->panel.lcd_mode >= PINMUX_DSI_4_LANE_VDO_SYNC_EVENT_RGB565) &&
 				((p_mode->panel.lcd_mode <= PINMUX_DSI_4_LANE_VDO_SYNC_EVENT_RGB888))) {
@@ -891,92 +839,38 @@ static ER dispdev_open_if_dsi(void)
 			}
 		}
 
-		if (dsi_set_config(DSI_CONFIG_ID_VTOTAL, p_mode->panel.ui_vsync_total_period) != E_OK) {
-			DSI_ERR_MSG(" Configure VTotal as %03d error\r\n", (int)p_mode->panel.ui_vsync_total_period);
-		} else {
-			DSI_CFG_MSG(" Configure VTotal as %03d success\r\n", (int)p_mode->panel.ui_vsync_total_period);
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_VTOTAL, p_mode->panel.ui_vsync_total_period);
 
-		if (dsi_set_config(DSI_CONFIG_ID_VVALID_START, p_mode->panel.ui_vsync_back_porch_even + 2) != E_OK) {
-			DSI_ERR_MSG(" Configure VStart as 0x%08x error\r\n", (uint) p_mode->panel.ui_vsync_back_porch_even + 2);
-		} else {
-			DSI_CFG_MSG(" Configure VStart as %03d success\r\n", (int)p_mode->panel.ui_vsync_back_porch_even + 2);
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_VVALID_START, p_mode->panel.ui_vsync_back_porch_even + 2);
 
-		if (dsi_set_config(DSI_CONFIG_ID_VVALID_END, (p_mode->panel.ui_vsync_active_period + p_mode->panel.ui_vsync_back_porch_even + 2) - 1) != E_OK) {
-			DSI_ERR_MSG(" Configure VEnd as %03d error\r\n", (int)(p_mode->panel.ui_vsync_active_period + p_mode->panel.ui_vsync_back_porch_even + 2) - 1);
-		} else {
-			DSI_CFG_MSG(" Configure VEnd as %03d success\r\n", (int)(p_mode->panel.ui_vsync_active_period + p_mode->panel.ui_vsync_back_porch_even + 2) - 1);
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_VVALID_END, (p_mode->panel.ui_vsync_active_period + p_mode->panel.ui_vsync_back_porch_even + 2) - 1);
 
-		if (dsi_set_config(DSI_CONFIG_ID_VDOPKT_TYPE, ui_video_sync_mode) != E_OK) {
-			DSI_ERR_MSG(" Configure video sync mode [%d] fail\r\n", (int)ui_video_sync_mode);
-		} else {
-			DSI_CFG_MSG(" Configure video sync mode [%d] success\r\n", (int)ui_video_sync_mode);
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_VDOPKT_TYPE, ui_video_sync_mode);
 		if (ui_video_sync_mode == DSI_VIDEOPKT_TYPE_SYNC_PULSE) {
-			if (dsi_set_config(DSI_CONFIG_ID_VSA, ui_vsa) != E_OK) {
-				DSI_ERR_MSG(" Configure VSA as %03d fail\r\n", (int)ui_vsa);
-			} else {
-				DSI_CFG_MSG(" Configure VSA as %03d success\r\n", (int)ui_vsa);
-			}
+			SET_DSI_OR_FAIL(DSI_CONFIG_ID_VSA, ui_vsa);
 
-			if (dsi_set_config(DSI_CONFIG_ID_HSA, ui_hsa) != E_OK) {
-				DSI_CFG_MSG(" Configure HSA as %3d fail\r\n", (int)ui_hsa);
-			} else {
-				DSI_CFG_MSG(" Configure HSA as %03d success\r\n", (int)ui_hsa);
-			}
+			SET_DSI_OR_FAIL(DSI_CONFIG_ID_HSA, ui_hsa);
 		} else {
-			if (dsi_set_config(DSI_CONFIG_ID_SYNCEVT_NULL_LEN, 0x20)) {
-				DSI_ERR_MSG("DSI_CONFIG_ID_SYNCEVT_NULL_LEN fail\r\n");
-			}
+			SET_DSI_OR_FAIL(DSI_CONFIG_ID_SYNCEVT_NULL_LEN, 0x20);
 
-			if (dsi_set_config(DSI_CONFIG_ID_SYNCEVT_SLICE_NO, 0)) {
-				DSI_ERR_MSG("DSI_CONFIG_ID_SYNCEVT_SLICE_NO fail\r\n");
-			}
+			SET_DSI_OR_FAIL(DSI_CONFIG_ID_SYNCEVT_SLICE_NO, 0);
 
 		}
 
-		if (dsi_set_config(DSI_CONFIG_ID_HBP, ui_hbp_byte_count) != E_OK) {
-			DSI_ERR_MSG(" Configure HPB as 0x%08x error\r\n", (uint)ui_hbp_byte_count);
-		} else {
-			DSI_CFG_MSG(" Configure HPB as %03d success\r\n", (int)ui_hbp_byte_count);
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_HBP, ui_hbp_byte_count);
 
-		if (dsi_set_config(DSI_CONFIG_ID_HFP, ui_hfp_byte_count) != E_OK) {
-			DSI_ERR_MSG(" Configure HFP as 0x%08x error\r\n", (uint)ui_hfp_byte_count);
-		} else {
-			DSI_CFG_MSG(" Configure HFP as %03d success\r\n", (int)ui_hfp_byte_count);
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_HFP, ui_hfp_byte_count);
 
-		if (dsi_set_config(DSI_CONFIG_ID_HACT, ui_hact_byte_count) != E_OK) {
-			DSI_ERR_MSG(" Configure HACT as %3d fail\r\n", (int)ui_hact_byte_count);
-		} else {
-			DSI_CFG_MSG(" Configure HACT as %03d success\r\n", (int)ui_hact_byte_count);
-		}
+		SET_DSI_OR_FAIL(DSI_CONFIG_ID_HACT, ui_hact_byte_count);
 	}
 
-	if (dsi_set_config(DSI_CONFIG_ID_IDEHVALID, p_mode->panel.ui_hsync_active_period) != E_OK) {
-		DSI_ERR_MSG(" Configure IDEHVALID as %03d error\r\n", (int)(p_mode->panel.ui_hsync_active_period));
-	} else {
-		DSI_CFG_MSG(" Configure IDEHVALID as %03d success\r\n", (int)(p_mode->panel.ui_hsync_active_period));
-	}
+	SET_DSI_OR_FAIL(DSI_CONFIG_ID_IDEHVALID, p_mode->panel.ui_hsync_active_period);
 
-	if (dsi_set_config(DSI_CONFIG_ID_PIXPKT_MODE, ui_pixel_pkt_mode_sel) != E_OK) {
-		DSI_ERR_MSG(" Configure pixel mode [%d] mode fail => (0:video/1:command)\r\n", (int)ui_pixel_pkt_mode_sel);
-	} else {
-		DSI_CFG_MSG(" Configure pixel mode [%d] mode success => (0:video/1:command)\r\n", (int)ui_pixel_pkt_mode_sel);
-	}
+	SET_DSI_OR_FAIL(DSI_CONFIG_ID_PIXPKT_MODE, ui_pixel_pkt_mode_sel);
 
-	if (dsi_set_config(DSI_CONFIG_ID_BLLP, ui_bllp_byte_count) != E_OK) {
-		DSI_ERR_MSG(" Configure BLLP as 0x%08x error\r\n", (uint)ui_bllp_byte_count);
-	} else {
-		DSI_CFG_MSG(" Configure BLLP as %03d success\r\n", (int)ui_bllp_byte_count);
-	}
+	SET_DSI_OR_FAIL(DSI_CONFIG_ID_BLLP, ui_bllp_byte_count);
 
-	if (dsi_set_config(DSI_CONFIG_ID_MODE, DSI_MODE_AUTO_MODE2) != E_OK) {
-		DSI_ERR_MSG(" Configure auto mode 2 fail\r\n");
-	}
+	SET_DSI_OR_FAIL(DSI_CONFIG_ID_MODE, DSI_MODE_AUTO_MODE2);
 
 #ifndef __KERNEL__
 	p_disp_dev_control(DISPDEV_IOCTRL_GET_SRCCLK, &dev_io_ctrl);
@@ -1004,7 +898,8 @@ static ER dispdev_open_if_dsi(void)
 
 	default: {
 			DBG_ERR("Error source clock %d\r\n", dev_io_ctrl.SEL.GET_SRCCLK.src_clk);
-			return E_SYS;
+			ret = E_SYS;
+			goto failed;
 		}
 
 	}
@@ -1037,12 +932,23 @@ static ER dispdev_open_if_dsi(void)
 #endif
 	}
 
-	dsi_set_tx_en(TRUE, TRUE);
+	ret = dsi_set_tx_en(TRUE, TRUE);
+	if (ret != E_OK) goto failed;
+#ifdef __KERNEL__
+	WRITE_ONCE(full_range, true);
+#endif
 
 	dispanl_debug(("^GopenIFDsi Done\r\n"));
 
 	return E_OK;
+
+failed:
+	DSI_ERR_MSG("NT35510 DSI startup failed=%d\r\n", (int)ret);
+	dsi_set_tx_en(FALSE, FALSE);
+	dsi_close();
+	return ret;
 }
+#undef SET_DSI_OR_FAIL
 
 /*
     Close LCD display panel.
@@ -1070,6 +976,9 @@ static ER dispdev_close_if_dsi(void)
 
 	dispanl_debug(("^GcloseIFDsi START\r\n"));
 
+#ifdef __KERNEL__
+	WRITE_ONCE(full_range, false);
+#endif
 	dev_io_ctrl.SEL.SET_ENABLE.b_en = FALSE;
 	{
 		loc_cpu(flags);

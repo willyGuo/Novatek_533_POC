@@ -51,7 +51,7 @@ const char *liveview_remote_test_pattern(unsigned pattern) {
 }
 int liveview_remote_status(char *p,size_t n) {
     snprintf(p,n,"{\"ok\":true,\"liveview\":true,\"fps\":30,\"liveview_mirror\":0,\"pseudo_color_mode\":0,"
-        "\"output_route_active\":2,\"dsi_submitted\":123,\"dsi_dropped\":4,\"dsi_error\":0,\"test_pattern\":%u,\"mipi_source_active\":3,\"mipi_raw_skipped\":6,\"mipi_raw_mode\":1,"
+        "\"output_route_active\":2,\"dsi_submitted\":123,\"dsi_dropped\":4,\"dsi_overruns\":3,\"dsi_restarts\":1,\"dsi_error\":0,\"test_pattern\":%u,\"mipi_source_active\":3,\"mipi_raw_skipped\":6,"
         "\"agc\":\"weighted\",\"gamma\":%s,\"ffc\":true,\"ffc_ready\":true,\"capture_busy\":false,"
         "\"nuc_active\":true,\"nuc_table_loaded\":true,\"nuc_phase\":%d,\"recording\":false,"
         "\"shutter\":\"%s\",\"shutter_calibrating\":false,\"saved\":0,\"skipped\":0,\"target\":30,\"reason\":\"\"}",
@@ -281,6 +281,13 @@ int main(int argc,char **argv)
     rx("@116 GET nuc status\r\n");wait_reply(116,"nuc_phase");assert(!strstr(reply,"fps"));
     rx("@117 GET ffc status\r\n");wait_reply(117,"ffc_ready");
     rx("@118 GET raw status\r\n");wait_reply(118,"saved");
+    rx("@1181 LIST raw commands\r\n");wait_reply(1181,"GET raw points");
+    rx("@1182 GET raw points\r\n");wait_reply(1182,"\"center\":{\"x\":320,\"y\":240,\"value\":19283}");
+    points_busy=1;
+    rx("@1183 GET raw points\r\n");wait_reply(1183,"CALIBRATION_BUSY");
+    points_busy=0;
+    rx("@1184 SET raw points 1\r\n");wait_reply(1184,"UNKNOWN_PARAMETER");
+    rx("@1185 GET raw points 1\r\n");wait_reply(1185,"BAD_REQUEST");
     rx("@119 GET system status\r\n");wait_reply(119,"\"firmware\":\"host-test\"");
     rx("@772 SET weighted_mapping linear_blend_percent 25\r\n");wait_reply(772,"UNKNOWN_PARAMETER");
     rx("@773 GET weighted_mapping linear_blend_percent\r\n");wait_reply(773,"UNKNOWN_PARAMETER");
@@ -530,9 +537,8 @@ def main():
             if kind == 1:
                 replies[request] = json.loads(data)
         assert replies[9011] == dict(ok=False,error="MIPI_OUTPUT_SIZE_MISMATCH",result=-1,width=640,height=480)
-        assert replies[115]["mipi_raw_mode"] == 1
         assert replies[115]["mipi_source_active"] == 3 and replies[115]["mipi_raw_skipped"] == 6
-        assert [replies[115][k] for k in ("output_route_active", "dsi_submitted", "dsi_dropped", "dsi_error")] == [2, 123, 4, 0]
+        assert [replies[115][k] for k in ("output_route_active", "dsi_submitted", "dsi_dropped", "dsi_overruns", "dsi_restarts", "dsi_error")] == [2, 123, 4, 3, 1, 0]
         assert (tmp / "isp.cfg.bak").read_bytes() == profile.read_bytes()
         assert replies[6302]["curve"]["value"] == 1.5 and not replies[6302]["persistent"]
         assert replies[6303]["value"] == 0.7 and replies[6303]["curve"]["value"] == 1.5

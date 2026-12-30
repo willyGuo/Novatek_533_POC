@@ -192,9 +192,73 @@ static void test_host_stop_with_backlog(void) {
     assert(usb_started==2 && usb_timestamps[0]==33000 && usb_timestamps[1]==132000);
     puts("PASS: host stop drains pending JPEG, drops queued USB and resumes on a fresh session");
 }
+
+static void test_usb_stall(int reconnect) {
+    UVC_OUTPUT o;
+    setup(&o,1);
+    UINT32 session;
+    assert(uvc_output_host_session(&o,&session)==HD_OK && session);
+    const UINT32 old_session=session;
+    early_output=1;
+    HD_VIDEO_FRAME frame={.timestamp=33000};
+    assert(uvc_output_push_frame(&o,&frame,session)==HD_OK);
+    wait_for(&usb_started,1);
+    frame.timestamp=66000;
+    assert(uvc_output_push_frame(&o,&frame,session)==HD_OK);
+    wait_queue(&o,2);
+    early_output=0;
+    frame.timestamp=99000;
+    assert(uvc_output_submit_frame(&o,&frame,session)==HD_OK);
+    if (reconnect) uvc_stop_video_cb(1);
+    pthread_mutex_lock(&mock_lock);
+    wait_fail=1;
+    pthread_cond_broadcast(&mock_cond);
+    pthread_mutex_unlock(&mock_lock);
+    wait_for(&usb_timeouts,2);
+    if (reconnect) {
+        supply(1);
+        assert(uvc_output_wait_frame(&o)==HD_OK && released==3);
+    }
+    assert(uvc_output_is_idle(&o) && !o.exit_requested && !usb_closed);
+    assert(uvc_output_host_session(&o,&session)==HD_OK && !session);
+    wait_queue(&o,1);
+    if (reconnect) {
+        UVAC_STRM_INFO info={640,480,30,UVAC_VIDEO_FORMAT_MJPG};
+        assert(uvc_start_video_cb(0,&info)==E_OK);
+        /* A host callback alone cannot authorize reuse of the held slot. */
+        assert(uvc_output_host_session(&o,&session)==HD_OK && !session);
+    }
+    pthread_mutex_lock(&mock_lock);
+    assert(!usb_completed && usb_started==1);
+    expect_copy(&active_usb);
+    wait_fail=0;
+    pthread_mutex_unlock(&mock_lock);
+    permit_usb(1); /* Late completion or the SDK clearing its old queue. */
+    wait_queue(&o,0);
+    assert(uvc_output_host_session(&o,&session)==HD_OK && session && !uvc_output_is_idle(&o));
+    assert(session!=old_session);
+    if (!reconnect) {
+        /* The encoder can finish after USB has recovered without a new start callback. */
+        supply(1);
+        assert(uvc_output_wait_frame(&o)==HD_OK && released==3);
+    }
+    early_output=1;
+    frame.timestamp=132000;
+    assert(uvc_output_push_frame(&o,&frame,session)==HD_OK);
+    permit_usb(1);
+    wait_for(&usb_completed,2);
+    wait_queue(&o,0);
+    assert(usb_started==2 && usb_timestamps[0]==33000 && usb_timestamps[1]==132000);
+    assert(!usb_closed && !encoder_stops && !o.uvac_frame_pending);
+    finish(&o);
+}
+
 int main(void) {
     test_full_queue_and_restart();
     test_host_stop_with_backlog();
+    test_usb_stall(0);
+    test_usb_stall(1);
+    puts("PASS: USB timeout keeps JPEG and Liveview running, holds DMA buffer and resumes only fresh frames");
     test_host_change(1,0);
     test_host_change(0,0);
     test_host_change(1,1);
@@ -359,7 +423,8 @@ def main():
     source = (ROOT / "Pipeline/Output/UVC/uvc_output.c").read_text(encoding="utf-8")
     start = source.index("static HD_RESULT uvc_copy_jpeg_run")
     end = source.index("HD_RESULT uvc_output_open(", start)
-    selected = (function(source, "static UINT32 uvc_start_video_cb(")
+    selected = (function(source, "static void uvc_advance_session_locked(")
+                + function(source, "static UINT32 uvc_start_video_cb(")
                 + function(source, "static void uvc_stop_video_cb(")
                 + source[start:end] + source[source.index("HD_RESULT uvc_output_start"):])
     # Verify failure retains the actual RAWALL/VPE references, and normal Stop

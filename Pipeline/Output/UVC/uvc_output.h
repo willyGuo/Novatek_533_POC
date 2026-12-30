@@ -39,7 +39,7 @@ typedef struct {
 	UINT32 frame_size;
 	UVC_TRANSFER_BUFFER transfer[UVC_TRANSFER_BUFFER_COUNT];
 	unsigned int transfer_head, transfer_count;
-	int uvac_frame_pending, bitstream_held;
+	int uvac_frame_pending, usb_stalled, bitstream_held;
 	HD_VIDEOENC_BS held_bitstream;
 	HD_VIDEOENC_BUFINFO encoder_buffer;
 	uintptr_t encoder_va;
@@ -54,10 +54,11 @@ HD_RESULT uvc_output_open(UVC_OUTPUT *output, UINT32 width, UINT32 height,
 	UINT32 fps, UINT32 isp_id);
 HD_RESULT uvc_output_start(UVC_OUTPUT *output);
 void uvc_output_request_stop(UVC_OUTPUT *output);
-/* Only the absence of a host permits the RAW producer to idle. */
+/* No UVC preview work is needed without a host or during a USB stall.
+ * The RAW producer separately checks for MIPI, captures and calibration. */
 int uvc_output_is_idle(const UVC_OUTPUT *output);
 /* Snapshot eligibility before display processing. A zero session skips UVC
- * for this frame (no host or full queue). Failures are reported separately. */
+ * for this frame (no host, USB stall or full queue). Encoder faults propagate. */
 HD_RESULT uvc_output_host_session(UVC_OUTPUT *output, UINT32 *session);
 /* One producer. A submitted YUV remains owned until wait succeeds or Stop
  * stops the encoder. The blocking entry point submits and waits together. */

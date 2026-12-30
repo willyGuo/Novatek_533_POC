@@ -219,8 +219,18 @@ void *display_pipeline_thread(void *arg)
 		}
 		OUTPUT_TARGETS targets = output_route_targets(output_route_get(), host_session != 0);
 		const unsigned mipi_ticket = output_mipi_ticket();
-		const int raw_dsi = (mipi_ticket & MIPI_SOURCE_MASK) != 0;
-		if (raw_dsi) targets.dsi = 0; /* RAW worker owns LCD0, UVC keeps the preview. */
+		/* Resolve both destinations before starting any work on the image. */
+		HD_VIDEO_FRAME pattern;
+		int pattern_id = 0;
+		if (mipi_ticket & MIPI_SOURCE_MASK) {
+			targets.dsi = 0; /* RAW worker owns LCD0, UVC keeps the preview. */
+		} else if (targets.uvc || targets.dsi) {
+			pattern_id = display_test_pattern_acquire(&pattern);
+			if (pattern_id == DISPLAY_PATTERN_PENDING) {
+				targets.dsi = 0;
+				pattern_id = 0;
+			}
+		}
 		if (!targets.uvc && !targets.dsi) {
 			/* Drain the previous JPEG even if the host stopped or USB is full. */
 			if (liveview_proc_release(stream) != HD_OK) break;
@@ -228,10 +238,7 @@ void *display_pipeline_thread(void *arg)
 			continue;
 		}
 
-		/* Select the NV12 source once for both outputs. Camera frame timing
-		 * also paces the test pattern and timestamps each JPEG submission. */
-		HD_VIDEO_FRAME pattern;
-		const unsigned pattern_id = raw_dsi ? 0 : display_test_pattern_acquire(&pattern);
+		/* Camera timing also paces the test pattern and JPEG submissions. */
 		HD_VIDEO_FRAME *mirrored = NULL;
 		HD_VIDEO_FRAME *display = &proc_frame;
 		int separate_output = 0;

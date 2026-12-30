@@ -8,6 +8,7 @@ import numpy as np
 
 DN = np.arange(4096)
 GRAY = 255 / 4095
+Q14 = 1 << 14
 KNOTS = np.r_[np.arange(0, 2048, 32), np.arange(2048, 4097, 128)]
 TAPS = np.convolve(np.ones(4096, dtype=np.int64), np.ones(5, dtype=np.int64), "same")
 
@@ -40,7 +41,55 @@ def detail_target(image, span, params, history, same):
         history.update(detail=(3*old+goal+2)//4, reuse=False)
     else:
         history["reuse"] = True
-    return target - ((target-flat)*(256-history["detail"])*min(24,48-span)+3072)//6144
+    reduction = (target-flat) * (1-history["detail"]/256) * min(1, (48-span)/24)
+    return target - np.floor(reduction * Q14 + 0.5) / Q14
+
+
+def scene_quartiles(ordered, history, same):
+    n = len(ordered)
+    r = n // 200
+    values = [ordered[i-r:i+r+1].mean() for i in (n//4, (n-1)//2, 3*n//4)]
+    q = np.rint(values).astype(int)
+    width = int(np.ptp(q))
+    direction = 0
+    if same:
+        moved = np.count_nonzero(abs(q - history["q"]) > 6)
+        diff = width - history["width"]
+        direction = np.sign(diff) if abs(diff) > 12 else 0
+        same = moved < 2 and not (direction and direction == history["pending"])
+    history["pending"] = direction if same else 0
+    history["cut"] = not same
+    if not history["pending"]:
+        history["width"] = width
+    pivot = round(values[1] * 256)
+    if same and history["transfer"]:
+        prev = history["pivot"]
+        motion = max(0, abs(pivot-prev)-128)
+        pivot = prev + (1 if pivot > prev else -1) * ((motion+3)//4)
+    history["pivot"] = pivot
+    return q, same
+
+
+def split_caps(caps, lo, mid, hi, params, history, same):
+    pivot = history["pivot"]
+    cold, warm = pivot - lo*256, hi*256 - pivot
+    prior = history.get("transfer", 0)
+    history["transfer"] = 0
+    if hi-mid <= 6 or warm <= 6*256 or cold <= 2*warm:
+        return
+    base = int(caps[0])
+    move = min(base * (cold-warm)//512, base * (cold-2*warm)//256)
+    move = min(move * min(6*256, warm-6*256)//(6*256),
+               (base - round(params.minimum * 25.6 / GRAY)) * cold//256,
+               (round(params.maximum * 25.6 / GRAY) - base) * warm//256)
+    if same and move > prior:
+        move = prior + (move-prior+3)//4
+    history["transfer"] = move
+    # Integrate the two slopes over each DN, including a fractional crossing.
+    cool = base - round(move*256/cold)
+    hot = base + round(move*256/warm)
+    share = np.clip(pivot/256 - np.arange(lo, hi), 0, 1)
+    caps[lo+1:hi+1] = np.floor(cool*share + hot*(1-share) + 0.5)
 
 
 def reference(image, params, raw_curve, history):
@@ -49,30 +98,28 @@ def reference(image, params, raw_curve, history):
     lo, hi = np.searchsorted(h.cumsum(), [tail, image.size - tail + 1])
     # Keep reporting P1-P99 spans for comparison with previous runs.
     ordered = np.repeat(DN, h)
-    def band(t):
-        pos = image.size - t
+    def band(t, lower=False):
+        pos = t - 1 if lower else image.size - t
         radius = t // 10
-        return round(ordered[pos-radius:pos+radius+1].mean())
-    top = band(max(1, image.size // 1000))
+        return ordered[pos-radius:pos+radius+1].mean()
+    top = round(band(max(1, image.size // 1000)))
     actual_lo, actual_hi = lo, hi
-    hi = band(tail)
+    p99 = band(tail)
+    hi = round(p99)
     smooth = np.convolve(h, np.ones(5), "same") / TAPS
     density = np.minimum(1, smooth * np.count_nonzero(h) / image.size)
     if params.adaptive:
-        q = ordered[[image.size//4, image.size//2, 3*image.size//4]].astype(int)
         key = (image.shape, params.clip, params.minimum, params.maximum, params.target, params.memory)
-        mid = int(ordered[(image.size-1)//2])
-        same = history.get("key") == key
-        def lower_band(k):
-            r = k // 10
-            return round(ordered[k-1-r:k+r].mean())
-        lo = lower_band(tail)
+        q, same = scene_quartiles(ordered, history, history.get("key") == key)
+        mid = int(q[1])
+        p1 = band(tail, lower=True)
+        lo = round(p1)
         if image.size >= 100:
-            p2 = lower_band(2*tail)
-            lo = max(lo, p2 - max(6, mid - p2))
-        if same:
-            prev = history["q"]
-            same = np.count_nonzero(abs(q-prev)>6) < 2 and abs(np.ptp(q)-np.ptp(prev)) <= 12
+            p2 = round(band(2*tail, lower=True))
+            floor = p2 - max(6, mid - p2)
+            if lo < floor:
+                p1 = lo = floor
+        live = lo, hi
         if same:
             if hi-lo >= 12:
                 step = (hi-lo)//64 + 1
@@ -85,34 +132,33 @@ def reference(image, params, raw_curve, history):
             hi = slew(hi, history["hi"], mid, hi-lo)
             top = slew(top, history["top"], hi, hi-lo)
         knots = ordered[[-max(1, image.size*n//100) for n in (15,10,3)]].astype(np.int64)*256
-        if same and band(tail) - lo >= 12:
+        if same and hi - lo >= 12:
             delta = knots - history["knots"]
             knots = history["knots"] + np.sign(delta)*np.minimum(256, (abs(delta)+3)//4)
         history["knots"] = np.maximum.accumulate(np.clip(knots, mid*256, hi*256))
         p85, p90, p97 = history["knots"]
         span = int(hi - lo)
-        target = detail_target(image, span, params, history, same)
-        gain = np.clip(target / max(span, 1), params.minimum / 10, params.maximum / 10)
-        gain = params.minimum / 10 + (gain - params.minimum / 10) * np.clip((span - 6) / 6, 0, 1)
+        fractional = round((p99-p1)*Q14)/Q14
+        width = fractional if span > 6 and live == (lo, hi) else span
+        target = detail_target(image, width, params, history, same)
+        gain = np.clip(target / max(width, 1), params.minimum / 10, params.maximum / 10)
+        measured = fractional if 6 < span < 14 else span
+        measured = min(13, max(6, measured))
+        guard = min(measured, max(history["guard"], measured - 1)) if same else measured
+        history["guard"] = guard
+        gain = params.minimum / 10 + (gain - params.minimum / 10) * np.clip((guard - 6) / 6, 0, 1)
         gain = np.full(4096, gain)
     else:
         gain = np.full(4096, params.high / 10)
     caps = np.rint(gain * 256 / GRAY).astype(np.int64)
     if params.adaptive:
-        if same and span >= 12:
+        if same and span > 6:
             old = history["gain"]
-            step = max(128, (old+31)//32)
-            caps = np.clip(caps, old-step, old+step)
+            if width >= 12 or caps[0] > 0.8 * old:
+                step = max(128, (old+31)//32)
+                caps = np.clip(caps, old-step, old+step)
         history.update(key=key, q=q, lo=lo, gain=int(caps[0]), hi=hi, top=top)
-        cold, warm = mid - int(lo), int(hi) - mid
-        if cold > 2 * warm and warm > 6:
-            base = int(caps[0])
-            move = min(base * (cold - warm) // 2, base * (cold - 2 * warm))
-            move = min(move * min(6, warm - 6) // 6,
-                       (base - round(params.minimum * 25.6 / GRAY)) * cold,
-                       (round(params.maximum * 25.6 / GRAY) - base) * warm)
-            caps[lo+1:mid+1] -= round(move / cold)
-            caps[mid+1:hi+1] += round(move / warm)
+        split_caps(caps, lo, mid, hi, params, history, same)
     fresh = raw_curve(image, params.clip).astype(np.int64) * 256
     original = np.diff(fresh, prepend=0)
     limited = np.minimum(original, caps)
@@ -211,11 +257,13 @@ def check_adaptive(lib, ws, apply, Params, Tone, raw_curve, tone_apply):
         caps, expected, lo, hi, excess, budget, density, max_step = reference(frame, p, raw_curve, history)
         if p.adaptive:
             assert lib.wm_slope_limit_q8(ws) == caps[0]
+            assert lib.wm_scene_changed(ws) == history["cut"]
         np.testing.assert_array_equal(lut, expected)
         tone = Tone()
         lib.wm_tone(ws, frame.size, ct.byref(tone))
         if p.adaptive:
             check_nodes(tone, caps)
+            history["shift"] = tone.input_gain_shift
         cpu = lut.astype(float) * GRAY
         isp = tone_apply(DN, tone, KNOTS) * GRAY
         slope = np.diff(isp, prepend=isp[0])
@@ -255,6 +303,105 @@ def check_adaptive(lib, ws, apply, Params, Tone, raw_curve, tone_apply):
     run(np.array([[1800, 1840]], dtype=np.uint16), p)
     assert lib.wm_slope_limit_q8(ws) == round(3 * 256 / GRAY)
     print("PASS: P1-P99 global cap, noise guard, target and P99.9 redistribution")
+
+    # One pixel moves the 615-sample P99 mean across the 2408.5 rounding
+    # boundary. Both orders must keep the slope near the 8.5 DN estimate.
+    p = Params(0, 80, 20, 0, adaptive=1, minimum=10, maximum=60, memory=1, target=120)
+    frame = np.tile(2401 + np.arange(640, dtype=np.uint16)//20 % 7, (480, 1))
+    frame.flat[:6400] = 2400
+    frame.flat[-8000:] = 2408
+    frame.flat[-3072:] = 2409
+    for i, dn in enumerate((2409, 2408, 2409)):
+        frame.flat[-3072] = dn
+        run(frame, p, reset=i == 0)
+        assert history["hi"] == dn
+        actual = lib.wm_slope_limit_q8(ws) * GRAY / 256
+        assert abs(actual - (1 + 5 * 2.5 / 6)) < 0.001
+
+    def cap(span, offset=1800, reset=False):
+        run(np.array([[offset, offset + span]], dtype=np.uint16), p, reset=reset)
+        return lib.wm_slope_limit_q8(ws)
+
+    minimum, maximum = round(256 / GRAY), round(6 * 256 / GRAY)
+    assert cap(12, reset=True) == maximum
+    assert cap(11) == maximum - (maximum + 31)//32  # small decrease
+    assert cap(7) == round((1 + 5/6) * 256 / GRAY)  # fast noise protection
+    for span in (6, 7, 6, 7):
+        assert cap(span) == minimum
+    assert cap(8) == minimum + (minimum + 31)//32
+    assert cap(8, offset=2100) == round((1 + 5/3) * 256 / GRAY)  # scene cut
+    assert cap(6, offset=2100) == minimum
+    assert cap(7, offset=2100, reset=True) == round((1 + 5/6) * 256 / GRAY)
+    print("PASS: fractional P99, 6/7 DN hysteresis, gain slew, fast drop and scene reset")
+
+    # Partial detail (32/256) exercises the actual target division, not a
+    # constant clipped Max. A one-pixel difference crosses 9.5 DN.
+    ramp = np.tile(2401 + np.arange(640, dtype=np.uint16)//80, (480, 1))
+    ramp.flat[:6400] = 2400
+    ramp.flat[-8000:] = 2409
+    ramp.flat[-3072:] = 2410
+    gains = []
+    for j, dn in enumerate((2410, 2409, 2410, 2409)):
+        ramp.flat[-3072] = dn
+        run(ramp, p, reset=j == 0)
+        assert history["detail"] == 32 and history["hi"] == dn
+        gains.append(lib.wm_slope_limit_q8(ws)*GRAY/256)
+    assert np.ptp(gains) < 0.002
+
+    # A single pixel on either side of 50% must not toggle the split.
+    halves = np.repeat([2400, 2445, 2460], [5000, 3000, 2000]).astype(np.uint16).reshape(100, 100)
+    for j, dn in enumerate((2400, 2445, 2400, 2445)):
+        halves.flat[4999] = dn
+        run(halves, p, reset=j == 0)
+        assert not history["transfer"]
+        if j == 0:
+            initial = int(lut[2445])
+        assert abs(int(lut[2445]) - initial) <= 1
+
+    # A hot patch is already present. Crossing P25 must not clear the slew
+    # limit and take its unsmoothed 100 DN width in one update.
+    frame = np.full((480, 640), 2420, dtype=np.uint16)
+    frame.flat[:76800] = 2400
+    run(frame, p)
+    frame.flat[-12000:] = 2500
+    for dn in (2420, 2420, 2420, 2400, 2420, 2400):
+        frame.flat[76800] = dn
+        prev = history["gain"]
+        run(frame, p, reset=False)
+        assert not history["cut"] and abs(history["gain"]-prev) <= (prev+31)//32
+
+    # Confirm a persistent width-only change. A large translation must
+    # reset immediately, even if there was an unconfirmed width change.
+    for j, (count, shift, cut) in enumerate(((2600, 0, True), (2400, 0, False),
+            (2600, 0, False), (2400, 0, False), (2400, 0, True),
+            (2600, 0, False), (2600, 300, True), (2600, 300, False))):
+        frame = np.full((100, 100), 1820+shift, dtype=np.uint16)
+        frame.flat[:count] -= 20
+        run(frame, p, reset=j == 0)
+        assert history["cut"] == cut
+    print("PASS: fractional target, stable median, hot-patch P25 crossing and confirmed scene cuts")
+
+    # Move an active pivot over an ISP knot. The independent cap check
+    # above includes the mixed step and the actual 81-node curve.
+    for j, mid in enumerate((2296, 2297, 2296, 2298, 2299, 2300, 2298, 2296)):
+        frame = np.repeat([2238, mid, 2310], [2000, 6000, 2000]).astype(np.uint16).reshape(100, 100)
+        run(frame, p, reset=j == 0)
+        assert history["transfer"] and (j == 0 or not history["cut"])
+        if j == 1:
+            assert history["pivot"] == 2296*256+32
+
+    # A single extreme pixel changes the fresh grid choice. Keep a
+    # similarly accurate valid grid, but forget it on a workspace reset.
+    stripe = np.tile(2400 + (np.arange(640, dtype=np.uint16)//10 % 2)*21, (480, 1))
+    for j, dn in enumerate((2422, 2421, 2422, 2421)):
+        stripe[-1, -1] = dn
+        run(stripe, p, reset=j == 0)
+        if j == 0:
+            shift = history["shift"]
+        assert history["shift"] == shift
+    run(stripe, p)
+    assert shift < history["shift"] <= 5
+    print("PASS: fractional split budgets, valid grid retention and fresh grid after reset")
 
     # Sparse cold sky and a narrow warm facade. Verify both ramps, limits,
     # and the original cap outside P1..P99 against the full reference.

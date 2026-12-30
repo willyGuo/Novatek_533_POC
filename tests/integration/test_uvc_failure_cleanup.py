@@ -58,7 +58,7 @@ static int cdc_stop_fail, thread_create_fail, thread_create_calls;
 static int enc_stop_fail, cache_fail;
 static unsigned encoder_stops, map_calls, unmap_calls;
 static unsigned cdc_stopped, cdc_freed, usb_closed, release_calls, free_calls;
-static unsigned supplied, pulled, released, usb_started, usb_completed, usb_permits;
+static unsigned supplied, pulled, released, usb_started, usb_completed, usb_permits, usb_timeouts;
 static UINT64 usb_timestamps[4];
 static UVAC_STRM_FRM active_usb;
 static int record_copy_sync;
@@ -88,7 +88,7 @@ static void fresh(UVC_OUTPUT *o)
     cdc_stop_fail=thread_create_fail=thread_create_calls=0;
     enc_stop_fail=cache_fail=0; encoder_stops=map_calls=unmap_calls=0;
     cdc_stopped=cdc_freed=usb_closed=release_calls=free_calls=0;
-    supplied=pulled=released=usb_started=usb_completed=usb_permits=0;
+    supplied=pulled=released=usb_started=usb_completed=usb_permits=usb_timeouts=0;
 }
 static void supply(unsigned count)
 {
@@ -151,7 +151,8 @@ static int UVAC_WaitStrmDone(int stream)
     while (usb_completed>=usb_permits && !wait_fail)
         assert(pthread_cond_timedwait(&mock_cond,&mock_lock,&deadline)==0);
     expect_copy(&active_usb); /* Held slot survives a concurrent encoder copy. */
-    int ret=wait_fail ? -8 : E_OK;
+    int ret=wait_fail ? -85 : E_OK; /* NT533 E_TMOUT */
+    if (ret) ++usb_timeouts;
     if (!ret) ++usb_completed;
     pthread_cond_broadcast(&mock_cond);
     pthread_mutex_unlock(&mock_lock);
@@ -358,7 +359,10 @@ int main(void)
     puts("PASS: a queued frame from the prior host session is discarded; with no host the encoder still drains");
 
     fresh(&o); wait_fail=1; cdc_stop_fail=1;
-    assert(uvc_output_start(&o)==HD_OK); supply(1); wait_stop_requested(&o);
+    assert(uvc_output_start(&o)==HD_OK); supply(1); wait_for(&usb_timeouts,2);
+    UINT32 session=123;
+    assert(uvc_output_host_session(&o,&session)==HD_OK && !session && uvc_output_is_idle(&o));
+    assert(!o.exit_requested && o.uvac_frame_pending && o.transfer_count==1 && usb_started==1);
     assert(uvc_output_close(&o)!=HD_OK && !usb_closed && !free_calls);
     assert(o.uvac_frame_pending && o.transfer[0].va && o.transfer[1].va);
     assert(uvc_output_close(&o)==HD_OK && usb_closed==1 && cdc_freed==1 && free_calls==3);
@@ -421,7 +425,8 @@ def main():
     source = (ROOT / "Pipeline/Output/UVC/uvc_output.c").read_text(encoding="utf-8")
     a = source.index('static HD_RESULT uvc_copy_jpeg_run')
     b = source.index('HD_RESULT uvc_output_open(', a)
-    selected = source[a:b] + source[source.index('HD_RESULT uvc_output_start'):]
+    session = source[source.index('static void uvc_advance_session_locked'):source.index('static UINT32 uvc_start_video_cb')]
+    selected = session + source[a:b] + source[source.index('HD_RESULT uvc_output_start'):]
     with tempfile.TemporaryDirectory(prefix="uvc_cleanup_") as name:
         tmp = Path(name)
         (tmp / "hdal.h").write_text(HDAL, encoding="utf-8")

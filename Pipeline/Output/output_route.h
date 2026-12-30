@@ -6,7 +6,7 @@
 
 typedef struct {
     int route;
-    unsigned submitted, dropped;
+    unsigned submitted, dropped, overruns, restarts;
     HD_RESULT error;
     unsigned mipi_source, raw_skipped;
 } OUTPUT_ROUTE_STATUS;

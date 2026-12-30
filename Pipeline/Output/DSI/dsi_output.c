@@ -1,27 +1,13 @@
-/* IDE1 / LCD0. All sources use 1280x480 NV12 with YCbCr-to-RGB conversion.
- * The RAW profile keeps display gamma and clamping off for the packed bytes. */
+/* LCD0 converts 1280x480 NV12 to RGB888. Only video and patterns use FB0. */
 #include "dsi_output.h"
 #include "dsi_video.h"
 #include "mipi_format.h"
-#include <errno.h>
+#include "vendor_videoout.h"
 #include <stdio.h>
 
-#ifndef MIPI_PANEL_MODE_PATH
-#define MIPI_PANEL_MODE_PATH "/sys/module/disp_ifdsi_lcd1_nt35510/parameters/raw_mode"
+#ifndef MIPI_FULL_RANGE_PATH
+#define MIPI_FULL_RANGE_PATH "/sys/module/disp_ifdsi_lcd1_nt35510/parameters/full_range"
 #endif
-
-/* Read without changing LCD0. Only the dual-mode panel exposes raw_mode.
- * Linux bool parameters read back as Y/N. Also accept literal 1/0. */
-int dsi_output_panel_mode(void)
-{
-    FILE *file = fopen(MIPI_PANEL_MODE_PATH, "r");
-    if (!file) return errno == ENOENT ? DSI_PANEL_MISSING : DSI_PANEL_UNREADABLE;
-    int mode = fgetc(file);
-    fclose(file);
-    if (mode == 'Y' || mode == '1') return 1;
-    if (mode == 'N' || mode == '0') return 0;
-    return DSI_PANEL_UNREADABLE;
-}
 
 static HD_RESULT fail_setup(OUTPUT_ERROR *error, const char *code, HD_RESULT result)
 {
@@ -30,39 +16,156 @@ static HD_RESULT fail_setup(OUTPUT_ERROR *error, const char *code, HD_RESULT res
     return result;
 }
 
-static HD_RESULT check_raw_mode(int mode, OUTPUT_ERROR *error)
+static HD_RESULT check_range(OUTPUT_ERROR *error)
 {
-    if (mode >= 0) return HD_OK;
-    return fail_setup(error, mode == DSI_PANEL_MISSING ? "MIPI_PANEL_MISSING" :
-                      "MIPI_PANEL_UNREADABLE", HD_ERR_NG);
-}
-
-HD_RESULT dsi_output_check_panel(OUTPUT_ERROR *error)
-{
-    return check_raw_mode(dsi_output_panel_mode(), error);
-}
-
-/* Write only after VideoOut has closed. Do not trust a buffered write until
- * the module has reported the requested mode back. */
-static HD_RESULT select_panel(int raw, OUTPUT_ERROR *error)
-{
-    int mode = dsi_output_panel_mode();
-    if (mode == raw) return HD_OK;
-    if (mode < 0) return check_raw_mode(mode, error);
-    FILE *file = fopen(MIPI_PANEL_MODE_PATH, "r+");
-    if (!file) return fail_setup(error, "MIPI_PANEL_WRITE_FAILED", HD_ERR_NG);
-    int written = fputc(raw ? '1' : '0', file);
-    if (fclose(file) != 0 || written == EOF)
-        return fail_setup(error, "MIPI_PANEL_WRITE_FAILED", HD_ERR_NG);
-    if (dsi_output_panel_mode() != raw)
-        return fail_setup(error, "MIPI_PANEL_VERIFY_FAILED", HD_ERR_NG);
-    return HD_OK;
+    /* LCD0 must preserve both the black pixels and the complete RAW byte range. */
+    FILE *file = fopen(MIPI_FULL_RANGE_PATH, "r");
+    if (file) {
+        int flag = fgetc(file);
+        fclose(file);
+        if (flag == 'Y' || flag == '1') return HD_OK;
+    }
+    return fail_setup(error, "MIPI_FULL_RANGE_REQUIRED", HD_ERR_NG);
 }
 
 static struct {
     HD_PATH_ID control, path;
     int initialized, control_open, path_open, started, raw;
 } output;
+
+/* Allocate FB0 on first video use, then toggle visibility without disturbing
+ * LCD0. Never detach the DMA allocation during a normal source change. */
+static struct {
+    UINTPTR pa;
+    void *pixels;
+    int registered, ready, enabled; /* -1 if the last write could not be verified */
+} mask;
+
+static HD_RESULT set_mask_enabled(BOOL enable)
+{
+    if (mask.enabled == (int)enable) return HD_OK;
+    mask.enabled = -1;
+    HD_FB_ENABLE fb = {.fb_id = HD_FB0, .enable = enable};
+    HD_RESULT ret = hd_videoout_set(output.control, HD_VIDEOOUT_PARAM_FB_ENABLE, &fb);
+    if (ret != HD_OK) return ret;
+    fb.enable = !enable;
+    ret = hd_videoout_get(output.control, HD_VIDEOOUT_PARAM_FB_ENABLE, &fb);
+    if (ret != HD_OK) return ret;
+    if (fb.enable != enable) return HD_ERR_NG;
+    mask.enabled = enable;
+    return HD_OK;
+}
+
+static HD_RESULT prepare_video_mask(OUTPUT_ERROR *error)
+{
+    HD_FB_FMT fmt = {.fb_id = HD_FB0, .fmt = HD_VIDEO_PXLFMT_ARGB4444};
+    HD_FB_DIM dim = {.fb_id = HD_FB0, .input_dim = {MIPI_WIDTH, MIPI_HEIGHT},
+                     .output_rect = {0, 0, MIPI_WIDTH, MIPI_HEIGHT}};
+    HD_FB_ATTR attr = {.fb_id = HD_FB0, .alpha_blend = 255, .colorkey_en = 0};
+    HD_RESULT ret = hd_videoout_set(output.control, HD_VIDEOOUT_PARAM_FB_FMT, &fmt);
+    if (ret != HD_OK) return fail_setup(error, "MIPI_OSD_FORMAT_FAILED", ret);
+    ret = hd_videoout_set(output.control, HD_VIDEOOUT_PARAM_FB_DIM, &dim);
+    if (ret != HD_OK) return fail_setup(error, "MIPI_OSD_SIZE_FAILED", ret);
+    ret = hd_videoout_set(output.control, HD_VIDEOOUT_PARAM_FB_ATTR, &attr);
+    if (ret != HD_OK) return fail_setup(error, "MIPI_OSD_ALPHA_FAILED", ret);
+
+    /* Even a one-pixel offset would swap black and image. Check the layout
+     * before handing a tightly packed buffer to the driver. */
+    HD_FB_FMT actual_fmt = {.fb_id = HD_FB0};
+    HD_FB_DIM actual_dim = {.fb_id = HD_FB0};
+    ret = hd_videoout_get(output.control, HD_VIDEOOUT_PARAM_FB_FMT, &actual_fmt);
+    if (ret == HD_OK)
+        ret = hd_videoout_get(output.control, HD_VIDEOOUT_PARAM_FB_DIM, &actual_dim);
+    if (ret != HD_OK) return fail_setup(error, "MIPI_OSD_READ_FAILED", ret);
+    if (actual_fmt.fmt != HD_VIDEO_PXLFMT_ARGB4444 ||
+        actual_dim.input_dim.w != MIPI_WIDTH || actual_dim.input_dim.h != MIPI_HEIGHT ||
+        actual_dim.output_rect.x || actual_dim.output_rect.y ||
+        actual_dim.output_rect.w != MIPI_WIDTH || actual_dim.output_rect.h != MIPI_HEIGHT)
+        return fail_setup(error, "MIPI_OSD_LAYOUT_MISMATCH", HD_ERR_NG);
+
+    const unsigned bytes = MIPI_WIDTH * MIPI_HEIGHT * sizeof(uint16_t);
+    void *memory = NULL;
+    ret = hd_common_mem_alloc("mipi_osd", &mask.pa, &memory, bytes, DDR_ID0);
+    if (ret != HD_OK) return fail_setup(error, "MIPI_OSD_ALLOC_FAILED", ret);
+    mask.pixels = memory;
+    /* display_obj_set_osd_addr requires a four-word-aligned DMA address. */
+    if (!memory || !mask.pa || (mask.pa & 15U))
+        return fail_setup(error, "MIPI_OSD_ALLOC_FAILED", HD_ERR_NG);
+    VENDOR_FB_INIT fb = {.fb_id = HD_FB0, .pa_addr = mask.pa, .buf_len = bytes};
+    ret = vendor_videoout_set(VENDOR_VIDEOOUT_ID0, VENDOR_VIDEOOUT_ITEM_FB_INIT, &fb);
+    if (ret != HD_OK) return fail_setup(error, "MIPI_OSD_INIT_FAILED", ret);
+    mask.registered = 1;
+
+    /* Linux FB_INIT clears the buffer. Fill it afterwards, before enabling
+     * scanout. The two Y samples share chroma, so black must cover all RGB
+     * channels, even when the second pixel has saturated pseudo color. */
+    uint16_t *pixels = mask.pixels;
+    for (unsigned i = 0; i < MIPI_WIDTH * MIPI_HEIGHT; i += 2) {
+        pixels[i] = 0xf000;     /* opaque black at positions 1, 3, ... */
+        pixels[i+1] = 0x0000;   /* transparent at positions 2, 4, ... */
+    }
+    ret = hd_common_mem_flush_cache(mask.pixels, bytes);
+    if (ret != HD_OK) return fail_setup(error, "MIPI_OSD_FLUSH_FAILED", ret);
+    mask.ready = 1;
+    return HD_OK;
+}
+
+static HD_RESULT release_video_mask(void)
+{
+    if (mask.enabled) {
+        HD_RESULT ret = set_mask_enabled(0);
+        if (ret != HD_OK) return ret;
+    }
+    if (mask.registered) {
+        VENDOR_FB_UNINIT fb = {.fb_id = HD_FB0};
+        HD_RESULT ret = vendor_videoout_set(VENDOR_VIDEOOUT_ID0, VENDOR_VIDEOOUT_ITEM_FB_UNINIT, &fb);
+        if (ret != HD_OK) return ret;
+        mask.registered = mask.ready = 0;
+    }
+    if (mask.pixels) {
+        HD_RESULT ret = hd_common_mem_free(mask.pa, mask.pixels);
+        if (ret != HD_OK) return ret;
+        mask.pixels = NULL;
+    }
+    return HD_OK;
+}
+
+static HD_RESULT select_mask(int enable, OUTPUT_ERROR *error)
+{
+    if (enable && !mask.ready) {
+        /* A previous failed first use may have left a partially attached FB. */
+        HD_RESULT ret = release_video_mask();
+        if (ret != HD_OK) return fail_setup(error, "MIPI_OSD_INIT_FAILED", ret);
+        ret = prepare_video_mask(error);
+        if (ret != HD_OK) {
+            (void)release_video_mask();
+            return ret;
+        }
+    }
+    HD_RESULT ret = set_mask_enabled(enable);
+    if (ret != HD_OK) {
+        /* A failed readback may follow a successful write. Restore the old
+         * visibility before allowing any frame from the old ticket through. */
+        (void)set_mask_enabled(!enable);
+        return fail_setup(error, enable ? "MIPI_OSD_ENABLE_FAILED" : "MIPI_OSD_DISABLE_FAILED", ret);
+    }
+    return HD_OK;
+}
+
+HD_RESULT dsi_output_set_raw(int raw, OUTPUT_ERROR *error)
+{
+    HD_RESULT ret = check_range(error);
+    if (ret != HD_OK) return ret;
+    if (raw) {
+        /* Drop the application's cached video reference. VideoOut keeps
+         * its own reference to any frame still queued for scanout. */
+        ret = dsi_video_release();
+        if (ret != HD_OK) return fail_setup(error, "MIPI_VIDEO_RELEASE_FAILED", ret);
+    }
+    ret = select_mask(!raw, error);
+    if (ret == HD_OK) output.raw = raw;
+    return ret;
+}
 
 int dsi_output_started(void)
 {
@@ -79,6 +182,8 @@ HD_RESULT dsi_output_stop(void)
         if (ret != HD_OK) return ret;
         output.started = 0;
     }
+    ret = release_video_mask();
+    if (ret != HD_OK) return ret;
     ret = dsi_video_release();
     if (ret != HD_OK) return ret;
     if (output.path_open) {
@@ -101,11 +206,9 @@ HD_RESULT dsi_output_stop(void)
 
 HD_RESULT dsi_output_start(int raw, OUTPUT_ERROR *error)
 {
-    HD_RESULT ret = select_panel(raw, error);
-    if (ret != HD_OK) return ret;
     HD_VIDEOOUT_MODE mode = {0};
     HD_VIDEOOUT_IN input = {0};
-    ret = hd_videoout_init();
+    HD_RESULT ret = hd_videoout_init();
     if (ret != HD_OK) return fail_setup(error, "DSI_INIT_FAILED", ret);
     output.initialized = 1;
     ret = hd_videoout_open(0, (HD_OUT_ID)HD_VIDEOOUT_0_CTRL, &output.control);
@@ -150,15 +253,20 @@ HD_RESULT dsi_output_start(int raw, OUTPUT_ERROR *error)
         if (actual.pxlfmt != HD_VIDEO_PXLFMT_YUV420 || actual.dir != HD_VIDEO_DIR_NONE)
             return fail_setup(error, "MIPI_INPUT_FORMAT_MISMATCH", HD_ERR_NG);
     }
+    if (!raw) {
+        ret = select_mask(1, error);
+        if (ret != HD_OK) return ret;
+    }
     ret = hd_videoout_start(output.path);
     if (ret != HD_OK) return fail_setup(error, "DSI_START_FAILED", ret);
     output.raw = raw;
     output.started = 1;
-    return HD_OK;
+    return check_range(error);
 }
 
-HD_RESULT dsi_output_push(const HD_VIDEO_FRAME *frame, unsigned pattern)
+HD_RESULT dsi_output_push(const HD_VIDEO_FRAME *frame, unsigned pattern, int *queue_full)
 {
+    *queue_full = 0;
     const unsigned width = output.raw ? MIPI_WIDTH : MIPI_IMAGE_WIDTH;
     if (!output.started || !frame || frame->pxlfmt != HD_VIDEO_PXLFMT_YUV420 ||
         frame->dim.w != width || frame->dim.h != MIPI_HEIGHT ||
@@ -167,6 +275,10 @@ HD_RESULT dsi_output_push(const HD_VIDEO_FRAME *frame, unsigned pattern)
         frame->loff[0] < width || frame->loff[1] < width)
         return HD_ERR_NG;
 
+    if (mask.enabled < 0) {
+        HD_RESULT ret = set_mask_enabled(!output.raw);
+        if (ret != HD_OK) return ret;
+    }
     /* HDAL may modify the descriptor and takes a VB reference on success. */
     HD_VIDEO_FRAME display;
     if (output.raw) {
@@ -176,5 +288,7 @@ HD_RESULT dsi_output_push(const HD_VIDEO_FRAME *frame, unsigned pattern)
         HD_RESULT ret = dsi_video_prepare(frame, pattern, &display);
         if (ret != HD_OK) return ret;
     }
-    return hd_videoout_push_in_buf(output.path, &display, NULL, 0);
+    HD_RESULT ret = hd_videoout_push_in_buf(output.path, &display, NULL, 0);
+    *queue_full = ret == HD_ERR_OVERRUN;
+    return ret;
 }

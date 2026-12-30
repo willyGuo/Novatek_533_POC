@@ -93,7 +93,9 @@ static unsigned adaptive_node_budget(const AGC_WEIGHTED_WORKSPACE *ws,
     if (end > last) end = last;
     if (end <= begin) return 0;
     uint32_t cap = ws->tone_slope_limit_q8;
-    if (ws->boost_first) {
+    if (ws->boost_first || ws->split.high) {
+        /* A segment must respect every DN it spans, including a step
+         * that straddles the fractional cold/warm boundary. */
         unsigned first = tone->input_offset_dn + (begin >> shift) + 1U;
         unsigned final = tone->input_offset_dn + ((end + scale - 1U) >> shift);
         cap = weighted_final_cap(ws, first);
@@ -101,14 +103,6 @@ static unsigned adaptive_node_budget(const AGC_WEIGHTED_WORKSPACE *ws,
             uint32_t limit = weighted_final_cap(ws, i);
             if (limit < cap) cap = limit;
         }
-    } else if (ws->split.high) {
-        /* A single linear ISP segment must respect every DN it spans. */
-        unsigned start = tone->input_offset_dn * scale + begin;
-        unsigned stop = tone->input_offset_dn * scale + end;
-        if (start < ws->split.median * scale && stop > ws->split.low * scale)
-            cap = ws->split.cold_q8;
-        else if (start >= ws->split.median * scale && stop <= ws->split.high * scale)
-            cap = ws->split.warm_q8;
     }
     return (unsigned)(((uint64_t)(end - begin) * cap) >> (shift + 8U));
 }
@@ -312,7 +306,7 @@ static void weighted_fit_tone(const AGC_WEIGHTED_WORKSPACE *ws, const uint16_t *
 
 static AGC_WEIGHTED_TONE weighted_fit_grid(const AGC_WEIGHTED_WORKSPACE *ws, const uint16_t *lut,
     AGC_WEIGHTED_TONE sampled, unsigned first, unsigned last, const unsigned anchors[2],
-    uint64_t pixels, double *cost)
+    uint64_t pixels, int try_half, double *cost)
 {
     /* Keep unrounded priors separate from integer, slope-bounded nodes.
      * The fitter updates the winning sample array in place. */
@@ -328,7 +322,7 @@ static AGC_WEIGHTED_TONE weighted_fit_grid(const AGC_WEIGHTED_WORKSPACE *ws, con
     double sampled_cost = weighted_tone_cost(ws, lut, &sampled, first, last, anchors, pixels);
     /* Compare the full-range grid with half its gain, which places more of
      * the observed data in the denser left-hand ISP grid. */
-    if (sampled.input_gain_shift && sampled_cost > 0.0) {
+    if (try_half && sampled.input_gain_shift && sampled_cost > 0.0) {
         AGC_WEIGHTED_TONE dense = sampled;
         --dense.input_gain_shift;
         weighted_tone_sample_nodes(lut, &dense, samples[1]);
@@ -355,7 +349,7 @@ static AGC_WEIGHTED_TONE weighted_fit_grid(const AGC_WEIGHTED_WORKSPACE *ws, con
     return fitted;
 }
 
-AGC_WEIGHTED_TONE weighted_build_tone(const AGC_WEIGHTED_WORKSPACE *ws, const uint16_t *lut,
+AGC_WEIGHTED_TONE weighted_build_tone(AGC_WEIGHTED_WORKSPACE *ws, const uint16_t *lut,
     uint64_t pixels)
 {
     AGC_WEIGHTED_TONE sampled = {0};
@@ -374,20 +368,49 @@ AGC_WEIGHTED_TONE weighted_build_tone(const AGC_WEIGHTED_WORKSPACE *ws, const ui
     };
     if (ws->adaptive_caps_valid)
         anchors[0] = clamp_dn(ws->lower_dn, first, anchors[1]);
+    /* At x32 the left grid has a knot at every integer RAW DN. Splitting
+     * those intervals further only magnifies integer slope rounding. */
     weighted_tone_normalization(&sampled, first, last);
+    const unsigned unit_shift = 5U;
+    const unsigned full_shift = sampled.input_gain_shift;
+    if (ws->adaptive_caps_valid && full_shift > unit_shift) sampled.input_gain_shift = unit_shift;
     double cost;
-    AGC_WEIGHTED_TONE best = weighted_fit_grid(ws, lut, sampled, first, last, anchors, pixels, &cost);
+    AGC_WEIGHTED_TONE best = weighted_fit_grid(ws, lut, sampled, first, last, anchors, pixels, 1, &cost);
+    if (!ws->adaptive_caps_valid || first == last) {
+        ws->grid.valid = 0;
+        return best;
+    }
     /* A remote outlier may force both dense peaks into one ISP segment.
      * Try the anchor range as well, scoring even the clipped tails against
      * the native histogram. Keep the original grid on ties. */
-    if (ws->adaptive_caps_valid && cost > 0.0 && anchors[0] < anchors[1]) {
+    if (full_shift <= unit_shift && cost > 0.0 && anchors[0] < anchors[1]) {
         AGC_WEIGHTED_TONE central = {0};
         weighted_tone_normalization(&central, anchors[0], anchors[1]);
-        if (central.input_gain_shift > sampled.input_gain_shift) {
+        if (central.input_gain_shift > full_shift &&
+            (full_shift < unit_shift || central.input_offset_dn != sampled.input_offset_dn)) {
+            if (central.input_gain_shift > unit_shift) central.input_gain_shift = unit_shift;
             double central_cost;
-            central = weighted_fit_grid(ws, lut, central, first, last, anchors, pixels, &central_cost);
-            if (central_cost < cost) best = central;
+            central = weighted_fit_grid(ws, lut, central, first, last, anchors, pixels, 1, &central_cost);
+            if (central_cost < cost) {
+                best = central;
+                cost = central_cost;
+            }
         }
     }
+    /* Refit the previous grid only on a proposed shift change, and only
+     * when it still covers every observed DN. Limit the excess weighted
+     * squared error per pixel to 5^2 output codes (5 codes = 0.31 Gray). */
+    if (ws->grid.valid && ws->grid.shift != best.input_gain_shift &&
+        first >= ws->grid.offset && last - ws->grid.offset <= (4095U >> ws->grid.shift)) {
+        AGC_WEIGHTED_TONE prior = {
+            .input_offset_dn = ws->grid.offset, .input_gain_shift = ws->grid.shift
+        };
+        double prior_cost;
+        prior = weighted_fit_grid(ws, lut, prior, first, last, anchors, pixels, 0, &prior_cost);
+        if (prior_cost <= cost + 25.0 * pixels) best = prior;
+    }
+    ws->grid.valid = 1;
+    ws->grid.offset = best.input_offset_dn;
+    ws->grid.shift = best.input_gain_shift;
     return best;
 }

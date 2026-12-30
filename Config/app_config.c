@@ -49,6 +49,9 @@ APP_CONFIG_VALUES g_app_config;
 /* Prevent a menu save from replacing an uploaded file with pre-restart values. */
 int g_app_config_uploaded;
 
+/* Missing or invalid CFG fields may only have a default in memory. */
+static int cfg_profile_complete;
+
 static FILE *cfg_open_read(const char *path)
 {
 	FILE *fp = fopen(path, "rb");
@@ -65,17 +68,26 @@ static const char legacy_spatial_nr_key[] = "mesh_filter_strength";
 
 static int cfg_read_pair(FILE *fp, char *line, int size, char **key, char **value)
 {
-	while (fgets(line, size, fp)) {
+	/* Consume the entire line even if it is invalid. Never interpret a suffix
+	 * of a truncated or binary line as a second setting. */
+	for (;;) {
+		int ch, length = 0, invalid = 0;
+		while ((ch = fgetc(fp)) != EOF && ch != '\n') {
+			if (!ch || length == size - 1) invalid = 1;
+			else line[length++] = (char)ch;
+		}
+		if (invalid) return -1;
+		if (ch == EOF && !length) return 0;
+		line[length] = '\0';
 		char *name = cfg_trim(line);
 		if (!*name || *name == '#') continue;
 		char *equal = strchr(name, '=');
-		if (!equal) continue;
+		if (!equal) return -1;
 		*equal = '\0';
 		*key = cfg_trim(name);
 		*value = cfg_trim(equal + 1);
-		return 1;
+		return **key ? 1 : -1;
 	}
-	return 0;
 }
 
 static int cfg_make_dir(void)
@@ -96,25 +108,101 @@ APP_CONFIG_VALUES cfg_snapshot(void)
     return result;
 }
 
+enum cfg_read_mode { CFG_STARTUP, CFG_UPLOAD };
+
+static int cfg_has_key(const unsigned char *present, const char *key)
+{
+	size_t index = cfg_setting_index(key);
+	return index < app_config_setting_count() && present[index];
+}
+
+/* Both callers parse a private candidate. Startup tolerates damaged settings,
+ * while an upload must validate before anything on disk can be replaced. */
+static int cfg_read_profile(FILE *fp, APP_CONFIG_VALUES *config, enum cfg_read_mode mode)
+{
+	char line[512], *key, *value;
+	int pair, recognized = 0, valid = 1;
+	int shared_tdc_reference = TDC_DEFAULT_REFERENCE_TEMPERATURE_TENTHS;
+	int shared_tdc_enable = 0;
+	int spatial_nr = -1;
+	unsigned char present[app_config_setting_count()];
+	memset(present, 0, sizeof(present));
+
+	*config = g_app_config;
+	cfg_reset_sensor_overrides(config);
+	cfg_profile_defaults(config);
+	while ((pair = cfg_read_pair(fp, line, sizeof(line), &key, &value)) != 0) {
+		if (pair < 0) {
+			if (mode == CFG_UPLOAD) return APP_CONFIG_INVALID_SETTING;
+			valid = 0;
+			continue;
+		}
+		int stored;
+		if (!strcmp(key, legacy_spatial_nr_key))
+			stored = cfg_store_pair(config, "spatial_nr_strength", value);
+		else if (!strcmp(key, "tdc_reference_temperature_c"))
+			stored = cfg_parse_tdc_reference_temperature(value, &shared_tdc_reference);
+		else if (!strcmp(key, "tdc_correction"))
+			stored = cfg_parse_switch(value, &shared_tdc_enable);
+		else
+			stored = cfg_store_pair(config, key, value);
+
+		if (stored < 0 || !*value) {
+			if (mode == CFG_UPLOAD) {
+				printf("reject uploaded CFG: invalid %s=%s\n", key, value);
+				if (!strcmp(key, "fps")) return APP_CONFIG_INVALID_FPS;
+				if (!strncmp(key, "sensor_", 7)) return APP_CONFIG_INVALID_SENSOR;
+				return APP_CONFIG_INVALID_SETTING;
+			}
+			valid = 0;
+			if (!strcmp(key, "fps")) {
+				config->fps = LIVEVIEW_MIN_UVC_FPS;
+				printf("invalid cfg fps=%s, using default %u FPS\n", value, config->fps);
+			} else {
+				printf("invalid cfg %s=%s\n", key, value);
+			}
+			continue;
+		}
+		if (stored > 0) continue; /* Unknown keys from other firmware versions. */
+		recognized = 1;
+		size_t index = cfg_setting_index(key);
+		if (index < sizeof(present)) present[index] = 1;
+		if (!strcmp(key, "spatial_nr_strength")) spatial_nr = config->spatial_nr_strength;
+	}
+	if (ferror(fp)) return -1;
+	if (!recognized && mode == CFG_UPLOAD) return APP_CONFIG_INVALID_SETTING;
+
+	/* Explicit keys win over their legacy equivalents in either order. */
+	if (spatial_nr >= 0) config->spatial_nr_strength = spatial_nr;
+	if (!cfg_has_key(present, "tdc_sensor_reference_temperature_c"))
+		config->tdc_sensor_reference_temperature_tenths = shared_tdc_reference;
+	if (!cfg_has_key(present, "tdc_lens_reference_temperature_c"))
+		config->tdc_lens_reference_temperature_tenths = shared_tdc_reference;
+	if (!cfg_has_key(present, "tdc_sensor_enable")) config->tdc_sensor_enable = shared_tdc_enable;
+	if (!cfg_has_key(present, "tdc_lens_enable")) config->tdc_lens_enable = shared_tdc_enable;
+
+	if (agc_weighted_validate_params(&config->weighted)) {
+		if (mode == CFG_UPLOAD) return APP_CONFIG_INVALID_SETTING;
+		valid = 0;
+		printf("Invalid Adaptive Gain range, keeping previous limits\n");
+		config->weighted.adaptive_min_tenths = g_app_config.weighted.adaptive_min_tenths;
+		config->weighted.adaptive_max_tenths = g_app_config.weighted.adaptive_max_tenths;
+	}
+	if (agc_histogram_p1_p99_validate_params(&config->histogram_p1_p99)) {
+		if (mode == CFG_UPLOAD) return APP_CONFIG_INVALID_SETTING;
+		valid = 0;
+		printf("Invalid Histogram percentile combination, keeping previous Histogram parameters\n");
+		config->histogram_p1_p99 = g_app_config.histogram_p1_p99;
+	}
+	if (mode == CFG_STARTUP) cfg_profile_complete = valid && !memchr(present, 0, sizeof(present));
+	return 0;
+}
+
 static int app_config_load_impl(void)
 {
 	FILE *fp;
-	char line[512];
-	char *key, *value;
 	APP_CONFIG_VALUES loaded_config;
-	int shared_tdc_reference = TDC_DEFAULT_REFERENCE_TEMPERATURE_TENTHS;
-	int sensor_reference_loaded = 0;
-	int lens_reference_loaded = 0;
-	int shared_tdc_enable = 0;
-	int sensor_enable_loaded = 0;
-	int lens_enable_loaded = 0;
-	int spatial_nr_loaded = 0;
-
 	cfg_initialize_from_runtime();
-	cfg_reset_sensor_overrides(&g_app_config);
-	loaded_config = g_app_config;
-	cfg_profile_defaults(&loaded_config);
-
 	int copied = config_file_copy_if_missing(APP_CONFIG_LEGACY_PATH, APP_CONFIG_PATH);
 	if (copied < 0) {
 		printf("application CFG migration failed: %s -> %s\n",
@@ -134,6 +222,7 @@ static int app_config_load_impl(void)
 		/* A restart can still have the previous file's TDC switches in memory. */
 		g_app_config.tdc_sensor_enable = 0;
 		g_app_config.tdc_lens_enable = 0;
+		cfg_reset_sensor_overrides(&g_app_config);
 		cfg_profile_defaults(&g_app_config);
 		g_app_config.spatial_nr_strength = SPATIAL_NR_DEFAULT;
 		if (app_config_save() != 0) {
@@ -142,60 +231,8 @@ static int app_config_load_impl(void)
 		return cfg_apply_runtime(&g_app_config);
 	}
 
-	while (cfg_read_pair(fp, line, sizeof(line), &key, &value)) {
-		int store_ret;
-
-		if (!strcmp(key, legacy_spatial_nr_key)) {
-			if (spatial_nr_loaded) continue;
-			store_ret = cfg_store_pair(&loaded_config, "spatial_nr_strength", value);
-		} else if (!strcmp(key, "tdc_reference_temperature_c")) {
-			store_ret = cfg_parse_tdc_reference_temperature(value, &shared_tdc_reference);
-		} else if (!strcmp(key, "tdc_correction")) {
-			store_ret = cfg_parse_tdc_enable(value, &shared_tdc_enable);
-		} else {
-			store_ret = cfg_store_pair(&loaded_config, key, value);
-			if (store_ret == 0) {
-				if (!strcmp(key, "spatial_nr_strength"))
-					spatial_nr_loaded = 1;
-				if (!strcmp(key, "tdc_sensor_reference_temperature_c"))
-					sensor_reference_loaded = 1;
-				if (!strcmp(key, "tdc_lens_reference_temperature_c"))
-					lens_reference_loaded = 1;
-				if (!strcmp(key, "tdc_sensor_enable"))
-					sensor_enable_loaded = 1;
-				if (!strcmp(key, "tdc_lens_enable"))
-					lens_enable_loaded = 1;
-			}
-		}
-		if (store_ret < 0 && !strcmp(key, "fps")) {
-			loaded_config.fps = LIVEVIEW_MIN_UVC_FPS;
-			printf("invalid cfg fps=%s, using default %u FPS\n", value, loaded_config.fps);
-		} else if (store_ret < 0) {
-			printf("invalid cfg %s=%s\n", key, value);
-		}
-	}
-	fclose(fp);
-
-	/* Resolve legacy fallback after parsing so explicit values win in any order. */
-	if (!sensor_reference_loaded)
-		loaded_config.tdc_sensor_reference_temperature_tenths = shared_tdc_reference;
-	if (!lens_reference_loaded)
-		loaded_config.tdc_lens_reference_temperature_tenths = shared_tdc_reference;
-	if (!sensor_enable_loaded)
-		loaded_config.tdc_sensor_enable = shared_tdc_enable;
-	if (!lens_enable_loaded)
-		loaded_config.tdc_lens_enable = shared_tdc_enable;
-
-    if (agc_weighted_validate_params(&loaded_config.weighted)) {
-        printf("Invalid Adaptive Gain range, keeping previous limits\n");
-        loaded_config.weighted.adaptive_min_tenths = g_app_config.weighted.adaptive_min_tenths;
-        loaded_config.weighted.adaptive_max_tenths = g_app_config.weighted.adaptive_max_tenths;
-    }
-    if (agc_histogram_p1_p99_validate_params(&loaded_config.histogram_p1_p99) != 0) {
-        printf("Invalid Histogram percentile combination; keeping previous Histogram parameters\n");
-        loaded_config.histogram_p1_p99 = g_app_config.histogram_p1_p99;
-    }
-	loaded_config.initialized = 1;
+	int result = cfg_read_profile(fp, &loaded_config, CFG_STARTUP);
+	if (fclose(fp) || result) return -1;
 	g_app_config = loaded_config;
 
 	if (cfg_apply_runtime(&g_app_config) != 0) {
@@ -421,6 +458,7 @@ static int app_config_save_impl(void)
 	}
 #endif
 
+	cfg_profile_complete = 1;
 	printf("config saved: %s\n", APP_CONFIG_PATH);
 	return 0;
 
@@ -434,6 +472,16 @@ save_fail:
 		       APP_CONFIG_TEMP_PATH, strerror(errno));
 	}
 	return -1;
+}
+
+/* Caller holds cfg_lock. Only skip persistence, never a hardware retry,
+ * a runtime pattern clear or an explicit Save from the menu. */
+int cfg_save_if_changed(const APP_CONFIG_VALUES *previous)
+{
+	if (cfg_profile_complete && !g_app_config_uploaded && !memcmp(previous, &g_app_config, sizeof(*previous)) &&
+	    access(APP_CONFIG_PATH, F_OK) == 0)
+		return 0;
+	return app_config_save_impl();
 }
 
 int app_config_load(void) { int ret; cfg_lock(); ret=app_config_load_impl(); cfg_unlock(); return ret; }
@@ -471,10 +519,10 @@ const char *app_config_set_sensor(ATTO_SENSOR_FIELD field, uint16_t value, int p
 	if (result != 0) {
 		error = "WRITE_FAILED";
 	} else if (persist) {
-		int saved = g_app_config.sensor[field];
+		APP_CONFIG_VALUES saved = g_app_config;
 		g_app_config.sensor[field] = value;
-		if (app_config_save_impl() != 0) {
-			g_app_config.sensor[field] = saved;
+		if (cfg_save_if_changed(&saved) != 0) {
+			g_app_config = saved;
 			error = "CFG_SAVE_FAILED";
 		}
 	}
@@ -530,36 +578,10 @@ const char *app_config_path(void) { return APP_CONFIG_PATH; }
 static int cfg_validate_upload(const char *path)
 {
 	FILE *fp = cfg_open_read(path);
-	char line[512], *key, *value;
-	APP_CONFIG_VALUES candidate = g_app_config;
+	APP_CONFIG_VALUES candidate;
 	if (!fp) return -1;
-	cfg_reset_sensor_overrides(&candidate);
-
-	while (cfg_read_pair(fp, line, sizeof(line), &key, &value)) {
-		if (!strcmp(key, legacy_spatial_nr_key)) key = "spatial_nr_strength";
-		if (!strncmp(key, "sensor_", 7) && cfg_store_pair(&candidate, key, value) < 0) {
-			printf("reject uploaded CFG: invalid %s=%s\n", key, value);
-			fclose(fp);
-			return APP_CONFIG_INVALID_SENSOR;
-		}
-		if ((!strcmp(key, "runtime_bpr_enable") || !strcmp(key, "temporal_nr_strength") ||
-		     !strcmp(key, "spatial_nr_strength") || !strcmp(key, "output_route") ||
-		     !strcmp(key, "mipi_source") ||
-		     !strncmp(key, "agc_weighted_adaptive_gain_", sizeof("agc_weighted_adaptive_gain_") - 1)) &&
-		    cfg_store_pair(&candidate, key, value) < 0) {
-			fclose(fp);
-			return -1;
-		}
-		if (!strcmp(key, "fps") && cfg_parse_fps(value, &candidate.fps)) {
-			printf("reject uploaded CFG: invalid fps=%s (expected 30 or 60)\n", value);
-			fclose(fp);
-			return APP_CONFIG_INVALID_FPS;
-		}
-	}
-	int read_error = ferror(fp);
-	if (fclose(fp) || read_error || agc_weighted_validate_params(&candidate.weighted))
-		return -1;
-	return 0;
+	int result = cfg_read_profile(fp, &candidate, CFG_UPLOAD);
+	return fclose(fp) ? -1 : result;
 }
 
 int app_config_install_file(const char *temporary)

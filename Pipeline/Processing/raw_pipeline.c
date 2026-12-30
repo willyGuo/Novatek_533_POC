@@ -17,6 +17,7 @@
 #include "../Calibration/calibration_control.h"
 #include "../Calibration/ffc_sequence.h"
 #include "../Diagnostics/pipeline_profile.h"
+#include "../Export/raw_points.h"
 #include "../Export/recording.h"
 #include "../Export/snapshot.h"
 #include "../Input/video_capture.h"
@@ -162,6 +163,8 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 	unsigned correction_epoch;
 
 	static unsigned attempt; /* sole RAW producer */
+	/* A request arriving during processing waits for the next capture. */
+	const unsigned points_ticket = raw_points_ticket();
 	const int sample = attempt++ % 7U == 0;
 	UINT64 times[RAW_PROFILE_STAGES+1];
 	if (sample) times[0] = raw_profile_us();
@@ -197,8 +200,10 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 	/* Calibration and requested RAW copies need the next capture. Drop early
 	 * preview frames before correction, recording reservations or ISP submission. */
 	const int calibration = bpr_bypassed || manual_calibration || liveview_raw_copy_pending();
-	const int idle = output_idle && !calibration && !raw_ticket;
-	const int raw_only = output_idle && !calibration && raw_ticket;
+	const int skip_preview = output_idle && !calibration;
+	const int idle = skip_preview && !raw_ticket && !points_ticket;
+	/* An earlier MIPI tap still gets its frame, but a points query needs BPR. */
+	const int raw_only = skip_preview && !points_ticket;
 	if (idle || liveview_vcap_rate_skip(rate, &vcap_video_frame, calibration)) {
 		pthread_mutex_unlock(&g_manual_calibration_lock);
 		if (liveview_cap_release(p_stream0) != HD_OK) return 0;
@@ -206,7 +211,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 		rate->next_us = 0;
 		return liveview_idle_preview(p_stream0, rate);
 	}
-	if (!raw_only) rate->idle = 0;
+	if (!skip_preview) rate->idle = 0;
 
 	/* RAW and preview use the same Liveview capture cadence. */
 	const unsigned ticket = (manual_calibration || bpr_bypassed) ? 0 : raw_ticket;
@@ -325,6 +330,9 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
     /* Corrected RAW is also the input to AGC or the display scale pass. */
     p_stream0->corrected_q3 = !manual_calibration && nuc_enabled;
     snapshot_final_frame = current_frame;
+    if (points_ticket && !calibration)
+        raw_points_service(points_ticket, p_stream0, current_frame, bpr_active);
+    if (skip_preview) goto raw_delivered;
     AGC_MODE agc_mode = agc_mode_get();
     const int agc_enabled = agc_mode != AGC_MODE_OFF;
     /* Latch display settings once. Calibration and BPR bypass use neither
@@ -510,8 +518,7 @@ static int liveview_process_live_frame(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMI
 	return 1;
 
 raw_delivered:
-	/* RAW has copied its own pixels. No USB preview or export needs this
-	 * capture, so neither later corrections nor display processing are due. */
+	/* The RAW tap and/or point measurement are done. Do not start the ISP. */
 	pthread_mutex_unlock(&g_manual_calibration_lock);
 	if (liveview_cap_release(p_stream0) != HD_OK) return 0;
 	return liveview_idle_preview(p_stream0, rate);
@@ -584,6 +591,7 @@ void *raw_pipeline_thread(void *arg)
 			break;
 
 		__atomic_store_n(&g_shutter_calibrating, 1, __ATOMIC_RELEASE);
+		raw_points_cancel("CALIBRATION_BUSY");
 		if (!requested) printf("Automatic shutter calibration started\n");
 		result = operation == 2 ?
 			liveview_run_shading_calibration(p_stream0, &tdc_next_update_ms) :
@@ -607,6 +615,7 @@ void *raw_pipeline_thread(void *arg)
 		usleep(100);
 	}
 
+	raw_points_cancel("LIVEVIEW_REQUIRED");
 	raw_recording_stop("RAW pipeline stopped");
 	liveview_set_ffc_test_worker_active(0);
 	return 0;

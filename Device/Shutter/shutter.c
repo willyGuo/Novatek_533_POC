@@ -27,7 +27,7 @@ void gpio_shutter_set_failure_callback(
 	gpio_shutter_failure_callback = callback;
 }
 
-int gpio_shutter_init(void)
+static int gpio_shutter_init(void)
 {
 #if GPIO_SHUTTER_ENABLED
 	if (gpio_shutter_fd >= 0) {

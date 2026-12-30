@@ -168,6 +168,7 @@ static int liveview_run_shutter_calibration_cycle(VIDEO_LIVEVIEW *s,UINT64 *next
     ++calibrated;
     return fail_cycle ? -1 : 0;
 }
+static void raw_points_cancel(const char *reason) { assert(reason); }
 static int liveview_process_live_frame(VIDEO_LIVEVIEW *s,VCAP_RATE_LIMIT *rate,int record_frame)
 {
     assert(rate->period_us==33333 && !rate->next_us);

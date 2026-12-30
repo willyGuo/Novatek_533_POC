@@ -49,6 +49,12 @@ static UINT16 g_uvc_serial[] __attribute__((aligned(4))) = {
 	'0', '0', '0', '0', '1', '0', '0'
 };
 
+/* Invalidate frames being mirrored, encoded or copied. Zero means no host. */
+static void uvc_advance_session_locked(UVC_OUTPUT *output)
+{
+	if (++output->host_session == 0) ++output->host_session;
+}
+
 static UINT32 uvc_start_video_cb(UVAC_VID_DEV_CNT vid_dev_idx,
 	UVAC_STRM_INFO *stream_info)
 {
@@ -73,8 +79,7 @@ static UINT32 uvc_start_video_cb(UVAC_VID_DEV_CNT vid_dev_idx,
 		return 1U;
 	}
 
-	/* Zero is reserved for preview without a host, including counter wrap. */
-	if (++output->host_session == 0) ++output->host_session;
+	uvc_advance_session_locked(output);
 	__atomic_store_n(&output->host_streaming, 1, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&g_uvc_transfer_lock);
 	return E_OK;
@@ -86,7 +91,7 @@ static void uvc_stop_video_cb(UVAC_VID_DEV_CNT vid_dev_idx)
 	pthread_mutex_lock(&g_uvc_transfer_lock);
 	if (g_uvc_output != NULL) {
 		__atomic_store_n(&g_uvc_output->host_streaming, 0, __ATOMIC_RELEASE);
-		++g_uvc_output->host_session;
+		uvc_advance_session_locked(g_uvc_output);
 	}
 	pthread_cond_signal(&g_uvc_transfer_cond);
 	pthread_mutex_unlock(&g_uvc_transfer_lock);
@@ -239,11 +244,12 @@ void uvc_output_request_stop(UVC_OUTPUT *output)
 	pthread_mutex_unlock(&g_uvc_transfer_lock);
 }
 
-/* The RAW producer needs no USB lock or slot reservation. Backpressure
- * must not reset image history, and failures must reach the display worker. */
+/* A USB timeout suspends only host delivery. A full queue alone should
+ * not reset image history. Encoder failures still need to retire the YUV. */
 int uvc_output_is_idle(const UVC_OUTPUT *output)
 {
-	return !__atomic_load_n(&output->host_streaming, __ATOMIC_ACQUIRE) &&
+	return (!__atomic_load_n(&output->host_streaming, __ATOMIC_ACQUIRE) ||
+		__atomic_load_n(&output->usb_stalled, __ATOMIC_ACQUIRE)) &&
 		!__atomic_load_n(&output->exit_requested, __ATOMIC_RELAXED);
 }
 
@@ -254,7 +260,7 @@ HD_RESULT uvc_output_host_session(UVC_OUTPUT *output, UINT32 *session)
 	HD_RESULT ret = output->encoder_thread_started && !output->exit_requested ? HD_OK : HD_ERR_NG;
 	/* Avoid preparing a new UVC image while both transfer buffers are busy.
 	 * A JPEG already in flight still completes and rechecks capacity. */
-	*session = ret == HD_OK && output->host_streaming &&
+	*session = ret == HD_OK && output->host_streaming && !output->usb_stalled &&
 		output->transfer_count < UVC_TRANSFER_BUFFER_COUNT ? output->host_session : 0;
 	pthread_mutex_unlock(&g_uvc_transfer_lock);
 	return ret;
@@ -386,7 +392,7 @@ static UVC_TRANSFER_BUFFER *uvc_get_copy_slot(UVC_OUTPUT *output, UINT64 timesta
 {
 	UVC_TRANSFER_BUFFER *slot = NULL;
 	pthread_mutex_lock(&g_uvc_transfer_lock);
-	if (output->host_streaming && output->jpeg_host_session == output->host_session &&
+	if (output->host_streaming && !output->usb_stalled && output->jpeg_host_session == output->host_session &&
 	    uvc_jpeg_matches(output, timestamp) && output->transfer_count < UVC_TRANSFER_BUFFER_COUNT) {
 		unsigned int tail = (output->transfer_head + output->transfer_count) %
 			UVC_TRANSFER_BUFFER_COUNT;
@@ -402,6 +408,37 @@ static void uvc_pop_transfer_locked(UVC_OUTPUT *output)
 {
 	output->transfer_head = (output->transfer_head + 1U) % UVC_TRANSFER_BUFFER_COUNT;
 	--output->transfer_count;
+}
+
+/* Called with the transfer lock held. UVAC owns the head until E_OK or
+ * synchronous close. The NT533 U2 SDK also signals completion when clearing
+ * old transfers before the next host start. Never requeue a timed-out VA. */
+static int uvc_wait_for_usb_locked(UVC_OUTPUT *output)
+{
+	for (;;) {
+		pthread_mutex_unlock(&g_uvc_transfer_lock);
+		ER result = UVAC_WaitStrmDone(UVAC_STRM_VID);
+		pthread_mutex_lock(&g_uvc_transfer_lock);
+		if (result == E_OK) {
+			__atomic_store_n(&output->usb_stalled, 0, __ATOMIC_RELEASE);
+			return 1;
+		}
+		if (output->exit_requested) return 0;
+		if (!output->usb_stalled) {
+			/* Discard only the unsent tail. A concurrent JPEG can finish
+			 * normally but must not publish into the stalled queue. */
+			output->transfer_count = 1;
+			uvc_advance_session_locked(output);
+			__atomic_store_n(&output->usb_stalled, 1, __ATOMIC_RELEASE);
+			printf("UVC wait failed=%d; holding USB buffer, Liveview continues\n", result);
+		}
+		/* Some UVAC errors return immediately. Back off outside the lock. */
+		const struct timespec delay = {0, 10000000L};
+		pthread_mutex_unlock(&g_uvc_transfer_lock);
+		nanosleep(&delay, NULL);
+		pthread_mutex_lock(&g_uvc_transfer_lock);
+		if (output->exit_requested) return 0;
+	}
 }
 
 static void *uvc_usb_thread(void *arg)
@@ -427,15 +464,7 @@ static void *uvc_usb_thread(void *arg)
 		/* Serialize the nonblocking UVAC enqueue with host callbacks. The
 		 * potentially blocking USB completion wait must stay outside the lock. */
 		UVAC_SetEachStrmInfo(&stream_frame);
-		pthread_mutex_unlock(&g_uvc_transfer_lock);
-		ER wait_ret = UVAC_WaitStrmDone(UVAC_STRM_VID);
-		pthread_mutex_lock(&g_uvc_transfer_lock);
-		if (wait_ret != E_OK) {
-			uvc_request_stop_locked(output);
-			pthread_mutex_unlock(&g_uvc_transfer_lock);
-			printf("UVC wait failed=%d; retain transfer buffer until UVAC close\n", wait_ret);
-			return NULL;
-		}
+		if (!uvc_wait_for_usb_locked(output)) break;
 		output->uvac_frame_pending = 0;
 		uvc_pop_transfer_locked(output);
 	}
@@ -488,7 +517,7 @@ static void *uvc_encoder_thread(void *arg)
 			break;
 		}
 		pthread_mutex_lock(&g_uvc_transfer_lock);
-		if (!output->exit_requested && output->host_streaming &&
+		if (!output->exit_requested && output->host_streaming && !output->usb_stalled &&
 		    slot->host_session == output->host_session) {
 			++output->transfer_count;
 			pthread_cond_signal(&g_uvc_transfer_cond);
@@ -743,6 +772,7 @@ HD_RESULT uvc_output_stop(UVC_OUTPUT *output)
 		output->uvac_opened = 0;
 		output->uvac_frame_pending = 0;
 	}
+	__atomic_store_n(&output->usb_stalled, 0, __ATOMIC_RELEASE);
 	output->transfer_head = 0;
 	output->transfer_count = 0;
 	if (output->bitstream_held) {

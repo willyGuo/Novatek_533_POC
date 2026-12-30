@@ -100,6 +100,7 @@ static int vendor_isp_set_iq(int key, IQT_TONE_PARAM *tone)
 '''
 
 DISPLAY_PREFIX = r'''
+#include "Pipeline/Processing/test_pattern.h"
 static int g_liveview_mirror;
 static VIDEO_LIVEVIEW *display_stream;
 static unsigned display_pulls, display_releases, displayed, pseudo_calls;
@@ -114,15 +115,16 @@ static unsigned routes[3], dsi_submits, dsi_fail_pull, last_colored;
 static const HD_VIDEO_FRAME *dsi_frame;
 static unsigned pattern_mask, pattern_completed, raw_ticket;
 unsigned output_mipi_ticket(void) { return raw_ticket ? raw_ticket : MIPI_GENERATION; }
-static int pattern_held;
-static int display_test_pattern_acquire(HD_VIDEO_FRAME *frame) {
+static int pattern_held, pattern_pending;
+int display_test_pattern_acquire(HD_VIDEO_FRAME *frame) {
     assert(!pattern_held);
+    if (pattern_pending) return DISPLAY_PATTERN_PENDING;
     if (!(pattern_mask & (1U << (display_pulls - 1)))) return 0;
     *frame = (HD_VIDEO_FRAME){.blk=17,.phy_addr={0x5000,0x6000}};
     pattern_held = 1;
     return 7;
 }
-static void display_test_pattern_complete(void) {
+void display_test_pattern_complete(void) {
     assert(pattern_held);
     pattern_held = 0;
     ++pattern_completed;
@@ -210,7 +212,7 @@ static int PseudoColor_YUV420(const HD_VIDEO_FRAME *out) {
 }
 static void expect_jpeg_frame(int *output, const HD_VIDEO_FRAME *out) {
     assert(output==&display_stream->uvc_output && !jpeg_pending);
-    if (!raw_ticket && output_route_get()==LIVEVIEW_OUTPUT_BOTH) assert(out==dsi_frame);
+    if (!raw_ticket && !pattern_pending && output_route_get()==LIVEVIEW_OUTPUT_BOTH) assert(out==dsi_frame);
     assert(out->timestamp==(display_pulls == 1 ? 97000U : 101000U));
     assert(raw_input_pending_locked(display_stream)==(display_pulls == 1));
 }
@@ -603,6 +605,31 @@ int main(void) {
     display_pipeline_thread(&display);
     assert(!dsi_submits && !pattern_completed && displayed==camera_only+3 && !jpeg_pending);
     raw_ticket=0;
+    display=(VIDEO_LIVEVIEW){.proc_path=1};
+    reset_mirror_test();
+    routes[0]=routes[1]=routes[2]=LIVEVIEW_OUTPUT_BOTH;
+    pattern_pending=1;
+    assert(raw_input_begin(&display,&input)==HD_OK);
+    display_pipeline_thread(&display);
+    assert(!dsi_submits && !pattern_completed && displayed==camera_only+6 && !jpeg_pending);
+    /* During the same switch, stop processing as soon as there is no
+     * destination. The last UVC JPEG must still release its mirror slot. */
+    for (int dual=0; dual<2; ++dual) {
+        display=(VIDEO_LIVEVIEW){.proc_path=1};
+        reset_mirror_test();
+        g_liveview_mirror=1;
+        routes[0]=routes[1]=routes[2]=dual ? LIVEVIEW_OUTPUT_BOTH : LIVEVIEW_OUTPUT_DSI;
+        host_mask=dual ? 1U : 0U;
+        const unsigned colors=pseudo_calls, encoded=displayed, expected=dual ? 1U : 0U;
+        mirror_failure_pull=expected+1; /* Reaching mirror here would stop Liveview. */
+        before=fault_stops;
+        assert(raw_input_begin(&display,&input)==HD_OK);
+        display_pipeline_thread(&display);
+        assert(fault_stops==before && display_releases==3 && !dsi_submits);
+        assert(displayed==encoded+expected && pseudo_calls==colors+expected);
+        assert(jpeg_waits==expected && mirror_releases==expected && !mirror_held && !jpeg_pending);
+    }
+    pattern_pending=0;
     display=(VIDEO_LIVEVIEW){.proc_path=1};
     reset_mirror_test();
     routes[0]=routes[1]=routes[2]=LIVEVIEW_OUTPUT_BOTH;

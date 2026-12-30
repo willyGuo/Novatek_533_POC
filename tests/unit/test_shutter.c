@@ -39,7 +39,8 @@ int main(void)
 {
     assert(gpio_shutter_get_state() == GPIO_SHUTTER_UNKNOWN);
     gpio_shutter_set_failure_callback(failed);
-    assert(gpio_shutter_init() == 0 && gpio_shutter_init() == 0);
+    /* Repeated commands must reuse the initialized GPIO line. */
+    assert(gpio_shutter_open() == 0 && gpio_shutter_open() == 0);
     assert(opens == 1 && output == 1 && gpio_shutter_get_state() == GPIO_SHUTTER_OPEN);
 
     fail_close = 1;

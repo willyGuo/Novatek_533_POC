@@ -21,13 +21,14 @@ PREFIX = r'''
 static int host_mkdir(const char *path, int mode) { (void)mode; return _mkdir(path); }
 #define mkdir host_mkdir
 #endif
-static int fail_rename;
+static int fail_rename, rename_calls;
 static int host_apply_calls;
 static unsigned host_fps=30;
 static int host_tdc_sensor_reference_temperature_tenths;
 static int host_tdc_lens_reference_temperature_tenths;
 static int host_tdc_sensor_enable, host_tdc_lens_enable;
 static int host_rename(const char *a, const char *b) {
+    ++rename_calls;
     if (fail_rename) { fail_rename=0; errno=EIO; return -1; }
 #ifdef _WIN32
     return MoveFileExA(a, b, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
@@ -57,7 +58,7 @@ static int set_remote(const char *key,const char *value) {
 }
 int liveview_set_output_route(int next, int source, OUTPUT_ERROR *error) {
     if (reject_panel && next) {
-        *error=(OUTPUT_ERROR){"MIPI_PANEL_MISSING", -1, 0, 0};
+        *error=(OUTPUT_ERROR){"MIPI_FULL_RANGE_REQUIRED", -1, 0, 0};
         return -1;
     }
     ++route_changes;
@@ -83,7 +84,8 @@ int liveview_write_sensor(ATTO_SENSOR_FIELD field, uint16_t value) {
 int liveview_get_mirror(void) { return 1; }
 unsigned liveview_get_shutter_close_wait_ms(void) { return 200; }
 int pseudo_get_mode(void) { return 0; }
-int nuc_is_enabled(void) { return 1; }
+static int host_nuc_enabled=1, reject_correction, stopped;
+int nuc_is_enabled(void) { return host_nuc_enabled; }
 static int host_bpr_enabled = 1, host_runtime_bpr = 1;
 int bpr_runtime_is_enabled(void) { return host_runtime_bpr; }
 void bpr_set_runtime_enabled(int enabled) { host_runtime_bpr = enabled; }
@@ -100,7 +102,7 @@ void liveview_set_mirror(int enabled) { (void)enabled; }
 void liveview_set_startup_skip_frames(unsigned frames) { (void)frames; }
 void liveview_set_shutter_close_wait_ms(unsigned wait) { (void)wait; }
 int pseudo_set_mode(int mode) { (void)mode; return 0; }
-void nuc_set_enabled(int enabled) { (void)enabled; }
+void nuc_set_enabled(int enabled) { host_nuc_enabled=enabled; }
 int bpr_set_enabled(int enabled) { host_bpr_enabled = enabled; return 0; }
 void ffc_set_shutter_interval_sec(UINT32 interval) { (void)interval; }
 void ffc_set_enabled(int enabled) { (void)enabled; }
@@ -112,8 +114,16 @@ int liveview_set_ffc_enabled(int enabled) { ffc_requested=enabled; return enable
 int liveview_set_shutter_interval_sec(unsigned interval) { shutter_interval=interval; return 0; }
 int liveview_apply_shutter_close_wait_ms(unsigned wait) { shutter_wait=wait; return 0; }
 void ffc_set_shading_enabled(int enabled) { assert(enabled==0 || enabled==1); shading_requested=enabled; }
-int liveview_set_bpr_enabled(int enabled) { return bpr_set_enabled(enabled); }
-int liveview_set_nuc_enabled(int enabled) { (void)enabled; assert(0); return -1; }
+int liveview_set_bpr_enabled(int enabled) {
+    if (stopped) return 1;
+    return reject_correction ? -1 : bpr_set_enabled(enabled);
+}
+int liveview_set_nuc_enabled(int enabled) {
+    if (stopped) return 1;
+    if (reject_correction && enabled) return -1;
+    nuc_set_enabled(enabled);
+    return 0;
+}
 int pseudo_request_mode(int mode) { (void)mode; assert(0); return -1; }
 void tdc_set_parameters(int sensor_enabled, int lens_enabled, int sensor, int lens) {
     host_tdc_sensor_enable = sensor_enabled;
@@ -181,6 +191,22 @@ int main(void) {
     pattern=4;
     assert(!set_remote("output_route","2") && pattern==4);
     assert(!set_remote("mipi_source","0") && !pattern);
+    int before_repeat=rename_calls;
+    for (int i=0;i<3;i++) {
+        assert(!set_remote("output_route","2"));
+        assert(!set_remote("mipi_source","0"));
+    }
+    assert(rename_calls==before_repeat);
+    pattern=4;
+    assert(!set_remote("mipi_source","0") && !pattern && rename_calls==before_repeat);
+    route=0; /* Hardware fallback, CFG still requests dual. */
+    reject_panel=1;
+    assert(set_remote("output_route","2")<0 && !strcmp(last_error.code,"MIPI_FULL_RANGE_REQUIRED"));
+    reject_panel=0;
+    assert(!set_remote("output_route","2") && route==2 && rename_calls==before_repeat);
+    assert(!remove(APP_CONFIG_PATH));
+    assert(!set_remote("output_route","2") && rename_calls==before_repeat+1);
+    puts("PASS: identical writes preserve flash, clear patterns, retry output and restore missing CFG");
     pattern=7;
     fail_rename=1;
     int before_failed_save=route_changes;
@@ -188,7 +214,7 @@ int main(void) {
     assert(route_changes==before_failed_save+2 && route==2 && !routed_source);
     assert(!strcmp(last_error.code,"OUTPUT_CFG_SAVE_FAILED"));
     reject_panel=1;
-    assert(set_remote("mipi_source","5")<0 && !strcmp(last_error.code,"MIPI_PANEL_MISSING"));
+    assert(set_remote("mipi_source","5")<0 && !strcmp(last_error.code,"MIPI_FULL_RANGE_REQUIRED"));
     assert(!app_config_load() && g_app_config.output_route==2 && g_app_config.mipi_source==0);
     reject_panel=0;
     assert(pattern==7);
@@ -240,6 +266,29 @@ int main(void) {
     assert(bpr_runtime_is_enabled()); /* Legacy profile, after a previous off setting. */
     assert(bpr_is_enabled()==0);
     assert(!app_config_get_int("bpr_correction",&value) && value==0);
+    load_profile("bpr_correction=0\nnuc_correction=0\n");
+    reject_correction=1;
+    assert(set_remote("bpr_correction","1")<0 && !strcmp(last_error.code,"BPR_APPLY_FAILED"));
+    assert(set_remote("nuc_correction","1")<0 && !strcmp(last_error.code,"NUC_APPLY_FAILED"));
+    assert(!bpr_is_enabled() && !nuc_is_enabled() && !g_app_config.nuc_correction && !g_app_config.bpr_correction);
+    assert(!app_config_load() && !bpr_is_enabled() && !nuc_is_enabled());
+    reject_correction=0;
+    fail_rename=1;
+    assert(set_remote("bpr_correction","1")<0 && !strcmp(last_error.code,"CORRECTION_CFG_SAVE_FAILED"));
+    fail_rename=1;
+    assert(set_remote("nuc_correction","1")<0 && !strcmp(last_error.code,"CORRECTION_CFG_SAVE_FAILED"));
+    assert(!bpr_is_enabled() && !nuc_is_enabled());
+    assert(!app_config_load() && !bpr_is_enabled() && !nuc_is_enabled());
+    stopped=1;
+    assert(!set_remote("nuc_correction","1") && !nuc_is_enabled() && g_app_config.nuc_correction);
+    stopped=0;
+    /* Saved On, runtime Off. Reapply the saved preference without saving it again. */
+    before_repeat=rename_calls;
+    assert(!set_remote("nuc_correction","1") && nuc_is_enabled() && rename_calls==before_repeat);
+    fail_rename=1;
+    assert(set_remote("nuc_correction","0")<0 && nuc_is_enabled() && g_app_config.nuc_correction);
+    assert(!app_config_load() && nuc_is_enabled());
+    puts("PASS: NUC and BPR rejected writes, failed persistence and stopped Liveview");
     load_profile("bpr_correction=1\n");
     assert(bpr_is_enabled()==1);
     assert(!app_config_get_int("bpr_correction",&value) && value==1);
@@ -265,6 +314,10 @@ int main(void) {
     assert(app_config_load()==0 && app_config_startup_sensor(ATTO_GSK)==0x016D);
     assert(app_config_set_sensor(ATTO_GSK, 0x02AB, 1)==NULL && host_sensor[ATTO_GSK]==0x02AB);
     assert(app_config_load()==0 && app_config_startup_sensor(ATTO_GSK)==0x02AB && host_fps==60);
+    before_repeat=rename_calls;
+    host_sensor[ATTO_GSK]=0x0123;
+    assert(!app_config_set_sensor(ATTO_GSK, 0x02AB, 1) && host_sensor[ATTO_GSK]==0x02AB);
+    assert(rename_calls==before_repeat);
     host_sensor[ATTO_GSK]=0x0123;
     fail_rename=1;
     assert(!strcmp(app_config_set_sensor(ATTO_GSK, 0, 1), "CFG_SAVE_FAILED"));
@@ -304,8 +357,11 @@ int main(void) {
     for (unsigned i=ATTO_GFID;i<ATTO_SENSOR_COUNT;++i) {
         int saved=app_config_startup_sensor(i);
         uint16_t previous=host_sensor[i];
+        uint16_t changed=atto_sensor_specs[i].minimum;
+        if (saved==changed) ++changed;
         fail_rename=1;
-        assert(!strcmp(app_config_set_sensor(i,atto_sensor_specs[i].minimum,1),"CFG_SAVE_FAILED"));
+        const char *failure=app_config_set_sensor(i,changed,1);
+        assert(failure && !strcmp(failure,"CFG_SAVE_FAILED"));
         assert(host_sensor[i]==previous && app_config_startup_sensor(i)==saved);
         assert(app_config_load()==0 && app_config_startup_sensor(i)==saved);
     }
@@ -622,6 +678,43 @@ int main(void) {
     char staged[512];snprintf(staged,sizeof(staged),"%s/import.cfg",APP_CONFIG_DIR);
     int before_apply=host_apply_calls;
     assert(app_config_install_file(staged)==-1);
+    assert(!cfg_validate_upload(APP_CONFIG_PATH));
+    /* Strict upload and tolerant startup use the same legacy precedence. */
+    const char *mixed[]={
+        "spatial_nr_strength=1\nmesh_filter_strength=2\ntdc_correction=1\ntdc_sensor_enable=0\n"
+        "tdc_sensor_reference_temperature_c=20.5\ntdc_reference_temperature_c=25.5\n",
+        "mesh_filter_strength=2\nspatial_nr_strength=1\ntdc_sensor_enable=0\ntdc_correction=1\n"
+        "tdc_reference_temperature_c=25.5\ntdc_sensor_reference_temperature_c=20.5\n"};
+    for (unsigned i=0; i<2; ++i) {
+        FILE *file=fopen(staged,"wb"); assert(file);
+        assert(fputs(mixed[i],file)!=EOF && !fclose(file));
+        for (int mode=CFG_STARTUP;mode<=CFG_UPLOAD;++mode) {
+            APP_CONFIG_VALUES parsed;
+            file=cfg_open_read(staged); assert(file);
+            assert(!cfg_read_profile(file,&parsed,mode) && !fclose(file));
+            assert(parsed.spatial_nr_strength==1 && !parsed.tdc_sensor_enable && parsed.tdc_lens_enable);
+            assert(parsed.tdc_sensor_reference_temperature_tenths==205);
+            assert(parsed.tdc_lens_reference_temperature_tenths==255);
+        }
+    }
+    const char *bad_settings[]={"nuc_correction=2", "bpr_correction=-1", "ffc_correction=3",
+        "ffc_startup_enable=2", "liveview_mirror=2", "pseudo_color_mode=4", "shutter_close_wait_ms=0",
+        "tdc_correction=-1", "tdc_reference_temperature_c=nan", "tdc_sensor_enable=5",
+        "agc_histogram_p1_p99_enable=2", "agc_histogram_p1_p99_temporal_previous_percent=100",
+        "agc_histogram_p1_p99_percentile_low=90\nagc_histogram_p1_p99_percentile_high=10",
+        "agc_weighted_clip_limit=100.1", "startup_skip_frames=-1", "mipi_source=6",
+        "fps=60\nmissing_equals", "fps=30\n=1", "", "# blank", "unknown_setting=1"};
+    for (size_t i=0;i<sizeof(bad_settings)/sizeof(bad_settings[0]);++i) {
+        FILE *invalid=fopen(staged,"wb"); assert(invalid);
+        assert(fputs(bad_settings[i],invalid)!=EOF && !fclose(invalid));
+        assert(app_config_install_file(staged)==APP_CONFIG_INVALID_SETTING && !g_app_config_uploaded);
+    }
+    FILE *broken=fopen(staged,"wb"); assert(broken);
+    assert(fprintf(broken,"fps=60\nnuc_correction=1%c2\n",0)>0 && !fclose(broken));
+    assert(app_config_install_file(staged)<0 && !g_app_config_uploaded);
+    broken=fopen(staged,"wb"); assert(broken);
+    assert(fprintf(broken,"fps=60\nnuc_correction=1%0600d\n",0)>0 && !fclose(broken));
+    assert(app_config_install_file(staged)<0 && !g_app_config_uploaded);
     const char *bad_sensor[]={"sensor_cint=0x06", "sensor_tint=0x5d7\nfps=30", "sensor_gfid=AE"};
     for (unsigned i=0;i<3;++i) {
         FILE *invalid=fopen(staged,"wb");assert(invalid);
@@ -674,6 +767,7 @@ int main(void) {
     assert(backup_size==old_size && !memcmp(current_file,old_file,old_size));
     assert(app_config_save()<0 && set_remote("fps","30")<0 && g_app_config.fps==30);
     assert(set_remote("mipi_source","5")<0 && !strcmp(last_error.code,"OUTPUT_CFG_RESTART_REQUIRED"));
+    assert(set_remote("nuc_correction","0")<0 && !strcmp(last_error.code,"CFG_RESTART_REQUIRED"));
     assert(set_remote("runtime_skip_frames","1")<0);
     original=fopen(APP_CONFIG_PATH,"rb");assert(original);
     size_t new_size=fread(current_file,1,sizeof(current_file),original);fclose(original);
@@ -701,6 +795,15 @@ int main(void) {
     host_fps=0;
     load_profile("fps=45\n");
     assert(g_app_config.fps==30 && host_fps==30);
+    /* Startup defaults must not be mistaken for values already saved to disk. */
+    int repairs=rename_calls;
+    assert(!set_remote("fps","30") && rename_calls==repairs+1);
+    assert(!app_config_load() && !set_remote("fps","30") && rename_calls==repairs+1);
+    load_profile("fps=30\n");
+    assert(!set_remote("output_route","0") && rename_calls==repairs+2);
+    assert(!set_remote("output_route","0") && rename_calls==repairs+2);
+    assert(!app_config_save() && rename_calls==repairs+3);
+    puts("PASS: repeated writes skip complete CFG files but repair startup defaults and honor explicit Save");
     assert(set_remote("agc_weighted_enable","1") == 0);
     assert(agc_mode_take_request() == AGC_MODE_WEIGHTED);
     fail_rename = 1;

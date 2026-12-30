@@ -96,6 +96,7 @@ SRC += \
 	Pipeline/Calibration/calibration_control.c \
 	Pipeline/Calibration/ffc_sequence.c \
 	Pipeline/Diagnostics/pipeline_profile.c \
+	Pipeline/Export/raw_points.c \
 	Pipeline/Export/raw_transfer.c \
 	Pipeline/Export/recording.c \
 	Pipeline/Export/snapshot.c \

@@ -10,16 +10,6 @@
 */
 #include "dispdev_ifdsi.h"
 
-#ifdef __KERNEL__
-#include <linux/moduleparam.h>
-/* Both profiles convert YCbCr to RGB. RAW disables clamping and display gamma. */
-static bool raw_mode;
-module_param(raw_mode, bool, 0644);
-MODULE_PARM_DESC(raw_mode, "1280x480: 0 video/pattern, 1 RAW16 grayscale RGB (set with LCD0 closed)");
-/* Both panel query and DSI open use this exact profile object. */
-T_LCD_PARAM nt35510_raw_panel;
-#endif
-
 #define PANEL_WIDTH     1280
 #define PANEL_HEIGHT    480
 #define H_BLANKING      0x102
@@ -78,7 +68,7 @@ const T_LCD_PARAM t_mode_dsi[] = {
 			0x40,                           //!< cmults;
 			FALSE,                          //!< cex;
 			FALSE,                          //!< **DONT-CARE**
-			TRUE,                           //!< **DONT-CARE**
+			IDE_YCCCLAMP_NOCLAMP,           //!< preserve black and full-scale samples
 			TRUE,                           //!< tv_powerdown;
 			{0x00, 0x00},                   //!< **DONT-CARE**
 
@@ -104,12 +94,6 @@ T_LCD_ROT *dispdev_get_lcd_rotate_dsi_cmd(UINT32 *mode_number)
 
 T_LCD_PARAM *dispdev_get_config_mode_dsi(UINT32 *mode_number)
 {
-#ifdef __KERNEL__
-	if (READ_ONCE(raw_mode)) {
-		*mode_number = 1;
-		return &nt35510_raw_panel;
-	}
-#endif
 	*mode_number = sizeof(t_mode_dsi) / sizeof(T_LCD_PARAM);
 	return (T_LCD_PARAM *)t_mode_dsi;
 }
@@ -120,33 +104,45 @@ T_PANEL_CMD *dispdev_get_standby_cmd_dsi(UINT32 *cmd_number)
 	return NULL;
 }
 
-void dispdev_set_dsi_config(DSI_CONFIG *p_dsi_config)
+/* The SDK's void panel callback cannot report a failed PHY setting.
+ * The paired NT35510 driver uses this checked entry point instead. */
+ER nt35510_configure_dsi(void);
+ER nt35510_configure_dsi(void)
 {
-	dsi_set_config(DSI_CONFIG_ID_FREQ, DSI_TARGET_CLK * 1000000);
-	dsi_set_config(DSI_CONFIG_ID_TLPX, 3);
-	dsi_set_config(DSI_CONFIG_ID_BTA_TA_GO, 21);
-	dsi_set_config(DSI_CONFIG_ID_BTA_TA_SURE, 0);
-	dsi_set_config(DSI_CONFIG_ID_BTA_TA_GET, 20);
-
-	dsi_set_config(DSI_CONFIG_ID_THS_PREPARE, 4);
-	dsi_set_config(DSI_CONFIG_ID_THS_ZERO, 6);
-	dsi_set_config(DSI_CONFIG_ID_THS_TRAIL, 7);
-	dsi_set_config(DSI_CONFIG_ID_THS_EXIT, 6);
-
-	dsi_set_config(DSI_CONFIG_ID_TCLK_PREPARE, 3);
-	dsi_set_config(DSI_CONFIG_ID_TCLK_ZERO, 16);
-	dsi_set_config(DSI_CONFIG_ID_TCLK_POST, 16);
-	dsi_set_config(DSI_CONFIG_ID_TCLK_PRE, 2);
-	dsi_set_config(DSI_CONFIG_ID_TCLK_TRAIL, 3);
-
-	dsi_set_config(DSI_CONFIG_ID_DATALANE_NO, DSI_DATA_LANE_3);
-	dsi_set_config(DSI_CONFIG_ID_TE_BTA_INTERVAL, 0x1F);
-	dsi_set_config(DSI_CONFIG_ID_CLK_PHASE_OFS, 0x3); //mask check
-
-	dsi_set_config(DSI_CONFIG_ID_CLK_LP_CTRL, 0x0);//0x0 check
-	dsi_set_config(DSI_CONFIG_ID_SYNC_DLY_CNT, 0xF);
-
-	dsi_set_config(DSI_CONFIG_ID_EOT_PKT_EN, FALSE);
+	static const struct {
+		DSI_CONFIG_ID id;
+		UINT32 value;
+	} settings[] = {
+		{DSI_CONFIG_ID_FREQ, DSI_TARGET_CLK * 1000000},
+		{DSI_CONFIG_ID_TLPX, 3},
+		{DSI_CONFIG_ID_BTA_TA_GO, 21},
+		{DSI_CONFIG_ID_BTA_TA_SURE, 0},
+		{DSI_CONFIG_ID_BTA_TA_GET, 20},
+		{DSI_CONFIG_ID_THS_PREPARE, 4},
+		{DSI_CONFIG_ID_THS_ZERO, 6},
+		{DSI_CONFIG_ID_THS_TRAIL, 7},
+		{DSI_CONFIG_ID_THS_EXIT, 6},
+		{DSI_CONFIG_ID_TCLK_PREPARE, 3},
+		{DSI_CONFIG_ID_TCLK_ZERO, 16},
+		{DSI_CONFIG_ID_TCLK_POST, 16},
+		{DSI_CONFIG_ID_TCLK_PRE, 2},
+		{DSI_CONFIG_ID_TCLK_TRAIL, 3},
+		{DSI_CONFIG_ID_DATALANE_NO, DSI_DATA_LANE_3},
+		{DSI_CONFIG_ID_TE_BTA_INTERVAL, 0x1F},
+		{DSI_CONFIG_ID_CLK_PHASE_OFS, 0x3},
+		{DSI_CONFIG_ID_CLK_LP_CTRL, 0x0},
+		{DSI_CONFIG_ID_SYNC_DLY_CNT, 0xF},
+		{DSI_CONFIG_ID_EOT_PKT_EN, FALSE}
+	};
+	UINT32 i;
+	for (i = 0; i < sizeof(settings) / sizeof(settings[0]); ++i) {
+		ER ret = dsi_set_config(settings[i].id, settings[i].value);
+		if (ret != E_OK) {
+			DBG_ERR("NT35510 DSI config id=%d failed=%d\r\n", (int)settings[i].id, (int)ret);
+			return ret;
+		}
+	}
+	return E_OK;
 }
 
 #if defined __FREERTOS
@@ -202,11 +198,6 @@ static int __init panel_init(void)
 	PDISP_OBJ p_disp_obj;
 	p_disp_obj = disp_get_display_object(DISP_1);
     p_disp_obj->open();
-
-	/* Both profiles use the same 1280x480 timing with dithering and HLPF
-	 * disabled. Preserve the full byte range for RAW. */
-	nt35510_raw_panel = t_mode_dsi[0];
-	nt35510_raw_panel.ide.clamp = IDE_YCCCLAMP_NOCLAMP;
 
 	panel = of_find_node_by_name(NULL, "logo");
 	if (panel) {

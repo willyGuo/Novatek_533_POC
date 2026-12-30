@@ -2,13 +2,18 @@
 #include "DSI/dsi_output.h"
 #include "DSI/mipi_raw.h"
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <time.h>
 
-enum { DSI_FAILURE_LIMIT = 30 };
+enum { DSI_FAILURE_LIMIT = 30, DSI_STALL_MS = 2000, DSI_MAX_GAP_MS = 1000 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t recovery_done = PTHREAD_COND_INITIALIZER;
 static struct {
-    unsigned submitted, dropped, consecutive_errors, generation;
+    unsigned submitted, dropped, overruns, restarts, consecutive_errors, generation;
+    unsigned recovery_ticket;
+    uint64_t full_since_ms, last_full_ms;
     HD_RESULT error;
 } output;
 static int active_route;
@@ -48,7 +53,7 @@ OUTPUT_ROUTE_STATUS output_route_status(void)
 {
     pthread_mutex_lock(&lock);
     OUTPUT_ROUTE_STATUS status = {
-        output_route_get(), output.submitted, output.dropped, output.error,
+        output_route_get(), output.submitted, output.dropped, output.overruns, output.restarts, output.error,
         output_mipi_ticket() & MIPI_SOURCE_MASK, mipi_raw_skipped()
     };
     pthread_mutex_unlock(&lock);
@@ -59,6 +64,7 @@ OUTPUT_ROUTE_STATUS output_route_status(void)
  * lock, so it can always finish while a control request waits for it. */
 static HD_RESULT close_locked(void)
 {
+    output.last_full_ms = 0;
     HD_RESULT ret = dsi_output_stop();
     if (dsi_output_started()) return ret;
     publish(LIVEVIEW_OUTPUT_UVC, 0);
@@ -66,15 +72,88 @@ static HD_RESULT close_locked(void)
     return ret == HD_OK ? worker : ret;
 }
 
-static HD_RESULT open_locked(int route, unsigned source, OUTPUT_ERROR *error)
+/* Recovery runs outside both producers. A newer selection, Stop or a
+ * successful frame cancels the request before the worker takes the lock. */
+static void *recover_output(void *unused)
 {
-    HD_RESULT ret = dsi_output_start(source != 0, error);
-    if (ret == HD_OK && source) {
-        ret = mipi_raw_start();
-        if (ret != HD_OK) *error = (OUTPUT_ERROR){"MIPI_WORKER_FAILED", ret, 0, 0};
+    (void)unused;
+    pthread_detach(pthread_self());
+    pthread_mutex_lock(&lock);
+    unsigned ticket = output.recovery_ticket;
+    if (ticket == output_mipi_ticket() && output.last_full_ms &&
+        output.last_full_ms - output.full_since_ms >= DSI_STALL_MS) {
+        unsigned source = ticket & MIPI_SOURCE_MASK;
+        OUTPUT_ERROR error = {0};
+        output.last_full_ms = 0;
+        HD_RESULT ret = dsi_output_stop();
+        if (ret == HD_OK) ret = dsi_output_start(source != 0, &error);
+        if (ret == HD_OK) {
+            ++output.restarts;
+            publish(output_route_get(), source);
+            printf("DSI restarted after sustained queue overrun (%u)\n", output.restarts);
+        } else {
+            output.error = ret;
+            publish(LIVEVIEW_OUTPUT_UVC, 0);
+            /* Retire the packer even if the driver cannot stop scanout.
+             * Keep failed HDAL releases for the next Stop or Write. */
+            HD_RESULT cleanup = dsi_output_stop();
+            HD_RESULT packer = mipi_raw_stop();
+            printf("DSI recovery failed: %s (%d), UVC fallback, cleanup=%d packer=%d\n",
+                   error.code ? error.code : "DSI_STOP_FAILED", ret, cleanup, packer);
+        }
     }
-    if (ret == HD_OK) publish(route, source);
-    return ret;
+    output.recovery_ticket = 0;
+    pthread_cond_broadcast(&recovery_done);
+    pthread_mutex_unlock(&lock);
+    return NULL;
+}
+
+static void queue_full_locked(unsigned ticket)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return;
+    uint64_t ms = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    /* A long pause in capture is not evidence that LCD0 is stuck. */
+    if (!output.last_full_ms || ms - output.last_full_ms > DSI_MAX_GAP_MS)
+        output.full_since_ms = ms;
+    output.last_full_ms = ms;
+    if (output.recovery_ticket || ms - output.full_since_ms < DSI_STALL_MS) return;
+    pthread_t worker;
+    output.recovery_ticket = ticket;
+    if (pthread_create(&worker, NULL, recover_output, NULL)) {
+        output.recovery_ticket = 0;
+        output.last_full_ms = 0;
+        printf("Cannot start DSI recovery worker\n");
+    }
+}
+
+/* All inputs have identical wire timing and VideoOut geometry. Prepare the
+ * new producer before publishing its ticket. Old work can never be submitted
+ * after publication, even if a RAW job was still being packed. */
+static HD_RESULT select_locked(int route, unsigned source, int opening, OUTPUT_ERROR *error)
+{
+    HD_RESULT ret;
+    if (source) {
+        ret = mipi_raw_start();
+        if (ret != HD_OK) {
+            *error = (OUTPUT_ERROR){"MIPI_WORKER_FAILED", ret, 0, 0};
+            return ret;
+        }
+    }
+    ret = opening ? dsi_output_start(source != 0, error) : dsi_output_set_raw(source != 0, error);
+    if (ret != HD_OK) {
+        /* A failed open is cleaned up by close_locked() in the caller. */
+        if (!opening && source) (void)mipi_raw_stop();
+        return ret;
+    }
+    publish(route, source);
+    if (!opening && !source) {
+        /* The worker has stopped even if its final VB release failed. The
+         * retained reference is retried by the next RAW acquire or Stop. */
+        HD_RESULT cleanup = mipi_raw_stop();
+        if (cleanup != HD_OK) printf("MIPI RAW release deferred=%d\n", cleanup);
+    }
+    return HD_OK;
 }
 
 HD_RESULT output_route_set(int route, int requested_source, OUTPUT_ERROR *error)
@@ -95,26 +174,32 @@ HD_RESULT output_route_set(int route, int requested_source, OUTPUT_ERROR *error)
     }
     HD_RESULT ret = HD_OK;
     const int switching_dsi = route != LIVEVIEW_OUTPUT_UVC && previous != LIVEVIEW_OUTPUT_UVC;
-    if (switching_dsi && (source != 0) == (previous_source != 0)) {
-        /* USB toggles and changes within one panel profile keep LCD0 open. */
-        publish(route, source);
-    } else if (switching_dsi && dsi_output_check_panel(error) != HD_OK) {
-        /* Keep scanning out the current profile if the switch cannot start. */
-        ret = error->result;
+    if (switching_dsi) {
+        if ((source != 0) == (previous_source != 0))
+            publish(route, source);
+        else
+            ret = select_locked(route, source, 0, error);
     } else {
         ret = close_locked();
-        if (ret != HD_OK) *error = (OUTPUT_ERROR){"DSI_STOP_FAILED", ret, 0, 0};
+        if (ret != HD_OK) {
+            *error = (OUTPUT_ERROR){"DSI_STOP_FAILED", ret, 0, 0};
+            /* Scanout stopped, but a later release failed. Retry the retained
+             * resources before reopening the previous, still-saved route. */
+            if (previous != LIVEVIEW_OUTPUT_UVC && !dsi_output_started()) {
+                OUTPUT_ERROR restore = {0};
+                HD_RESULT retry = close_locked();
+                if (retry == HD_OK) retry = select_locked(previous, previous_source, 1, &restore);
+                if (retry != HD_OK) {
+                    *error = (OUTPUT_ERROR){"DSI_STOP_RESTORE_FAILED", retry, restore.width, restore.height};
+                    ret = retry;
+                    (void)close_locked();
+                }
+            }
+        }
         if (ret == HD_OK && route != LIVEVIEW_OUTPUT_UVC) {
-            ret = open_locked(route, source, error);
+            ret = select_locked(route, source, 1, error);
             if (ret != HD_OK) {
                 HD_RESULT cleanup = close_locked();
-                if (cleanup == HD_OK && previous != LIVEVIEW_OUTPUT_UVC) {
-                    OUTPUT_ERROR restore = {0};
-                    if (open_locked(previous, previous_source, &restore) != HD_OK) {
-                        printf("DSI restore failed: %s (%d)\n", restore.code, restore.result);
-                        cleanup = close_locked();
-                    }
-                }
                 if (cleanup != HD_OK) printf("DSI cleanup failed=%d\n", cleanup);
             }
         }
@@ -135,7 +220,9 @@ static int deliver(const HD_VIDEO_FRAME *frame, unsigned ticket, unsigned patter
         pthread_mutex_unlock(&lock);
         return 0;
     }
-    HD_RESULT ret = result == HD_OK ? dsi_output_push(frame, pattern) : result;
+    int queue_full = 0;
+    HD_RESULT ret = result == HD_OK ? dsi_output_push(frame, pattern, &queue_full) : result;
+    if (!queue_full) output.last_full_ms = 0;
     if (ret == HD_OK) {
         ++output.submitted;
         output.consecutive_errors = 0;
@@ -143,7 +230,13 @@ static int deliver(const HD_VIDEO_FRAME *frame, unsigned ticket, unsigned patter
     } else {
         ++output.dropped;
         output.error = ret;
-        if (++output.consecutive_errors >= DSI_FAILURE_LIMIT) {
+        if (queue_full) {
+            /* A nonblocking push found a full queue. Keep the last scanout
+             * and offer the next frame without blocking the UVC producer. */
+            ++output.overruns;
+            output.consecutive_errors = 0;
+            queue_full_locked(ticket);
+        } else if (++output.consecutive_errors >= DSI_FAILURE_LIMIT) {
             /* The packer can report its own failure. Signal it without
              * waiting here. It retires its last VB reference before exit. */
             publish(LIVEVIEW_OUTPUT_UVC, 0);
@@ -174,9 +267,11 @@ void output_route_raw_failed(unsigned ticket, HD_RESULT error)
 HD_RESULT output_route_stop(void)
 {
     pthread_mutex_lock(&lock);
+    output.last_full_ms = 0;
+    while (output.recovery_ticket) pthread_cond_wait(&recovery_done, &lock);
     HD_RESULT ret = close_locked();
     if (ret == HD_OK) {
-        output.submitted = output.dropped = output.consecutive_errors = 0;
+        output.submitted = output.dropped = output.overruns = output.restarts = output.consecutive_errors = 0;
         output.error = HD_OK;
         mipi_raw_reset_stats();
     }

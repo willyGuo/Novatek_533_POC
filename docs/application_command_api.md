@@ -15,6 +15,8 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 
 下表 36 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 36 項及 Gamma、快門兩個即時開關，共 38 項。Gamma 項目另以 `curve` 回報 ISP 曲線。
 
+CFG 已完整保存時，重複 SET 相同值會略過檔案重寫，仍會按原規則套用設定。例如 MIPI 啟動失敗而暫時使用 UVC 時，再送一次 `SET liveview output_route 2` 可重試雙輸出。若開機時 CFG 缺欄位或有無效值，下一次成功寫入會補存完整設定。上傳新 CFG 後仍須重啟 Liveview 才能個別寫入。
+
 | Module | Parameter | CFG key | apply |
 |---|---|---|---|
 | `liveview` | `fps` | `fps` | `restart` |
@@ -56,7 +58,13 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 
 `LIST bpr settings` 中的 `bpr_correction` 描述含 `"scope":"static"` 時，`bpr enable` 控制 Static BPR，`bpr runtime_enable` 控制 Runtime BPR 偵測與補點。兩者獨立。只補動態點時使用 `SET bpr enable 0` 與 `SET bpr runtime_enable 1`。若尚無動態表，需等一次成功的 FFC 或 Shading。單獨切換 `ffc enable` 不清除動態表。
 
-`SET liveview output_route 2` 啟用雙輸出，`1` 僅送 MIPI DSI，`0` 僅送 UVC。三種模式保留 CDC。`GET liveview output_route` 讀取 CFG 保存值。`GET liveview status` 的 `output_route_active` 回報目前路徑，請搭配 `liveview` 判斷是否運行。面板啟動失敗或準備、提交影格連續失敗 30 次時，運行路徑可能與保存值不同。`dsi_submitted` 是 HDAL 接受的影格數，`dsi_dropped` 計入影像展開、RAW 準備及送幀失敗，`dsi_error` 是最近的 DSI 操作結果。正常節流和佇列忙碌不會觸發退回 UVC。
+Liveview 執行時，`SET nuc enable` 和 `SET bpr enable` 會先套用再存檔。`NUC_APPLY_FAILED` 請檢查 NUC 表，`BPR_APPLY_FAILED` 請檢查 RAW 擷取狀態。兩種拒絕都保留原 CFG。存檔失敗回覆 `CORRECTION_CFG_SAVE_FAILED`，若連原狀態也無法恢復則回覆 `CORRECTION_RESTORE_FAILED`。Liveview 停止時先存檔，下一次啟動才套用。剛上傳 CFG 時，請先重啟 Liveview 以解除 `CFG_RESTART_REQUIRED`。
+
+上傳 `app_cfg` 時，韌體檢查格式、已知欄位、Histogram 百分位及 Adaptive Gain 上下限。檔案須包含至少一個可識別的設定，可保留舊版額外欄位。驗證失敗保留原檔，回覆 `CFG_INVALID_SETTING`、`CFG_INVALID_FPS` 或 `CFG_INVALID_SENSOR`。
+
+`SET liveview output_route 2` 啟用雙輸出，`1` 僅送 MIPI DSI，`0` 僅送 UVC。三種模式保留 CDC。`GET liveview output_route` 讀取 CFG 保存值。`GET liveview status` 的 `output_route_active` 回報目前路徑，請搭配 `liveview` 判斷是否運行。切換影像來源時維持 LCD0 開啟。USB 逾時只暫停 UVC 送幀。
+
+`dsi_submitted` 是 HDAL 接受的影格數，`dsi_dropped` 計入影像展開、RAW 準備及送幀失敗。`dsi_overruns` 是送幀時佇列已滿（`-55`）的次數，已計入 `dsi_dropped`。`dsi_error` 是最近一次 DSI 操作結果，成功送幀後會清為 0。佇列連續滿 2 秒會觸發背景復原，`dsi_restarts` 記錄成功重啟 LCD0 的次數。啟動或復原失敗，或其他準備、提交錯誤連續發生 30 次時，系統退回 UVC，運行路徑可能與保存值不同。
 
 `GET liveview temporal_nr_strength` 讀取 Temporal_NR（時間降噪）的設定。`SET liveview temporal_nr_strength 2` 設為 Medium，寫入 CFG 後於下一個處理幀套用。只接受整數 0 Off、1 Low、2 Medium、3 High。切換檔位時重新建立歷史。預設 High，關閉此項不會修改 ISP 3DNR。
 
@@ -142,6 +150,28 @@ ADC 和 Lens 讀取失敗或得到非有限值時，回覆 `ok:false`，錯誤�
 
 ATTO640 驅動固定接收 648 欄，每行最後 8 欄包含 VTEMP_D 資料。Liveview 停止、使用舊版 640 欄驅動或有效幀少於 4 幀時回覆 `VTEMP_UNAVAILABLE`。不以 ADC 代替 VTEMP_D，也不改變 TDC 的溫度來源。Toolkit 只更新本次讀取的通道，以 °C 顯示到小數四位。
 
+## 校正後 RAW 的 Min、Max、Center
+
+`HELLO` 回報 `"raw_points":true` 時，可用 `GET raw points` 讀取一次，或用 `LIST raw commands` 確認指令。板端 Liveview 必須啟動，電腦端可以不開 UVC 預覽。
+
+收到查詢後，韌體從下一張有效 RAW 取得三點。取樣位置在 FFC、BPR 處理之後，降噪與 AGC 之前。各項校正沿用現有開關，不會觸發 FFC。每次查詢只掃描一次 640×480 有效區，不傳整張影像。沒有查詢時不做三點統計。
+
+下例為 `@42 GET raw points` 的回覆內容。
+
+```json
+{
+  "ok": true,
+  "counts_per_dn": 8,
+  "min":    {"x": 75,  "y": 311, "value": 17202},
+  "max":    {"x": 448, "y": 120, "value": 22884},
+  "center": {"x": 320, "y": 240, "value": 19283}
+}
+```
+
+- 座標以未鏡像的 RAW 左上角 `(0, 0)` 為原點。每列從左至右，由上至下掃描，極值重複時保留第一點。全圖同值時 Min、Max 均為 `(0, 0)`，Center 固定在 `(320, 240)`。
+- `DN = value / counts_per_dn`。實際套用 NUC 並輸出 Q3 時倍率為 8，未套用時為 1。上例中心點為 `19283 / 8 = 2410.375 DN`。
+- Liveview 停止、校正中或快門未開啟時，會回覆 `LIVEVIEW_REQUIRED`、`CALIBRATION_BUSY` 或 `SHUTTER_NOT_OPEN`。三點查詢忙碌、讀取失敗或等候超過 250 ms 時，會回覆 `RAW_POINTS_BUSY`、`RAW_POINTS_READ_FAILED` 或 `RAW_POINTS_TIMEOUT`。失敗時不沿用前次讀值。
+
 ## ATTO640 感測器暫存器
 
 `LIST sensor commands` 列出各欄位的 GET、SET 與目前模式的寫入範圍。以下指令分別示範讀取與寫入。每次 SET 都會改變硬體並儲存 CFG。
@@ -185,25 +215,26 @@ SET sensor cint 0x0005
 | 指令 | 內容 |
 |---|---|
 | `GET system status` | 整體狀態與 firmware，包含目前 AGC 模式 |
-| `GET liveview status` | liveview、fps、liveview_mirror、pseudo_color_mode、output_route_active、dsi_submitted、dsi_dropped、dsi_error、test_pattern、mipi_source_active、mipi_raw_skipped、mipi_raw_mode |
+| `GET liveview status` | liveview、fps、liveview_mirror、pseudo_color_mode、output_route_active、dsi_submitted、dsi_dropped、dsi_overruns、dsi_restarts、dsi_error、test_pattern、mipi_source_active、mipi_raw_skipped |
 | `GET liveview tone_curve` | ISP API 讀回 Tone Curve 開關、模式、Y/V 混合及手動節點 |
 | `GET nuc status` | nuc_active、nuc_table_loaded、nuc_phase |
 | `GET tdc status` | tdc_active、sensor_active、lens_active、sensor_table_loaded、lens_table_loaded、interval_sec、sensor_reference_temperature_c、lens_reference_temperature_c、reference_update_pending |
 | `GET tdc diagnostic` | 10 點虛擬 TDC CPU 與 GFX 比對診斷 |
 | `GET ffc status` | ffc、ffc_ready、shutter_calibrating |
 | `GET raw status` | capture_busy、recording、saved、skipped、target、reason |
+| `GET raw points` | 同一張校正後 RAW 的 min、max、center 座標與數值，以及 counts_per_dn |
 
 ### MIPI RAW
 
 `SET liveview output_route 2` 啟用雙輸出。用 `SET liveview mipi_source 3` 讓 MIPI 傳送 NUC RAW，同時保留 UVC 正常預覽。來源依序為 0 Normal Video、1 Sensor、2 TDC、3 NUC、4 FFC、5 BPR。`fps` 統一設定 UVC 與 MIPI 的目標幀率，重啟 Liveview 後套用。
 
-`GET liveview mipi_source` 讀取保存值。用 `GET liveview status` 的 `output_route_active`、`mipi_source_active` 和 `mipi_raw_skipped` 核對實際輸出、取樣位置與略過張數。`mipi_raw_mode` 是驅動參數讀值，0 為一般影像、1 為 RAW、−1 表示找不到參數、−2 表示無法讀取有效值。僅啟用 UVC 時可預先保存來源。切換失敗時，請以當次 SET 回覆的 `error` 為準。所有 MIPI 來源共用 1280×480，均啟用 YCbCr → RGB。RAW 以相鄰兩個灰階 RGB888 像素依序傳送低、高位元組（little-endian），影格內不含位元組順序標記、來源或時間戳。詳見 [MIPI RAW](mipi_raw.md)。
+`GET liveview mipi_source` 讀取保存值。用 `GET liveview status` 確認實際輸出。當 `output_route_active` 為 1 或 2，`mipi_source_active=1～5` 代表使用對應的 RAW 階段，`mipi_raw_skipped` 記錄略過張數。當來源為 0，`test_pattern=0` 代表一般影像，1～10 代表測試圖。僅啟用 UVC 時可預先保存來源。切換失敗時，請以當次 SET 回覆的 `error` 為準。所有 MIPI 來源共用 1280×480，均啟用 YCbCr → RGB。RAW 以相鄰兩個灰階 RGB888 像素依序傳送低、高位元組（little-endian），影格內不含位元組順序標記、來源或時間戳。詳見 [MIPI RAW](mipi_raw.md)。
 
 ### Test Pattern
 
-`EXEC liveview TEST PATTERN <0-10>` 在 UVC 和 MIPI DSI 分流前切換影像來源。`1`～`10` 選擇 12/26 範例的 640×480 NV12 灰階圖樣，`0` 關閉測試圖，若目前在傳 RAW 則保持 RAW。三種輸出模式均支援此功能。雙輸出時 UVC 將 640×480 圖樣編成 MJPEG，MIPI 將同一圖樣的每個像素水平送兩次。測試圖與一般影像都以 1280×480 RGB888 傳送，沒有資訊列，切換時不重開 LCD0。
+`EXEC liveview TEST PATTERN <0-10>` 在 UVC 和 MIPI DSI 分流前切換影像來源。`1`～`10` 選擇 12/26 範例的 640×480 NV12 灰階圖樣，`0` 關閉測試圖，若目前在傳 RAW 則保持 RAW。三種輸出模式均支援此功能。雙輸出時 UVC 將 640×480 圖樣編成 MJPEG。MIPI 的測試圖與一般影像都以 1280×480 RGB888 傳送，沒有資訊列。每列從 1 開始編號，奇數位置送 `00 00 00`，偶數位置依序送 P1～P640。兩者之間切換時共用同一張 FB0 遮罩，不重開 LCD0。RAW 模式關閉遮罩。
 
-Toolkit 將兩種指令整合在 **Image Source**。從 RAW 選擇 `1`～`10` 的測試圖時，韌體先準備圖樣，再切回一般影像並保存 `mipi_source=0`，最後才顯示圖樣。若無法建立圖樣、切換面板或儲存 CFG，會回覆錯誤。`SET liveview mipi_source <0-5>` 成功時會清除圖樣，之後切回一般影像不會恢復舊圖樣。失敗後可用 `GET liveview status` 核對 `test_pattern` 與 `mipi_source_active`。
+Toolkit 將兩種指令整合在 **Image Source**。從 RAW 選擇 `1`～`10` 的測試圖時，韌體先準備圖樣，再切回一般影像並保存 `mipi_source=0`，最後才顯示圖樣。若無法建立圖樣、切換 FB0 遮罩或儲存 CFG，會回覆錯誤。`SET liveview mipi_source <0-5>` 成功時會清除圖樣，之後切回一般影像不會恢復舊圖樣。失敗後可用 `GET liveview status` 核對 `test_pattern` 與 `mipi_source_active`。
 
 成功回覆含 `test_pattern` 和 `persistent:false`，`GET liveview status` 也會顯示目前選擇。切換輸出路徑會沿用目前的圖樣。停止 Liveview 會將選擇歸零，停止時送指令會回覆 `LIVEVIEW_REQUIRED`。
 

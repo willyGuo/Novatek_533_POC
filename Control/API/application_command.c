@@ -151,6 +151,8 @@ void vcom_app_parse(char *body,VCOM_APP_COMMAND *out)
         (!strcmp(out->module,"system") || !strcmp(out->module,"liveview") || !strcmp(out->module,"nuc") ||
          !strcmp(out->module,"tdc") ||
          !strcmp(out->module,"ffc") || !strcmp(out->module,"raw"))) out->kind=VCOM_APP_STATUS;
+    else if (!writing && !strcmp(out->module,"raw") && !strcmp(out->parameter,"points"))
+        out->kind=VCOM_APP_RAW_POINTS;
     else if (!writing && !strcmp(out->module,"tdc") && !strcmp(out->parameter,"diagnostic"))
         out->kind=VCOM_APP_TDC_DIAGNOSTIC;
     else if (!writing && !strcmp(out->module,"liveview") && !strcmp(out->parameter,"tone_curve"))

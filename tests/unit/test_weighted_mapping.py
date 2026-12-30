@@ -111,6 +111,7 @@ void wm_drop(AGC_WEIGHTED_WORKSPACE *ws) { free(ws); }
 int wm_matches(const AGC_WEIGHTED_PARAMS *a, const AGC_WEIGHTED_PARAMS *b) { return weighted_history_matches(a,b); }
 uint16_t *wm_lut(AGC_WEIGHTED_WORKSPACE *ws) { return ws->lut; }
 uint32_t wm_slope_limit_q8(const AGC_WEIGHTED_WORKSPACE *ws) { return ws->tone_slope_limit_q8; }
+int wm_scene_changed(const AGC_WEIGHTED_WORKSPACE *ws) { return ws->scene_changed; }
 void wm_caps(const AGC_WEIGHTED_WORKSPACE *ws, uint32_t *caps) {
     for(unsigned i=0;i<4096;i++) caps[i]=weighted_final_cap(ws,i);
 }
@@ -118,7 +119,7 @@ const uint32_t *wm_histogram(AGC_WEIGHTED_WORKSPACE *ws) { return ws->histogram;
 uint16_t wm_cdf_dn(uint64_t cumulative, uint64_t total) {
     return weighted_cdf_dn(cumulative, total, weighted_cdf_scale(total));
 }
-void wm_tone(const AGC_WEIGHTED_WORKSPACE *ws, uint64_t pixels, AGC_WEIGHTED_TONE *tone) {
+void wm_tone(AGC_WEIGHTED_WORKSPACE *ws, uint64_t pixels, AGC_WEIGHTED_TONE *tone) {
     *tone = weighted_build_tone(ws, ws->lut, pixels);
 }
 void wm_linear_tone(unsigned low, unsigned high, AGC_WEIGHTED_TONE *tone) {
@@ -168,6 +169,7 @@ int wm_has_job(AGC_WEIGHTED_WORKER *worker) {
         lib.wm_lut.argtypes = [ct.c_void_p]
         lib.wm_lut.restype = ptr
         lib.wm_slope_limit_q8.argtypes = [ct.c_void_p]
+        lib.wm_scene_changed.argtypes = [ct.c_void_p]
         lib.wm_slope_limit_q8.restype = ct.c_uint32
         lib.wm_caps.argtypes = [ct.c_void_p, ct.POINTER(ct.c_uint32)]
         lib.wm_caps.restype = None

@@ -20,13 +20,16 @@ typedef struct {
 #define AGC_WEIGHTED_DEFAULT_PARAMS {20,10,0,0,1,20,80,1,160}
 typedef struct {
     unsigned first, last, quartiles[3], anchors[2], warm[3]; /* P85, P90, P97 */
-    unsigned adaptive[4]; /* guarded P1, lower median, band means at P99 and P99.9 */
+    unsigned adaptive[4]; /* guarded P1, P50, P99 and P99.9 band means */
+    uint32_t span_q14; /* Live P99 minus guarded P1 before endpoint rounding. */
 } AGC_WEIGHTED_STATS;
 typedef struct {
     AGC_WEIGHTED_STATS stats, hot_stats;
     unsigned stats_valid, scene_changed, lower_dn, upper_dn[2], warm_q8[3];
+    int pending_iqr_delta; /* One unconfirmed change in interquartile range. */
     uint32_t boost_q8; /* previous total extra output, RAW12 Q8 */
     unsigned detail_q8, detail_age; /* 0 invalid, 1 measured, 2 reused */
+    uint32_t guard_span_q14; /* Hysteresis reference for the low-contrast gain ramp. */
     /* Reference is always learned from a real frame. Effective counts
      * keep the same population as the native histogram. */
     uint32_t hot_reference[AGC_WEIGHTED_BINS];
@@ -40,9 +43,12 @@ typedef struct {
     uint32_t last_width,last_height;
     uint32_t tone_slope_limit_q8;
     struct {
-        unsigned low, median, high;
-        uint32_t cold_q8, warm_q8;
+        unsigned low, median_q8, high;
+        uint32_t cold_q8, boundary_q8, warm_q8, transfer_q8;
     } split; /* Only active for a long cold tail. */
+    struct {
+        unsigned valid, offset, shift;
+    } grid; /* Previous Adaptive ISP sampling grid, never the old nodes. */
     unsigned boost_first, boost_last; /* scratch holds final Q8 caps in this range */
     int adaptive_caps_valid; /* enforce integer ISP node budgets */
 } AGC_WEIGHTED_WORKSPACE;

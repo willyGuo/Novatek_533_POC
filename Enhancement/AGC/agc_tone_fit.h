@@ -3,7 +3,7 @@
 
 #include "agc_weighted.h"
 
-AGC_WEIGHTED_TONE weighted_build_tone(const AGC_WEIGHTED_WORKSPACE *ws, const uint16_t *lut,
+AGC_WEIGHTED_TONE weighted_build_tone(AGC_WEIGHTED_WORKSPACE *ws, const uint16_t *lut,
     uint64_t pixels);
 
 #endif

@@ -108,7 +108,7 @@ def main():
     source = (ROOT / "Pipeline/Output/UVC/uvc_output.c").read_text(encoding="utf-8")
     declarations = source[source.index("static UVAC_VID_RESO g_uvc_mjpg_resolution"):
                           source.index("static UINT32 g_uvc_audio_sample_rates")]
-    callback = source[source.index("static UINT32 uvc_start_video_cb"):
+    callback = source[source.index("static void uvc_advance_session_locked"):
                       source.index("static void uvc_stop_video_cb")]
     start = source.index("\tg_uvc_mjpg_resolution[0].width = width;")
     end = source.index("\taudio_rate_array.aryCnt", start)

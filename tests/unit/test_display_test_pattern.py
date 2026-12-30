@@ -121,6 +121,8 @@ int app_config_set_remote(const char *key, const char *value, OUTPUT_ERROR *erro
 {
     assert(control_locked && !strcmp(key, "mipi_source") && !strcmp(value, "0"));
     assert(raw_source && !display_test_pattern_get());
+    HD_VIDEO_FRAME frame;
+    assert(display_test_pattern_acquire(&frame) == DISPLAY_PATTERN_PENDING);
     ++cfg_writes;
     if (cfg_failure) {
         error->code = cfg_failure;
@@ -128,6 +130,7 @@ int app_config_set_remote(const char *key, const char *value, OUTPUT_ERROR *erro
     }
     raw_source = 0;
     liveview_clear_test_pattern();
+    assert(display_test_pattern_acquire(&frame) == DISPLAY_PATTERN_PENDING);
     return 0;
 }
 

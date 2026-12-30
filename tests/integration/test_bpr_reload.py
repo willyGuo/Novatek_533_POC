@@ -115,7 +115,15 @@ static uint16_t planes[4][480][640]; /* VCAP, TDC, NUC (Q3), FFC */
 #include "Pipeline/Output/output_types.h"
 static unsigned tap, taps, tapped_pixel;
 static uintptr_t tapped_pa;
-static int raw_only, simulated;
+static int raw_only, simulated, skip_preview, measured;
+static unsigned points_ticket;
+static void raw_points_service(unsigned ticket, VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *frame, int patched)
+{
+    assert(ticket && patched && stream->corrected_q3);
+    assert(frame->phy_addr[0]==(UINTPTR)planes[3]);
+    assert(((const uint16_t *)frame->phy_addr[0])[115*640+180]!=0);
+    ++measured;
+}
 static void mipi_copy_stage(VIDEO_LIVEVIEW *stream, unsigned ticket, const HD_VIDEO_FRAME *cap,
                             const HD_VIDEO_FRAME *frame) {
     assert(stream && cap->phy_addr[0]==(UINTPTR)planes[0] && ticket==tap);
@@ -164,6 +172,7 @@ static int run_live(VIDEO_LIVEVIEW *p_stream0, int bpr_bypassed, int manual_cali
     HD_VIDEO_FRAME *current_frame=&vcap_video_frame, *snapshot_final_frame;
     HD_RESULT ret;
     const unsigned ticket = (manual_calibration || bpr_bypassed) ? 0 : tap;
+    const int calibration = manual_calibration || bpr_bypassed;
     /* Live correction code */
     (void)deferred_minus_pa;
     assert(repair_original==(expected_repair && snapshot_final_frame!=&vcap_video_frame));
@@ -172,7 +181,7 @@ static int run_live(VIDEO_LIVEVIEW *p_stream0, int bpr_bypassed, int manual_cali
         if (snapshot_final_frame->phy_addr[0]==(UINTPTR)planes[i]) return i;
     assert(!"unexpected preview plane");
 raw_delivered:
-    assert(raw_only && tap && taps == 1);
+    assert((raw_only || (points_ticket && skip_preview)) && tap && taps == 1);
     return 4;
 release_vcap_frame:
     return -1;
@@ -244,7 +253,15 @@ static void test_live_bpr(VIDEO_LIVEVIEW *s)
         assert((tapped_pixel!=0)==(tap==5));
         assert((to_device>prior)==(tap==5));
     }
-    tap=raw_only=0;
+    raw_only=0;
+    points_ticket=skip_preview=1;
+    tap=LIVEVIEW_MIPI_SENSOR;
+    taps=simulated=0;
+    for (int i=0;i<4;++i) planes[i][115][180]=0;
+    int prior_measurements=measured;
+    assert(run_live(s,0,0)==4 && simulated==3 && measured==prior_measurements+1);
+    assert(tapped_pa==(uintptr_t)planes[0] && !tapped_pixel);
+    tap=points_ticket=skip_preview=0;
     check_live(s,TDC|NUC|FFC,0,0,0,0,2); /* FFC table not ready */
     check_live(s,TDC|NUC|FFC,FFC,1,0,0,2);
     check_live(s,NUC,0,1,0,0,2);

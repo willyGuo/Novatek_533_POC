@@ -11,7 +11,6 @@ typedef enum {
 
 void gpio_shutter_set_failure_callback(
 	GPIO_SHUTTER_FAILURE_CALLBACK callback);
-int gpio_shutter_init(void);
 int gpio_shutter_open(void);
 int gpio_shutter_close(void);
 /* Last successfully commanded GPIO output. This is not position sensor feedback. */

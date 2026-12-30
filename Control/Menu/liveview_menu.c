@@ -247,8 +247,8 @@ int liveview_menu_run(void)
 			       liveview_get_startup_skip_frames());
 			{
 				OUTPUT_ROUTE_STATUS status = output_route_status();
-				printf("Output=%d (0 UVC, 1 MIPI DSI, 2 Both), DSI submitted=%u dropped=%u error=%d\n",
-				       status.route, status.submitted, status.dropped, status.error);
+				printf("Output=%d (0 UVC, 1 MIPI DSI, 2 Both), DSI submitted=%u dropped=%u overruns=%u restarts=%u error=%d\n",
+				       status.route, status.submitted, status.dropped, status.overruns, status.restarts, status.error);
 				printf("MIPI source=%u, RAW skipped=%u\n", status.mipi_source, status.raw_skipped);
 				printf("Test pattern=%u (0 Off)\n", display_test_pattern_get());
 			}

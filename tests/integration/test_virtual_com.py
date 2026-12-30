@@ -162,6 +162,13 @@ const APP_CONFIG_SETTING *app_config_setting(size_t i) { assert(!i); return &set
 int app_config_get_text(const char *key,char *p,size_t n) { if(strcmp(key,"agc_weighted_clip_limit"))return -1;snprintf(p,n,"1.2");return 0; }
 int app_config_set_remote(const char *key,const char *value,OUTPUT_ERROR *error) { (void)error;return strcmp(key,"agc_weighted_clip_limit")||strcmp(value,"1"); }
 int liveview_is_running(void) { return 1; }
+static int points_busy;
+const char *liveview_read_raw_points(LIVEVIEW_RAW_POINTS *out)
+{
+    if (points_busy) return "CALIBRATION_BUSY";
+    *out = (LIVEVIEW_RAW_POINTS){{17,0,0}, {30,40,65535}, {320,240,19283}, 8};
+    return NULL;
+}
 int liveview_tdc_can_load_tables(void) { return 0; }
 int liveview_reload_tdc_tables(void) { return 0; }
 int liveview_tdc_status(char *out, size_t capacity)
@@ -402,8 +409,15 @@ int main(int argc,char **argv)
     assert(strstr(reply,"\"record_crc_retry\":true"));
     assert(strstr(reply,"\"snapshot_crc_retry\":true"));
     assert(strstr(reply,"\"bpr_capture\":true"));
+    assert(strstr(reply,"\"raw_points\":true"));
     assert(!strstr(reply,"command_api"));
     assert(strstr(reply,"\"firmware_dfu\":false"));
+    rx("@850 GET raw points\r\n");wait_reply(850,"\"counts_per_dn\":8");
+    assert(!strcmp(reply,"{\"ok\":true,\"counts_per_dn\":8,\"min\":{\"x\":17,\"y\":0,\"value\":0},"
+                         "\"max\":{\"x\":30,\"y\":40,\"value\":65535},\"center\":{\"x\":320,\"y\":240,\"value\":19283}}"));
+    points_busy=1;
+    rx("@851 GET raw points\r\n");wait_reply(851,"CALIBRATION_BUSY");assert(!strstr(reply,"\"min\""));
+    points_busy=0;
     rx("@87 EXEC firmware ENTER DFU\r\n");wait_reply(87,"FW_DFU_UNAVAILABLE");
     assert(!dfu_requests);
     dfu_available=1;
@@ -499,6 +513,9 @@ int main(int argc,char **argv)
     const unsigned char bad_cint[] = "sensor_cint=0x6\n";
     app_install_error = APP_CONFIG_INVALID_SENSOR;
     upload_table("app_cfg",bad_cint,sizeof(bad_cint)-1,app_target,"CFG_INVALID_SENSOR",NULL);
+    const unsigned char bad_nuc[] = "nuc_correction=2\n";
+    app_install_error = APP_CONFIG_INVALID_SETTING;
+    upload_table("app_cfg",bad_nuc,sizeof(bad_nuc)-1,app_target,"CFG_INVALID_SETTING",NULL);
     app_install_error = -1;
     upload_table("app_cfg",(const unsigned char *)profile,strlen(profile),app_target,"CFG_SAVE_FAILED",NULL);
     app_install_error = 0;

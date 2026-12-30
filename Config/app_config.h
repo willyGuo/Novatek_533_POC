@@ -17,7 +17,8 @@ int app_config_set_remote(const char *key,const char *value,OUTPUT_ERROR *error)
 const char *app_config_path(void);
 #define APP_CONFIG_INVALID_FPS (-2)
 #define APP_CONFIG_INVALID_SENSOR (-3)
-/* Validate FPS and sensor overrides before replacing the CFG. */
+#define APP_CONFIG_INVALID_SETTING (-4)
+/* Validate known settings and limits before replacing the CFG. */
 int app_config_install_file(const char *temporary);
 int app_config_load(void);
 unsigned app_config_temporal_nr_strength(void);

@@ -344,6 +344,16 @@ static void test_raw_only_pacing(void)
         assert(accepted==(i%2 ? SKIP:KEEP));
         assert(raw_samples==before+(i+2)/2);
     }
+    /* A query reaches the end of correction even when nobody needs ISP output. */
+    host_session=0;
+    points_ticket=1;
+    assert(preview_gate(&stream,&rate,6100000)==SKIP && measurements==1);
+    raw_ticket=0;
+    assert(preview_gate(&stream,&rate,6150000)==KEEP && measurements==2); /* DSI normal */
+    route=LIVEVIEW_OUTPUT_UVC;
+    assert(preview_gate(&stream,&rate,6200000)==SKIP && measurements==3);
+    points_ticket=0;
+    assert(preview_gate(&stream,&rate,6300000)==SKIP && measurements==3);
     raw_ticket=raw_samples=releases=0;
     route=LIVEVIEW_OUTPUT_UVC;
     host_session=1;
@@ -550,7 +560,7 @@ enum { FAILED=0, SKIP=1, KEEP=2 };
 static int g_raw_copy_pending, g_manual_calibration_active, bpr_capture, g_manual_calibration_lock;
 static int route, recording, drains, drain_status, lut_resets, nr_resets;
 static UINT32 host_session=1;
-static unsigned raw_ticket, raw_samples;
+static unsigned raw_ticket, raw_samples, points_ticket, measurements;
 int liveview_get_output_route(void) { return route; }
 static int uvc_output_is_idle(const UVC_OUTPUT *output)
 {
@@ -579,6 +589,8 @@ static int preview_gate(VIDEO_LIVEVIEW *p_stream0, VCAP_RATE_LIMIT *rate, UINT64
 """ + raw[gate:raw.index("const int bpr_active =", gate)] + """
     raw_samples += ticket != 0;
     if (raw_only) goto raw_delivered;
+    if (points_ticket && !calibration) ++measurements;
+    if (skip_preview) goto raw_delivered;
     pthread_mutex_unlock(&g_manual_calibration_lock);
     return KEEP;
 """ + raw[raw.index("raw_delivered:", gate):raw.index("release_vcap_frame:", gate)] + """

@@ -158,7 +158,7 @@ int app_list_settings(const char *module,char *out,size_t capacity)
 }
 static const char *const app_read_commands[] = {
     "GET system status", "GET liveview status", "GET nuc status", "GET tdc status", "GET ffc status", "GET raw status",
-    "GET tdc diagnostic", "GET liveview tone_curve",
+    "GET raw points", "GET tdc diagnostic", "GET liveview tone_curve",
     "GET gamma value", "SET gamma preview <value|keep> [enable]", "SET gamma value <value|keep> [enable]",
     "GET gamma enable", "SET gamma enable <value>", "GET shutter state", "SET shutter state <value>",
     "GET sensor temperature", "GET sensor vtemp", "GET lens temperature",
@@ -185,9 +185,9 @@ int app_list_commands(const char *module,char *out,size_t capacity)
         if (app_list_item(out,capacity,&used,&first,text)) return -1;
     }
     for (size_t i=0;i<sizeof(app_read_commands)/sizeof(app_read_commands[0]);++i) {
-        const char *text=app_read_commands[i],*m=strchr(text,' ')+1;
+        const char *command=app_read_commands[i],*m=strchr(command,' ')+1;
         if ((all || (!strncmp(m,module,strlen(module)) && m[strlen(module)]==' ')) &&
-            app_list_item(out,capacity,&used,&first,text)) return -1;
+            app_list_item(out,capacity,&used,&first,command)) return -1;
     }
     if (all || !strcmp(module, "sensor")) {
         for (unsigned i = 0; i < ATTO_SENSOR_COUNT; ++i) {
@@ -289,8 +289,8 @@ int app_status_json(const char *module,char *out,size_t capacity)
         return n<0 || (size_t)n>=capacity ? -1 : 0;
     }
     const char *const liveview[]={"liveview","fps","liveview_mirror","pseudo_color_mode",
-        "output_route_active","dsi_submitted","dsi_dropped","dsi_error","test_pattern",
-        "mipi_source_active","mipi_raw_skipped","mipi_raw_mode",NULL};
+        "output_route_active","dsi_submitted","dsi_dropped","dsi_overruns","dsi_restarts","dsi_error","test_pattern",
+        "mipi_source_active","mipi_raw_skipped",NULL};
     const char *const nuc[]={"nuc_active","nuc_table_loaded","nuc_phase",NULL};
     const char *const ffc[]={"ffc","ffc_ready","shutter_calibrating",NULL};
     const char *const raw[]={"capture_busy","recording","saved","skipped","target","reason",NULL};

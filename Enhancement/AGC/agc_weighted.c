@@ -49,6 +49,8 @@ int weighted_history_matches(const AGC_WEIGHTED_PARAMS *a, const AGC_WEIGHTED_PA
 void agc_weighted_state_reset(AGC_WEIGHTED_WORKSPACE *ws) {
     if (ws) {
         ws->stats_valid = 0;
+        ws->grid.valid = 0;
+        ws->pending_iqr_delta = 0;
         ws->detail_age = 0;
         ws->hot_count = 0;
         ws->hot_remaining_ms = 0;
@@ -64,7 +66,12 @@ static uint64_t round_even(uint64_t n, uint64_t d)
     return round_even_from_remainder(n / d, n % d, d);
 }
 
-enum { WEIGHTED_CDF_SHIFT = 52 };
+enum {
+    WEIGHTED_CDF_SHIFT = 52,
+    WEIGHTED_NOISE_DN = 6,
+    WEIGHTED_FULL_DN = 2 * WEIGHTED_NOISE_DN,
+    DN_Q14 = 1U << 14
+};
 
 static uint64_t weighted_cdf_scale(uint64_t total)
 {
@@ -113,22 +120,49 @@ static uint64_t band_sum(unsigned dn, uint64_t left, uint64_t right,
     return left < right ? (right - left) * dn : 0;
 }
 
+/* A single quartile can move across an empty histogram gap. Confirm a
+ * width-only change against the original width on the following update.
+ * Two moving quartiles still identify a scene cut immediately. */
+static int weighted_scene_cut(AGC_WEIGHTED_WORKSPACE *ws, const unsigned q[3])
+{
+    if (!ws->stats_valid) {
+        ws->pending_iqr_delta = 0;
+        return 1;
+    }
+    const unsigned *prev = ws->stats.quartiles;
+    unsigned moved = 0;
+    for (unsigned i = 0; i < 3; ++i)
+        moved += abs((int)q[i] - (int)prev[i]) > 6;
+    int pending = ws->pending_iqr_delta;
+    int delta = (int)(q[2] - q[0]) - (int)(prev[2] - prev[0]) + pending;
+    int cut = moved >= 2 || (delta > 12 && pending > 0) || (delta < -12 && pending < 0);
+    ws->pending_iqr_delta = !cut && abs(delta) > 12 ? delta : 0;
+    return cut;
+}
+
 static void weighted_measure(AGC_WEIGHTED_WORKSPACE *ws, unsigned first,
     unsigned last, uint64_t pixels)
 {
     const uint64_t tail = pixels >= 100 ? pixels / 100 : 1;
     const uint64_t hot = pixels >= 1000 ? pixels / 1000 : 1;
     const uint64_t t85 = pixels * 15 / 100, t90 = pixels / 10, t97 = pixels * 3 / 100;
-    const uint64_t ranks[] = {tail-1, pixels/4, (pixels-1)/2, pixels/2,
-                             pixels*3/4, pixels-(t85 ? t85 : 1), pixels-(t90 ? t90 : 1),
+    const uint64_t ranks[] = {tail-1, pixels-(t85 ? t85 : 1), pixels-(t90 ? t90 : 1),
                              pixels-(t97 ? t97 : 1), pixels-tail};
-    unsigned dn[9] = {0}, next = 0;
+    const uint64_t centres[] = {pixels/4, (pixels-1)/2, pixels*3/4};
+    const uint64_t radius = pixels / 200U; /* +/- 0.5% around each quartile */
+    uint64_t sums[3] = {0};
+    unsigned dn[5] = {0}, next = 0, band = 0;
     uint64_t seen = 0, sum1 = 0, sum2 = 0, sum99 = 0, sum999 = 0;
     for (unsigned i = first; i <= last; ++i) {
         if (!ws->histogram[i]) continue;
         uint64_t begin = seen;
         seen += ws->histogram[i];
-        while (next < 9 && seen > ranks[next]) dn[next++] = i;
+        while (next < 5 && seen > ranks[next]) dn[next++] = i;
+        while (band < 3 && seen > centres[band] - radius) {
+            sums[band] += band_sum(i, begin, seen, centres[band], radius);
+            if (seen <= centres[band] + radius) break;
+            ++band;
+        }
         if (begin < 2 * tail + tail/5) {
             sum1 += band_sum(i, begin, seen, tail-1, tail/10);
             sum2 += band_sum(i, begin, seen, 2*tail-1, tail/5);
@@ -138,31 +172,45 @@ static void weighted_measure(AGC_WEIGHTED_WORKSPACE *ws, unsigned first,
             sum999 += band_sum(i, begin, seen, pixels-hot, hot/10);
         }
     }
-    unsigned low = (unsigned)round_even(sum1, 2*(tail/10)+1);
+    const uint64_t count = 2*(tail/10)+1;
+    unsigned low = (unsigned)round_even(sum1, count);
+    AGC_WEIGHTED_STATS current = {
+        .first = first, .last = last, .anchors = {dn[0], dn[4]},
+        .warm = {dn[1], dn[2], dn[3]}
+    };
+    for (unsigned i = 0; i < 3; ++i)
+        current.quartiles[i] = (unsigned)round_even(sums[i], 2*radius + 1);
+    ws->scene_changed = weighted_scene_cut(ws, current.quartiles);
+    if (ws->scene_changed) ws->grid.valid = 0;
+    unsigned median = current.quartiles[1];
     /* A detached cold patch near 1% must not consume the slope budget
      * across an empty gap. Allow one more P2..median width (at least
      * the noise floor) below P2. Keep exact ranks on tiny inputs. */
     if (pixels >= 100) {
         unsigned p2 = (unsigned)round_even(sum2, 2*(tail/5)+1);
-        unsigned room = dn[2] - p2;
-        if (room < 6U) room = 6U;
-        if (p2 > low + room) low = p2 - room;
+        unsigned room = median - p2;
+        if (room < WEIGHTED_NOISE_DN) room = WEIGHTED_NOISE_DN;
+        if (p2 > low + room) {
+            low = p2 - room;
+            sum1 = low * count;
+        }
     }
-    AGC_WEIGHTED_STATS current = {
-        .first = first, .last = last,
-        .quartiles = {dn[1], dn[3], dn[4]}, .anchors = {dn[0], dn[8]},
-        .warm = {dn[5], dn[6], dn[7]},
-        .adaptive = {low, dn[2], (unsigned)round_even(sum99, 2*(tail/10)+1),
-                     (unsigned)round_even(sum999, 2*(hot/10)+1)}
-    };
-    /* A moving upper tail alone does not establish a scene cut. */
-    unsigned moved = 0;
-    if (ws->stats_valid)
-        for (unsigned i = 0; i < 3; ++i)
-            moved += abs((int)current.quartiles[i] - (int)ws->stats.quartiles[i]) > 6;
-    ws->scene_changed = !ws->stats_valid || moved >= 2 ||
-        abs((int)current.quartiles[2] - (int)current.quartiles[0] -
-            (int)ws->stats.quartiles[2] + (int)ws->stats.quartiles[0]) > 12;
+    /* Only the cold/warm split needs a filtered pivot. Leave the endpoints
+     * and scene detection on the live quartiles. Keep half a DN of slack
+     * and follow one quarter of the remaining motion in either direction. */
+    unsigned pivot = (unsigned)round_even(sums[1] * 256U, 2*radius + 1);
+    if (!ws->scene_changed && ws->split.high) {
+        unsigned prev = ws->split.median_q8;
+        if (pivot > prev + 128U) pivot = prev + (pivot - prev - 128U + 3U) / 4U;
+        else if (prev > pivot + 128U) pivot = prev - (prev - pivot - 128U + 3U) / 4U;
+        else pivot = prev;
+    }
+    ws->split.median_q8 = pivot;
+    current.adaptive[0] = low;
+    current.adaptive[1] = median;
+    current.adaptive[2] = (unsigned)round_even(sum99, count);
+    current.adaptive[3] = (unsigned)round_even(sum999, 2*(hot/10)+1);
+    current.span_q14 = (uint32_t)round_even((sum99 - sum1) * DN_Q14, count);
     ws->stats = current;
     ws->stats_valid = 1;
 }
@@ -459,22 +507,25 @@ static unsigned weighted_detail_q8(const AGC_FRAME_VIEW *frame)
     return score >= 12 ? 256 : (score-4)*32;
 }
 
-/* Compute the detail-adjusted target and noise guard in one place.
- * Keep integer target rounding before the gain clamp and Q8 conversion. */
+/* Use fractional band means for the target and its denominator together.
+ * If either endpoint is still slewing, respect the bounded interval. */
 static uint32_t adaptive_limit_q8(AGC_WEIGHTED_WORKSPACE *ws, const AGC_WEIGHTED_PARAMS *p,
     unsigned span, const AGC_FRAME_VIEW *frame)
 {
-    const unsigned noise_dn = 6U;
+    const uint32_t noise_q14 = WEIGHTED_NOISE_DN * DN_Q14;
     uint64_t min = p->adaptive_min_tenths, max = p->adaptive_max_tenths;
-    if (span <= noise_dn) {
+    if (span <= WEIGHTED_NOISE_DN) {
+        ws->guard_span_q14 = noise_q14;
         ws->detail_age = 0;
         return (uint32_t)round_even(min * 34944U, 85U);
     }
 
-    unsigned target = p->adaptive_target_span;
-    unsigned flat = span < 20 ? 3 * span : 60;
-    if (span < 48 && target > flat && flat*10 < span*max &&
-        min != max && target*10 > span*min) {
+    const uint32_t width = ws->lower_dn == ws->stats.adaptive[0] &&
+        ws->upper_dn[0] == ws->stats.adaptive[2] ? ws->stats.span_q14 : span * DN_Q14;
+    uint32_t target = p->adaptive_target_span * DN_Q14;
+    uint32_t flat = width < 20U * DN_Q14 ? 3U * width : 60U * DN_Q14;
+    if (width < 48U * DN_Q14 && target > flat && flat*10U < width*max &&
+        min != max && target*10U > width*min) {
         if (ws->scene_changed) ws->detail_age = 0;
         if (ws->detail_age == 1) {
             ws->detail_age = 2;
@@ -483,20 +534,49 @@ static uint32_t adaptive_limit_q8(AGC_WEIGHTED_WORKSPACE *ws, const AGC_WEIGHTED
             ws->detail_q8 = ws->detail_age ? (3*ws->detail_q8 + goal + 2)/4 : goal;
             ws->detail_age = 1;
         }
-        unsigned weight = span <= 24 ? 24 : 48-span;
-        target -= ((target-flat)*(256-ws->detail_q8)*weight + 3072)/6144;
+        uint32_t weight = width <= 24U * DN_Q14 ? 24U * DN_Q14 : 48U * DN_Q14 - width;
+        uint64_t reduction = (uint64_t)(target-flat)*(256U-ws->detail_q8)*weight;
+        target -= (uint32_t)((reduction + 3072U * DN_Q14) / (6144U * DN_Q14));
     } else {
         ws->detail_age = 0;
     }
     uint64_t numerator = target * 10U;
-    if (numerator < min * span) numerator = min * span;
-    if (numerator > max * span) numerator = max * span;
-    uint64_t denominator = span;
-    if (span < 2U * noise_dn) {
-        numerator = min * span * noise_dn + (numerator - min * span) * (span - noise_dn);
-        denominator *= noise_dn;
+    if (numerator < min * width) numerator = min * width;
+    if (numerator > max * width) numerator = max * width;
+    uint64_t denominator = width;
+    /* Use the live span for the noise guard so endpoint slew does not
+     * delay recovery twice. Ignore the first DN on a rise. */
+    const uint32_t upper = (WEIGHTED_FULL_DN + 1U) * DN_Q14;
+    uint32_t live = span > WEIGHTED_FULL_DN + 1U ? upper :
+        clamp_dn(ws->stats.span_q14, noise_q14, upper);
+    ws->guard_span_q14 = ws->scene_changed ? live :
+        clamp_dn(ws->guard_span_q14, live - DN_Q14, live);
+    if (ws->guard_span_q14 < WEIGHTED_FULL_DN * DN_Q14) {
+        /* Here width <= 13 DN. Even 2550 tenths times both Q14 factors
+         * and the final 34944 conversion fits in a uint64_t. */
+        numerator = min * width * noise_q14 +
+            (numerator - min * width) * (ws->guard_span_q14 - noise_q14);
+        denominator *= noise_q14;
     }
-    return (uint32_t)round_even(numerator * 34944U, denominator * 85U);
+    uint32_t base = (uint32_t)round_even(numerator * 34944U, denominator * 85U);
+    /* In a narrow scene a drop of at least 20% protects against noise.
+     * Slew smaller changes and all increases within the same scene. */
+    uint32_t previous = ws->tone_slope_limit_q8;
+    if (ws->scene_changed || (width < WEIGHTED_FULL_DN * DN_Q14 && base * 5U <= previous * 4U))
+        return base;
+    uint32_t step = (previous + 31U) / 32U;
+    if (step < 128U) step = 128U;
+    if (base > previous + step) return previous + step;
+    if (previous > base + step) return previous - step;
+    return base;
+}
+
+/* Follow one quarter of the residual, up to one DN per update. */
+static unsigned weighted_follow_q8(unsigned prev, unsigned next)
+{
+    unsigned diff = next > prev ? next - prev : prev - next;
+    unsigned step = diff >= 1024U ? 256U : (diff + 3U) / 4U;
+    return next > prev ? prev + step : prev - step;
 }
 
 /* A long cold tail (e.g. sky) can take most of the slope budget even
@@ -505,27 +585,40 @@ static uint32_t adaptive_limit_q8(AGC_WEIGHTED_WORKSPACE *ws, const AGC_WEIGHTED
 static void weighted_split_gain(AGC_WEIGHTED_WORKSPACE *ws, const AGC_WEIGHTED_PARAMS *p,
     uint32_t base, unsigned low, unsigned median, unsigned high)
 {
-    unsigned cold = median - low, warm = high - median;
+    unsigned pivot = ws->split.median_q8;
+    uint32_t previous = ws->split.transfer_q8;
+    ws->split.transfer_q8 = 0;
     ws->split.high = 0;
-    if (warm <= 6 || cold <= 2 * warm) return;
+    if (high - median <= WEIGHTED_NOISE_DN || pivot <= (low << 8) || pivot >= (high << 8))
+        return;
+    unsigned cold = pivot - (low << 8), warm = (high << 8) - pivot;
+    const unsigned noise = WEIGHTED_NOISE_DN << 8;
+    if (warm <= noise || cold <= 2 * warm) return;
 
-    /* Ramp from zero at 2:1 to full at 3:1. Reuse the 6..12 DN noise guard. */
-    uint64_t transfer = (uint64_t)base * (cold - warm) / 2;
-    uint64_t ramp = (uint64_t)base * (cold - 2 * warm);
+    /* Widths are Q8. Keep the transferred output budget in RAW12 Q8. */
+    uint64_t transfer = (uint64_t)base * (cold - warm) / 512U;
+    uint64_t ramp = (uint64_t)base * (cold - 2 * warm) / 256U;
     if (transfer > ramp) transfer = ramp;
-    if (warm < 12) transfer = transfer * (warm - 6) / 6;
+    if (warm < 2 * noise) transfer = transfer * (warm - noise) / noise;
     uint32_t min = (uint32_t)round_even(p->adaptive_min_tenths * 34944ULL, 85U);
     uint32_t max = (uint32_t)round_even(p->adaptive_max_tenths * 34944ULL, 85U);
-    uint64_t give = (uint64_t)(base - min) * cold;
-    uint64_t room = (uint64_t)(max - base) * warm;
+    uint64_t give = (uint64_t)(base - min) * cold / 256U;
+    uint64_t room = (uint64_t)(max - base) * warm / 256U;
     if (transfer > give) transfer = give;
     if (transfer > room) transfer = room;
     if (!transfer) return;
+    /* Ease in a larger transfer but never delay a tighter noise limit. */
+    if (!ws->scene_changed && transfer > previous)
+        transfer = previous + (transfer - previous + 3U) / 4U;
+    ws->split.transfer_q8 = (uint32_t)transfer;
     ws->split.low = low;
-    ws->split.median = median;
     ws->split.high = high;
-    ws->split.cold_q8 = base - (uint32_t)round_even(transfer, cold);
-    ws->split.warm_q8 = base + (uint32_t)round_even(transfer, warm);
+    ws->split.cold_q8 = base - (uint32_t)round_even(transfer * 256U, cold);
+    ws->split.warm_q8 = base + (uint32_t)round_even(transfer * 256U, warm);
+    /* The one step crossing the pivot contains a fraction of each slope. */
+    unsigned fraction = pivot & 255U;
+    ws->split.boundary_q8 = (ws->split.cold_q8 * fraction +
+        ws->split.warm_q8 * (256U - fraction) + 128U) >> 8;
 }
 
 /* Both passes use the same Q8 room. Only redistribution above the
@@ -654,31 +747,17 @@ static uint32_t weighted_adaptive_lut(AGC_WEIGHTED_WORKSPACE *ws,
         }
         ws->upper_dn[i-2] = bounds[i];
     }
-    /* Follow one quarter of each residual, up to one DN per update.
-     * Project onto ordered knots after slewing the upper endpoints. */
+    /* Project onto ordered knots after slewing the upper endpoints. */
     unsigned lower = bounds[1] << 8;
     for (unsigned k = 0; k < 3; ++k) {
         unsigned next = ws->stats.warm[k] << 8;
-        if (!ws->scene_changed && bounds[2] - low >= 12U) {
-            unsigned prev = ws->warm_q8[k];
-            unsigned diff = next > prev ? next - prev : prev - next;
-            unsigned step = diff >= 1024U ? 256U : (diff + 3U) / 4U;
-            next = next > prev ? prev + step : prev - step;
-        }
+        if (!ws->scene_changed && bounds[2] - low >= 12U)
+            next = weighted_follow_q8(ws->warm_q8[k], next);
         lower = ws->warm_q8[k] = clamp_dn(next, lower, bounds[2] << 8);
     }
     const unsigned high = bounds[3];
     unsigned span = bounds[2] - low;
     uint32_t base = adaptive_limit_q8(ws, p, span, frame);
-    /* Limit base-gain drift on consecutive updates of the same scene.
-     * Always honor the narrow-scene noise guard immediately. */
-    if (!ws->scene_changed && bounds[2] - low >= 12U) {
-        uint32_t previous = ws->tone_slope_limit_q8;
-        uint32_t step = (previous + 31U) / 32U;
-        if (step < 128U) step = 128U;
-        if (base > previous + step) base = previous + step;
-        else if (previous > base + step) base = previous - step;
-    }
     weighted_split_gain(ws, p, base, low, bounds[1], bounds[2]);
     /* CDF is constant outside the populated range. Include the full
      * redistribution interval even while the previous tail is fading. */

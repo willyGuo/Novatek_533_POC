@@ -14,7 +14,9 @@ static inline uint32_t weighted_step_cap(const AGC_WEIGHTED_WORKSPACE *ws,
     unsigned i, uint32_t base)
 {
     if (i > ws->split.high || i <= ws->split.low) return base;
-    return i <= ws->split.median ? ws->split.cold_q8 : ws->split.warm_q8;
+    unsigned mid = ws->split.median_q8 >> 8;
+    if (i <= mid) return ws->split.cold_q8;
+    return i == mid + 1U ? ws->split.boundary_q8 : ws->split.warm_q8;
 }
 
 int weighted_history_matches(const AGC_WEIGHTED_PARAMS *a, const AGC_WEIGHTED_PARAMS *b);

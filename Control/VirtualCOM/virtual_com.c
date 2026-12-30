@@ -563,7 +563,7 @@ static void execute_hello(uint32_t id)
         "\"nuc_bpr_calibration\":true,\"ffc_raw_capture\":true,"
         "\"bpr_capture\":true,\"tdc_raw_calibration\":true,\"tdc_capture_component\":true,\"table_upload\":true,"
         "\"bpr_crc_retry\":true,\"nuc_crc_retry\":true,\"calibration_file_retry\":true,"
-        "\"sensor_temperature\":true,\"lens_temperature\":true,\"sensor_vtemp\":true,"
+        "\"sensor_temperature\":true,\"lens_temperature\":true,\"sensor_vtemp\":true,\"raw_points\":true,"
         "\"cfg_upload\":true,\"file_download\":true,\"cfg_chunk\":%u,\"cfg_max_bytes\":%u,"
         "\"cfg_targets\":{\"app_cfg\":\"%s\",\"isp_cfg\":\"%s\"},"
         "\"table_targets\":{\"dpc\":\"%s\",\"nuc_kb_x8\":\"%s\",\"ffc_shading\":\"%s\","
@@ -767,6 +767,20 @@ runtime_reply:
             error_response(id,sensor ? "SENSOR_TEMPERATURE_READ_FAILED" : "LENS_TEMPERATURE_READ_FAILED");return;
         }
         snprintf(json,sizeof(json),"{\"ok\":true,\"module\":\"%s\",\"parameter\":\"temperature\",\"value\":%.4f,\"unit\":\"C\"}",cmd.module,temperature);break;
+    }
+    case VCOM_APP_RAW_POINTS: {
+        LIVEVIEW_RAW_POINTS p;
+        uint32_t epoch = virtual_com_session();
+        const char *error = liveview_read_raw_points(&p);
+        if (epoch != virtual_com_session()) return;
+        if (error) { error_response(id, error);return; }
+        snprintf(json, sizeof(json), "{\"ok\":true,\"counts_per_dn\":%u,"
+            "\"min\":{\"x\":%u,\"y\":%u,\"value\":%u},"
+            "\"max\":{\"x\":%u,\"y\":%u,\"value\":%u},"
+            "\"center\":{\"x\":%u,\"y\":%u,\"value\":%u}}",
+            p.counts_per_dn, p.minimum.x, p.minimum.y, p.minimum.value,
+            p.maximum.x, p.maximum.y, p.maximum.value, p.center.x, p.center.y, p.center.value);
+        break;
     }
     case VCOM_APP_STATUS:
         if (app_status_json(cmd.module,json,sizeof(json))) { error_response(id,"STATUS_FAILED");return; }break;

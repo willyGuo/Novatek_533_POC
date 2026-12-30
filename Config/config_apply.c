@@ -92,7 +92,7 @@ int app_config_disable_agc(void)
     old_config = g_app_config;
     g_app_config.agc_histogram_p1_p99_enable = 0;
     g_app_config.agc_weighted_enable = 0;
-    ret = app_config_save();
+    ret = cfg_save_if_changed(&old_config);
     if (ret == 0)
         app_config_request_agc();
     else
@@ -100,6 +100,38 @@ int app_config_disable_agc(void)
     cfg_unlock();
     liveview_control_unlock();
     return ret;
+}
+
+/* The saved preference can differ from runtime, for example when the
+ * NUC table was missing at startup. Roll back to the actual state. */
+static int save_correction(int is_bpr, const APP_CONFIG_VALUES *previous, OUTPUT_ERROR *error)
+{
+    if (g_app_config_uploaded) {
+        g_app_config = *previous;
+        error->code = "CFG_RESTART_REQUIRED";
+        return -1;
+    }
+    int (*apply)(int) = is_bpr ? liveview_set_bpr_enabled : liveview_set_nuc_enabled;
+    const int before = is_bpr ? bpr_is_enabled() : nuc_is_enabled();
+    const int requested = is_bpr ? g_app_config.bpr_correction : g_app_config.nuc_correction;
+    int result = apply(requested);
+    if (result < 0) {
+        g_app_config = *previous;
+        error->code = is_bpr ? "BPR_APPLY_FAILED" : "NUC_APPLY_FAILED";
+        printf("%s: CFG unchanged\n", error->code);
+        return -1;
+    }
+    if (cfg_save_if_changed(previous) != 0) {
+        g_app_config = *previous;
+        error->code = "CORRECTION_CFG_SAVE_FAILED";
+        if (!result && before != requested && apply(before) != 0)
+            error->code = "CORRECTION_RESTORE_FAILED";
+        printf("%s: check Liveview status\n", error->code);
+        return -1;
+    }
+    if (result == 1) app_config_print_restart_required();
+    else printf("%s on/off saved and applied\n", is_bpr ? "Static BPR" : "NUC");
+    return 0;
 }
 
 int app_config_update_text_impl(const char *key, const char *value_text, OUTPUT_ERROR *error)
@@ -131,6 +163,11 @@ int app_config_update_text_impl(const char *key, const char *value_text, OUTPUT_
         g_app_config = old_config;
         return -1;
     }
+    const int is_bpr = !strcmp(key, "bpr_correction");
+    if (is_bpr || !strcmp(key, "nuc_correction")) {
+        return save_correction(is_bpr, &old_config, error);
+    }
+
 	/* Probe the panel before persisting a live change. A failed boot may have
 	 * fallen back to UVC, so roll back to the actual route, not the old CFG. */
 	const int route_change = !strcmp(key, "output_route");
@@ -149,7 +186,7 @@ int app_config_update_text_impl(const char *key, const char *value_text, OUTPUT_
 		g_app_config = old_config;
 		return -1;
 	}
-	if (app_config_save() != 0) {
+	if (cfg_save_if_changed(&old_config) != 0) {
 		g_app_config = old_config;
 		if (switching) {
 			if (liveview_set_output_route(previous_route, old_config.mipi_source, error) != 0) {
@@ -199,21 +236,6 @@ int app_config_update_text_impl(const char *key, const char *value_text, OUTPUT_
         liveview_set_runtime_bpr_enabled(g_app_config.runtime_bpr_enable);
         printf("Runtime BPR saved: %s\n", g_app_config.runtime_bpr_enable ?
             "on (detect and repair on next FFC)" : "off (dynamic points cleared)");
-    } else if (strcmp(key, "bpr_correction") == 0 || strcmp(key, "nuc_correction") == 0) {
-        int is_bpr = strcmp(key, "bpr_correction") == 0;
-        const char *name = is_bpr ? "Static BPR" : "NUC";
-        ret = is_bpr ? liveview_set_bpr_enabled(g_app_config.bpr_correction) :
-                       liveview_set_nuc_enabled(g_app_config.nuc_correction);
-        if (ret < 0) {
-            printf("%s CFG saved, but runtime apply failed; check runtime status\n", name);
-            return ret;
-        }
-        if (ret == 1) {
-            printf("%s CFG saved; Liveview is stopped\n", name);
-            app_config_print_restart_required();
-        } else {
-            printf("%s on/off saved and applied (no restart)\n", name);
-        }
     } else if (histogram_setting) {
 		ret = agc_histogram_p1_p99_set_params(
 			&g_app_config.histogram_p1_p99);

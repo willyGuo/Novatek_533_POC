@@ -238,7 +238,7 @@ typedef struct {
 typedef enum {
 	RAW_CPU_READ_DMA,
 	RAW_CPU_PATCH,
-	/* Valid only for AGC on the same frame immediately after successful BPR. */
+	/* Only for CPU reads of this plane after BPR and before another DMA write. */
 	RAW_CPU_AFTER_BPR
 } RAW_CPU_ACCESS;
 

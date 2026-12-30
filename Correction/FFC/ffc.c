@@ -188,7 +188,7 @@ static void *ffc_boot_reader(void *arg)
 
 /* Only the binding thread can publish a validated table. Never join a
  * blocked filesystem read on timeout, or start more readers on restart. */
-static INT16 *ffc_load_at_boot(UINT32 size, int *tdc)
+static INT16 *ffc_load_at_boot(int *tdc)
 {
     pthread_t thread;
     struct timespec deadline;
@@ -199,6 +199,7 @@ static INT16 *ffc_load_at_boot(UINT32 size, int *tdc)
         return NULL;
     }
     deadline.tv_sec += 3;
+    const size_t size = FFC_SHADING_PIXELS * sizeof(INT16);
     INT16 *table = malloc(size);
     shading_load.abandoned = 0;
     __atomic_store_n(&shading_load.bytes, 0U, __ATOMIC_RELAXED);
@@ -516,7 +517,7 @@ void ffc_bind_runtime(UINTPTR b_plus_va, UINTPTR b_minus_va, UINT32 table_size)
     if (b_plus_va && b_minus_va && table_size == FFC_SHADING_PIXELS * sizeof(UINT16)) {
         g_shading_base = calloc(1, table_size);
         if (g_shading_base)
-            g_shading_correction = ffc_load_at_boot(table_size, &g_shading_tdc);
+            g_shading_correction = ffc_load_at_boot(&g_shading_tdc);
         else
             fprintf(stderr, "[BOOT-D2] shading base allocation failed\n");
         if (g_shading_correction)

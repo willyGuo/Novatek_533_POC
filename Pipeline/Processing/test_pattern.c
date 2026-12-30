@@ -24,6 +24,7 @@ typedef struct {
  * prepare a replacement before publishing it. Published pixels are immutable. */
 static TEST_PATTERN_BUFFER buffers[DISPLAY_TEST_PATTERN_BUFFER_COUNT];
 static TEST_PATTERN_BUFFER *selected, *in_flight;
+static int leaving_raw;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
 static HD_RESULT release_buffer(TEST_PATTERN_BUFFER *buffer)
@@ -117,6 +118,7 @@ static void select_buffer(TEST_PATTERN_BUFFER *next)
     pthread_mutex_lock(&lock);
     TEST_PATTERN_BUFFER *previous = selected;
     selected = next;
+    if (next) leaving_raw = 0;
     /* A display worker that leased the previous source must not submit it
      * to LCD0 after this change. Its source remains pinned until completion. */
     if (previous != next) output_route_video_changed();
@@ -148,6 +150,23 @@ static HD_RESULT prepare_pattern(unsigned id, TEST_PATTERN_BUFFER **next)
     return ret;
 }
 
+/* The new video ticket can be visible while CFG is still being saved.
+ * Do not let an intermediate camera frame reach MIPI in that interval. */
+static int leave_raw(OUTPUT_ERROR *error)
+{
+    int source;
+    if (app_config_get_int("mipi_source", &source)) return -1;
+    if (!source) return 0;
+    pthread_mutex_lock(&lock);
+    leaving_raw = 1;
+    pthread_mutex_unlock(&lock);
+    if (!app_config_set_remote("mipi_source", "0", error)) return 0;
+    pthread_mutex_lock(&lock);
+    leaving_raw = 0;
+    pthread_mutex_unlock(&lock);
+    return -1;
+}
+
 const char *liveview_remote_test_pattern(unsigned id)
 {
     if (id > LIVEVIEW_TEST_PATTERN_MAX) return "INVALID_TEST_PATTERN";
@@ -163,13 +182,11 @@ const char *liveview_remote_test_pattern(unsigned id)
          * save or a source change. The private slot is never leased on failure. */
         TEST_PATTERN_BUFFER *next = NULL;
         HD_RESULT ret = prepare_pattern(id, &next);
-        int source;
         OUTPUT_ERROR error = {0};
         if (ret != HD_OK) {
             printf("Display test pattern %u failed=%d\n", id, ret);
             failure = "TEST_PATTERN_FAILED";
-        } else if (app_config_get_int("mipi_source", &source) ||
-                   (source && app_config_set_remote("mipi_source", "0", &error))) {
+        } else if (leave_raw(&error)) {
             (void)release_buffer(next);
             failure = error.code ? error.code : "TEST_PATTERN_FAILED";
         } else {
@@ -191,8 +208,8 @@ unsigned display_test_pattern_get(void)
 int display_test_pattern_acquire(HD_VIDEO_FRAME *frame)
 {
     pthread_mutex_lock(&lock);
-    int acquired = selected ? (int)selected->id : 0;
-    if (acquired) {
+    int acquired = leaving_raw ? DISPLAY_PATTERN_PENDING : (selected ? (int)selected->id : 0);
+    if (acquired > 0) {
         in_flight = selected;
         *frame = in_flight->frame;
     }

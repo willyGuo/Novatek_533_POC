@@ -1,6 +1,13 @@
 # NT533 MIPI RAW 傳輸與接收
 
-所有 MIPI 來源固定輸出 **1280×480**。RAW 沒有自訂 Header、測試列或列尾填充。每列 640 個 RAW16 像素各佔兩個位置，先送低位元組，再送高位元組（little-endian）。Normal Video 和 Test Pattern 則把每個顯示像素水平重複一次。
+所有 MIPI 來源固定輸出 **1280×480 RGB888**，沒有自訂 Header、測試列或列尾填充。每列的 640 個原始像素各佔兩個傳輸位置，從 1 開始編號。
+
+| 來源 | 位置 1 | 位置 2 | 位置 3 | 位置 4 | … | 位置 1279 | 位置 1280 |
+|---|---|---|---|---|---|---|---|
+| Normal Video、Test Pattern | 黑 | P1 | 黑 | P2 | … | 黑 | P640 |
+| RAW16 | P1 低 | P1 高 | P2 低 | P2 高 | … | P640 低 | P640 高 |
+
+**Normal Video 和 Test Pattern** 每對先送 `00 00 00`，再送完整的 RGB。例如 P1 為紅色、P2 為綠色時，前 12 個位元組為 `00 00 00 FF 00 00 00 00 00 00 FF 00`。接收端每 6 個位元組取後 3 個，可還原 640×480。RAW 需保留兩個位置，依低位元組在前的順序合併。
 
 ## 切換來源
 
@@ -8,7 +15,7 @@ Toolkit 開啟 **Serial Terminal → Device Settings → Liveview**。先用 **V
 
 | mipi_source | Toolkit | 取樣位置 |
 |---|---|---|
-| 0 | Normal Video | 1280×480 RGB888 熱影像預覽，保留鏡像與偽彩，每個像素水平送兩次 |
+| 0 | Normal Video | 保留鏡像與偽彩，偶數位置依序放入原圖像素 |
 | 1 | Sensor RAW | VCAP 有效 640×480 區，排除 VTEMP_D 尾欄，在校正前取樣 |
 | 2 | TDC RAW | TDC 之後、NUC 之前 |
 | 3 | NUC RAW | NUC 增益和正負偏移都完成後，尚未執行 FFC |
@@ -36,31 +43,40 @@ GET liveview status
 ## 板端整合
 
 - 此專案的 `Driver/Display/panel.c` 和 `Driver/Display/dispdev_ifdsi.c` 是同一組 Linux NT35510 面板驅動原始碼。在對應 SDK 的工作副本，將這兩份檔放入 `code/hdal/ext_devices/panel/display_panel/disp_ifdsi_lcd1_nt35510/`，沿用 SDK 的 Makefile、panel_ver.c 及公共標頭。以該板的 Linux 設定重建並部署 `disp_ifdsi_lcd1_nt35510.ko` 和完整重編的 APP。APP Only 更新不會替換舊面板模組。
-- 開機腳本 `Driver/S10_SysInit2` 已載入此名稱的模組。執行 `cat /sys/module/disp_ifdsi_lcd1_nt35510/parameters/raw_mode` 應看到 N 或 Y。由 APP 在 LCD0 關閉時切換，請勿在顯示中手動改寫。
-- 四條資料線使用 DSI Video Mode，線上格式為 RGB888。所有來源共用 1280×480 有效區、1538 水平總長與 512 垂直總長。一般影像、測試圖與五種 RAW 都啟用 YCbCr 轉 RGB。RAW 模式保留中性的 Cb、Cr，關閉顯示 Gamma、限幅、抖色和水平低通。請用新版面板模組驗證完整的 0～255 範圍。
-- 切換一般影像與 RAW 時，APP 會關閉 LCD0、設定 `raw_mode` 再重開 LCD0，接收端可能短暫失去同步。切換五個 RAW 來源，或在一般影像和測試圖之間切換，均不需重開 LCD0。
-- 一般影像、測試圖與 RAW 都需要新版雙模式面板模組及支援各自時序的接收器。若模組參數不存在、HDAL 回報的輸出尺寸或讀回的輸入格式不符，切換會失敗並嘗試恢復前一個模式。開機無法啟動 DSI，或準備、提交影格連續失敗 30 次時，系統退回 UVC，保留 CFG。若當時正在送 RAW，封裝執行緒會退出並釋放兩個私有暫存。已保存來源可用 `GET liveview mipi_source` 查詢。
+- 開機腳本 `Driver/S10_SysInit2` 已列入面板及 `nvt_fb.ko`。APP 依 `mipi_source` 選擇資料來源，面板共用一組輸出設定。
+- 四條資料線使用 DSI Video Mode。所有來源共用 1280×480 有效區、1538 水平總長與 512 垂直總長。面板啟用 YCbCr 轉 RGB，關閉顯示端 Gamma、限幅、抖色和水平低通。前端 ISP Gamma 和偽彩沿用原設定。啟用 LCD0 後，唯讀參數 `/sys/module/disp_ifdsi_lcd1_nt35510/parameters/full_range` 應為 `Y`，表示色彩轉換、限幅、顯示 Gamma、DSI 時鐘與時序設定和 TX 啟動均已成功。線上數值仍須由接收端核對。
+- 一般影像和測試圖共用一張 1280×480 的 FB0 遮罩。APP 在 FB_INIT 後依序寫入 ARGB4444 的 `0xF000`（不透明黑）及 `0x0000`（透明），刷新快取後啟用。首次使用時配置 1,228,800 bytes。切到 RAW 僅停用遮罩，切回時直接啟用，關閉 MIPI 才釋放。直接啟動 RAW 時不需先建立遮罩。UVC 使用原本的 640×480 影像。
+- 選擇 **Image Source** 時 LCD0 持續開啟。APP 在進入 RAW 時啟動封裝執行緒，離開時停止。從 RAW 直接切至測試圖時，儲存 CFG 期間暫停提交一般影像到 MIPI，UVC 可繼續送預覽。來源切換成功後，尚未提交的舊來源影格會被略過。VideoOut 可能仍在掃描已提交的影格，且 FB0 的變更與畫面更新未同步到同一個垂直同步訊號。接收端應等畫面穩定再擷取新來源。
+- 若模組參數不存在、FB0 切換失敗、HDAL 回報的尺寸或輸入格式不符，APP 拒絕切換並嘗試保留原來源。
+- 僅當 `hd_videoout_push_in_buf()` 回傳 `HD_ERR_OVERRUN`（`-55`）時，才計為佇列滿。偶發時略過當幀。連續滿 2 秒，APP 會在背景重啟 LCD0 並沿用目前來源。成功提交、其他錯誤，或兩次嘗試間隔超過 1 秒，都會重新計時。重啟成功會增加 `dsi_restarts`，請再確認 `dsi_submitted` 和接收端畫面持續更新。
+- 開機無法啟動 DSI、背景復原失敗，或其他準備、提交錯誤連續發生 30 次時，系統退回 UVC 並保留 CFG。若當時正在送 RAW，封裝執行緒會退出並釋放兩個私有暫存。已保存來源可用 `GET liveview mipi_source` 查詢。
 - 重寫與目前運作中相同的 DSI 設定，會保留正在封裝的影格和錯誤計數。已退回 UVC 時，排除故障後再按 **Write** 即可重試 DSI。
 
 ## 確認切換結果
 
-按 **Write** 後，用 **Read** 或 `GET liveview status` 核對裝置。雙輸出選 BPR RAW 成功時，`liveview=true`、`output_route_active=2`、`mipi_source_active=5`、`mipi_raw_mode=1`。只看 `GET liveview mipi_source` 會得到 CFG 的保存值。
+按 **Write** 後，用 **Read** 或 `GET liveview status` 核對裝置。雙輸出選 BPR RAW 成功時，`liveview=true`、`output_route_active=2`、`mipi_source_active=5`、`test_pattern=0`。只看 `GET liveview mipi_source` 會得到 CFG 的保存值。
 
-`mipi_raw_mode` 直接讀取目前 Linux 模組的 `raw_mode`，0 為一般影像、1 為 RAW、−1 表示參數不存在、−2 表示讀取失敗或值異常。未啟用 MIPI 時，驅動讀值可能保留上次設定。
+當 `output_route_active=0` 時，MIPI 未啟用。啟用 MIPI 後，若 `mipi_source_active=0`，用 `test_pattern` 區分一般影像（0）與測試圖（1～10）。來源為 1～5 時，依上表判斷 RAW 階段。
 
 | SET 失敗代碼 | 檢查方式 |
 |---|---|
-| `MIPI_PANEL_MISSING` | 板端找不到 `raw_mode`。確認已載入支援 1280×480 RAW 灰階 RGB888 的 NT35510 模組，並核對上方路徑。 |
-| `MIPI_PANEL_UNREADABLE`、`MIPI_PANEL_WRITE_FAILED`、`MIPI_PANEL_VERIFY_FAILED` | 核對 APP 對模組參數的讀寫權限，確認寫入後的讀值。 |
 | `MIPI_CAPS_FAILED` | VideoOut 無法取得尺寸。確認資料路徑已開啟，再查詢 `HD_VIDEOOUT_PARAM_SYSCAPS`，並檢查板端 HDAL 錯誤。 |
 | `MIPI_OUTPUT_SIZE_MISMATCH`、`MIPI_INPUT_SIZE_MISMATCH` | 回覆的 `width`、`height` 是 VideoOut 報告的實際尺寸。所有來源的輸入與輸出都應為 1280×480。 |
 | `MIPI_INPUT_FORMAT_MISMATCH` | 檢查輸入是否為 NV12 且沒有旋轉或鏡射。 |
+| `MIPI_FULL_RANGE_REQUIRED` | 啟用或切換 MIPI 時無法確認完整數值範圍。確認新版模組已載入，且 LCD0 開啟時 `cat /sys/module/disp_ifdsi_lcd1_nt35510/parameters/full_range` 回傳 `Y`。關閉 LCD0 後回傳 `N` 屬正常現象。 |
+| `MIPI_OSD_FORMAT_FAILED`、`MIPI_OSD_SIZE_FAILED`、`MIPI_OSD_ALPHA_FAILED` | 檢查 LCD0 的 FB0 能否使用 ARGB4444、1280×480 及逐像素透明度。 |
+| `MIPI_OSD_READ_FAILED`、`MIPI_OSD_LAYOUT_MISMATCH` | 確認 FB0 讀回格式與尺寸正確，原點為 (0,0)，未縮放。 |
+| `MIPI_OSD_ALLOC_FAILED`、`MIPI_OSD_FLUSH_FAILED` | 檢查 DDR0 是否有連續空間及快取操作是否成功。 |
+| `MIPI_OSD_INIT_FAILED`、`MIPI_OSD_ENABLE_FAILED`、`MIPI_OSD_DISABLE_FAILED` | 檢查 `nvt_fb.ko` 是否載入、FB0 是否已被占用，以及圖層開關的讀回值。 |
+| `MIPI_VIDEO_RELEASE_FAILED` | 切到 RAW 前無法歸還影像緩衝區。檢查 VB 的映射與釋放錯誤，再重試切換。 |
+| `DSI_STOP_FAILED` | 關閉失敗，原設定保留。查看 `output_route_active` 確認實際路徑。 |
+| `DSI_STOP_RESTORE_FAILED` | MIPI 已停止，清理或重開原路徑失敗。CFG 保留原設定，運行中退回 UVC。檢查板端錯誤後重試。 |
 | `OUTPUT_CFG_RESTART_REQUIRED` | 重啟 Liveview 載入剛上傳的 CFG，再重試。 |
 | `OUTPUT_CFG_SAVE_FAILED`、`OUTPUT_CFG_RESTORE_FAILED` | 檢查 CFG 寫入及實際路徑。後者代表原輸出也未能還原。 |
 
 遇到 HDAL 失敗時，`error` 指出失敗步驟，`result` 保存該次的錯誤值。若已恢復正常影像，之後的成功送幀會把 `dsi_error` 清為 0，仍應以當次 SET 回覆判定是否切換成功。
 
-## 每幀資料格式
+## RAW 每幀資料格式
 
 640×480 的 RAW16 原圖共有 307,200 個像素。每個像素有 2 個位元組，所以每列使用 1,280 個位置，480 列共 614,400 個有效位元組。
 
@@ -114,6 +130,20 @@ python -m thermal_toolkit.mipi_raw capture.bin decoded --format rgb888
 ## 板端驗收
 
 1. 分別以 30 和 60 FPS 重啟 Liveview，選擇雙輸出。依序切換 Normal Video、測試圖與五個 RAW 來源，確認接收端的有效尺寸一直是 1280×480，沒有資訊列。
-2. 使用已知輸入或同一影格的參照資料，確認新模組輸出 `R=G=B=原始位元組`。涵蓋 `00`、`01`、`10`、`80`、`EB`、`FE`、`FF` 等數值，檢查是否發生範圍縮放或截斷。即使三個分量相同，也要核對每列首尾及全部 307,200 個還原值。以 `0x1234` 確認先收到 `34`、再收到 `12`。`raw_mode=1` 只代表選用了 RAW 設定，無法區分新舊面板模組。
-3. 確認 MIPI 選 RAW 時，UVC 持續顯示正常熱影像。改選測試圖時兩路同時顯示該圖，UVC 為 640×480，MIPI 為 1280×480。
-4. 比對接收 FPS、`dsi_submitted`、`dsi_dropped` 和 `mipi_raw_skipped`。RAW 複製、準備或提交失敗可同時出現在後兩個計數中，請勿相加。檢查切換來源、結束 Liveview 與重啟時的緩衝區回收。
+2. 使用已知輸入或同一影格的參照資料，確認新模組輸出 `R=G=B=原始位元組`。涵蓋 `00`、`01`、`10`、`80`、`EB`、`FE`、`FF` 等數值，檢查是否發生範圍縮放或截斷。即使三個分量相同，也要核對每列首尾及全部 307,200 個還原值。以 `0x1234` 確認先收到 `34`、再收到 `12`。
+3. 送 `EXEC liveview TEST PATTERN 5`。每列取出 640 組資料，每組長度為 6 bytes。第 x 組從 0 開始計算，預期為 `00 00 00 v v v`，其中 `v = x % 256`。例如第 1 組全零，第 2 組為 `00 00 00 01 01 01`，最後一組為 `00 00 00 7F 7F 7F`。核對全部 480 列，特別留意 0、1、254、255 的邊界。
+4. 切回 Normal Video 並開啟偽彩，檢查全幀 307,200 個奇數位置的 R、G、B 是否全部為 0。偶數位置應保留色彩和方向。切換 RAW 後用包含非零低位元組的資料確認遮罩已解除，UVC 持續顯示正常熱影像。
+5. 在同一次 Liveview 讀兩次 `GET liveview status`，比較接收 FPS 和各計數的增量。`dsi_submitted` 是 HDAL 接受的次數，`dsi_overruns` 是 `dsi_dropped` 中送幀佇列已滿的次數。記錄 `dsi_restarts` 的增量以辨識非預期的重啟。RAW 複製、準備或提交失敗也可能計入 `mipi_raw_skipped`，請勿相加。
+6. 反覆切換 Normal Video → BPR RAW → Test Pattern 5 → NUC RAW → Normal Video。再以 RAW 啟動 Liveview，首次切回一般影像。檢查接收端持續同步、遮罩的奇偶位置和停止後的記憶體回收。
+7. 使用獨立電源，雙輸出且 UVC 正在預覽時拔掉 USB。用接收端檢查畫面更新及同步，接回後重新開啟預覽。分別以熱影像、測試圖及 RAW 重複測試。靜態測試圖需用接收端的幀計數確認傳輸，重連後核對 `output_route_active=2` 及來源。
+
+### 檢查接收端擷取檔
+
+從 MIPI 接收端匯出連續的 RGB888 有效資料，每幀 1,843,200 bytes，先去除封包和列尾填充。在韌體專案根目錄執行下列指令。第一行檢查 Test Pattern 5 的全部位置，第二行只檢查一般影像的奇數位置，偶數位置的偽彩另以原圖比對。
+
+```sh
+python tests/integration/check_mipi_video.py pattern5.rgb --pattern5
+python tests/integration/check_mipi_video.py normal.rgb
+```
+
+工具會列出第一個不符的影格、列、像素位置（均從 1 開始）和 RGB 值。請使用實際線路擷取檔。APP 的 NV12 緩衝區尚未套用硬體遮罩，UVC 及 RAW 也不使用這個排列。

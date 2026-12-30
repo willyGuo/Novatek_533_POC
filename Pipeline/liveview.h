@@ -29,6 +29,17 @@ static inline int liveview_fps_supported(long fps)
 
 void liveview_control_lock(void);
 void liveview_control_unlock(void);
+
+/* One corrected, unmirrored frame. Values retain any fractional NUC bits. */
+typedef struct {
+    unsigned x, y, value;
+} LIVEVIEW_RAW_POINT;
+typedef struct {
+    LIVEVIEW_RAW_POINT minimum, maximum, center;
+    unsigned counts_per_dn;
+} LIVEVIEW_RAW_POINTS;
+const char *liveview_read_raw_points(LIVEVIEW_RAW_POINTS *result);
+
 /* Call under the control lock for a manual reload or a committed upload.
  * Returns 0 when loaded, 1 when stopped, or -1 on reload failure. */
 int liveview_reload_uploaded_table(int is_bpr);
