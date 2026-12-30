@@ -74,7 +74,7 @@ request_id 為非零 UINT32，由 PC 遞增；同時等待的要求最多 8 個�
 | 指令 | 行為 |
 |---|---|
 | `HELLO` | 回報 `protocol:1`、RAW 尺寸與位元格式、`chunk`、`link_session` 及裝置能力。每次重新連線時重新握手，結束舊 RAW session。 |
-| `LIST system settings` | 回傳 36 項 Application CFG 及 Gamma／快門設定，共 38 項。Gamma 另附[預覽與 ISP CFG 保存資訊](application_command_api.md#isp-gamma-曲線)。 |
+| `LIST system settings` | 回傳 36 項 Application CFG 及 Gamma、快門、[CPLD Reset](application_command_api.md#cpld-reset) 三項即時設定，共 39 項。Gamma 另附[預覽與 ISP CFG 保存資訊](application_command_api.md#isp-gamma-曲線)。 |
 | `GET <module> <parameter>` | 讀取設定或狀態。 |
 | `SET <module> <parameter> <value>` | 驗證、保存 CFG 或套用 runtime 控制，回覆 value、apply 與 persistent。 |
 | `EXEC <module> <operation> [arguments...]` | 直接執行 RAW 擷取、NUC、TDC、FFC、Liveview restart 或 DFU。完整名稱與參數見 [API 2 指令表](application_command_api.md)。 |

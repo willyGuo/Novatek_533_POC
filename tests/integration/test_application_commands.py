@@ -92,7 +92,9 @@ int main(int argc,char **argv)
             fixture_settings[i]=(APP_CONFIG_SETTING){vcom_app_settings[i].key,"BPR","immediate",0,1,1};
         strcpy(fixture_values[i],"1");
     }
+    assert(!cpld_init());
     assert(!virtual_com_start());virtual_com_link_up();
+    rx("@6700 SET cpld reset HIGH\r\n");wait_reply(6700,"HELLO_REQUIRED");assert(!mock_reset);
     rx("@1 GET sensor temperature\r\n");wait_reply(1,"HELLO_REQUIRED");
     assert(!sensor_reads && !lens_reads);
     rx("@2 HELLO\r\n");wait_reply(2,"\"protocol\":1");assert(!strstr(reply,"command_api"));
@@ -100,6 +102,22 @@ int main(int argc,char **argv)
     assert(strstr(reply,"\"tdc_raw_calibration\":true") && strstr(reply,"\"tdc_sensor\":"));
     assert(strstr(reply,"\"tdc_capture_component\":true"));
     assert(strstr(reply,"\"sensor_vtemp\":true"));
+    rx("@6701 GET cpld reset\r\n");wait_reply(6701,"\"mode\":\"AUTO\"");
+    rx("@6702 SET cpld reset HIGH\r\n");wait_reply(6702,"\"level\":\"HIGH\"");assert(mock_reset);
+    uart_reset_option=2; cpld_menu_run(); assert(!mock_reset);
+    rx("@6703 GET cpld reset\r\n");wait_reply(6703,"\"mode\":\"LOW\"");
+    mock_gpio_fault=1;
+    rx("@6704 SET cpld reset HIGH\r\n");wait_reply(6704,"CPLD_GPIO_FAILED");
+    mock_gpio_fault=0;
+    rx("@6705 SET cpld reset high\r\n");wait_reply(6705,"INVALID_CPLD_MODE");
+    rx("@6706 SET cpld reset LOW extra\r\n");wait_reply(6706,"BAD_REQUEST");
+    rx("@6707 GET cpld reset\r\n");wait_reply(6707,"\"mode\":\"LOW\"");assert(!mock_reset);
+    uart_reset_option=3; cpld_menu_run(); assert(mock_reset);
+    rx("@6708 GET cpld reset\r\n");wait_reply(6708,"\"mode\":\"HIGH\"");
+    rx("@6709 SET cpld reset LOW\r\n");wait_reply(6709,"\"level\":\"LOW\"");assert(!mock_reset);
+    rx("@6710 SET cpld reset AUTO\r\n");wait_reply(6710,"\"mode\":\"AUTO\"");
+    rx("@6711 LIST cpld commands\r\n");wait_reply(6711,"GET cpld reset");
+    rx("@6712 LIST cpld settings\r\n");wait_reply(6712,"cpld_reset");
     rx("@760 LIST sensor commands\r\n");wait_reply(760,"GET sensor vtemp");
     rx("@761 GET sensor vtemp\r\n");wait_reply(761,"\"value\":49.2180");
     assert(strstr(reply,"\"parameter\":\"vtemp\"") && strstr(reply,"\"unit\":\"C\""));
@@ -310,6 +328,8 @@ int main(int argc,char **argv)
     int reads=sensor_reads;
     rx("@132 GET sensor temperature\r\n");wait_reply(132,"NUC_BUSY");assert(sensor_reads==reads);
     rx("@133 SET weighted_mapping enable 1\r\n");wait_reply(133,"NUC_BUSY");
+    rx("@6713 SET cpld reset HIGH\r\n");wait_reply(6713,"NUC_BUSY");
+    rx("@6714 GET cpld reset\r\n");wait_reply(6714,"\"level\":\"LOW\"");
     rx("@134 GET nuc enable\r\n");wait_reply(134,"\"value\":\"1\"");
     rx("@135 GET nuc status\r\n");wait_reply(135,"\"nuc_phase\":1");
     assert(nuc_phase==1);
@@ -339,6 +359,7 @@ int main(int argc,char **argv)
     rx("@6309 SET gamma preview 1.50 1\r\n");wait_reply(6309,"CFG_UPLOAD_BUSY");
     rx("@6310 SET gamma value 1.50 1\r\n");wait_reply(6310,"CFG_UPLOAD_BUSY");
     rx("@149 SET liveview fps 30\r\n");wait_reply(149,"CFG_UPLOAD_BUSY");
+    rx("@6715 SET cpld reset HIGH\r\n");wait_reply(6715,"CFG_UPLOAD_BUSY");assert(!mock_reset);
     rx("@150 GET liveview fps\r\n");wait_reply(150,"\"value\":\"60\"");
     assert(virtual_com_upload_busy());
     snprintf(line,sizeof(line),"@151 FILE ABORT %u\r\n",upload_token);
@@ -375,6 +396,7 @@ int main(int argc,char **argv)
     while(dfu_failed_event!=145) assert(!pthread_cond_timedwait(&cond,&lock,&until));
     assert(dfu_requests==1);pthread_mutex_unlock(&lock);
     virtual_com_stop();
+    cpld_deinit();
     FILE *out=fopen(argv[1],"wb");assert(out);assert(fwrite(wire,1,used,out)==used);fclose(out);
     puts("PASS: Application API 2 registry, settings, status, independent temperatures, workflows and rejection of retired commands");
     return 0;
@@ -502,6 +524,18 @@ def main():
     a = harness.index('int liveview_remote_status(')
     b = harness.index('const char *liveview_remote_nuc', a)
     harness = harness[:a] + STATUS + harness[b:]
+    menu = (ROOT / "Control/Menu/liveview_menu.c").read_text(encoding="utf-8")
+    assert "8. CPLD Reset control" in menu
+    uart = menu[menu.index("static void print_cpld_status"):menu.index("static int liveview_shutter_control")]
+    harness += r'''
+#include "Control/Menu/menu.h"
+static int uart_reset_option;
+static int read_uart_reset(void) {
+    int option=uart_reset_option;
+    uart_reset_option=0;
+    return option;
+}
+''' + uart.replace("menu_read_option()", "read_uart_reset()")
     harness = harness.replace('int liveview_remote_gamma(int enabled) {stage=enabled;++actions;return 0;}',
                               'int liveview_remote_gamma(int enabled) {gamma_enabled=enabled;stage=enabled;++actions;return 0;}')
     harness = harness.replace('int liveview_remote_shutter(int open) {stage=open;++actions;return 0;}',
@@ -516,7 +550,7 @@ def main():
         isp.write_bytes(profile.read_bytes())
         sources = ["Enhancement/Gamma/gamma.c", "Enhancement/Gamma/gamma_profile.c",
                    "tests/mocks/isp_gamma.c", "Control/VirtualCOM/virtual_com.c", "Control/VirtualCOM/command_json.c", "Control/API/application_command.c",
-                   "Control/VirtualCOM/command.c", "Control/VirtualCOM/vcom_protocol.c",
+                   "Control/VirtualCOM/command.c", "Control/VirtualCOM/vcom_protocol.c", "Device/CPLD/cpld.c",
                    "Control/VirtualCOM/cfg_upload.c", "Config/config_file.c"]
         subprocess.run([compiler, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                         f'-DNUC_DIR="{tmp.as_posix()}/nuc"', f'-DBPR_DPC_PATH="{tmp.as_posix()}/dpc.bin"',
@@ -548,7 +582,19 @@ def main():
         schema = replies[101]["settings"]
         assert next(s for s in schema if s["key"] == "gamma")["curve"]["saved_value"] == 0.7
         assert next(s for s in schema if s["key"] == "bpr_correction")["scope"] == "static"
-        assert len(schema) == 38 and sum(item["persistent"] for item in schema) == 36
+        assert len(schema) == 39 and sum(item["persistent"] for item in schema) == 36
+        assert "cpld" in replies[100]["modules"]
+        reset = next(s for s in schema if s["key"] == "cpld_reset")
+        assert replies[6712]["settings"] == [reset] and reset["group"] == "Liveview"
+        reset_commands = {"GET cpld reset", "SET cpld reset <AUTO|LOW|HIGH>"}
+        assert set(replies[6711]["commands"]) == reset_commands | {"LIST cpld commands", "LIST cpld settings"}
+        assert reset_commands.issubset(replies[102]["commands"])
+        for request, mode, level in ((6701,"AUTO","LOW"), (6702,"HIGH","HIGH"), (6703,"LOW","LOW"),
+                                     (6708,"HIGH","HIGH"), (6709,"LOW","LOW"), (6710,"AUTO","LOW")):
+            state = replies[request]
+            assert state["value"] == state["mode"] == mode and state["level"] == level
+            assert state["delay_ms"] == 100 and not state["pending"] and not state["persistent"]
+            assert state["apply"] == "runtime_only" and state["key"] == "cpld_reset"
         assert {item["key"] for item in schema if item["key"].startswith("mipi_")} == {"mipi_source"}
         route = next(item for item in schema if item["key"] == "output_route")
         assert (route["module"], route["parameter"], route["min"], route["max"], route["apply"]) == ("liveview","output_route",0,2,"frame")
@@ -610,7 +656,7 @@ def main():
                 assert result["persistent"] is bool(write)
                 assert result["apply"] == ("immediate" if write else "runtime_only")
         print("PASS: ATTO640 sensor commands, timing limits, replies and error names")
-        print("PASS: 38 setting descriptors, exact 36-CFG coverage and binary CRC/header")
+        print("PASS: UART and Virtual COM CPLD control, 39 settings, exact 36-CFG coverage and binary CRC/header")
 
 
 if __name__ == "__main__":

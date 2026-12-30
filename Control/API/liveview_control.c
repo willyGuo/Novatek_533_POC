@@ -20,6 +20,7 @@
 #include "../../Correction/NUC/nuc.h"
 #include "../../Enhancement/Gamma/gamma.h"
 #include "../../Device/Shutter/shutter.h"
+#include "../../Device/CPLD/cpld.h"
 #include "../../Pipeline/Output/output_route.h"
 #include "../../Pipeline/Processing/test_pattern.h"
 
@@ -32,14 +33,18 @@ int liveview_remote_status(char *out,size_t capacity)
     const char *shutter = shutter_state == GPIO_SHUTTER_OPEN ? "open" :
         shutter_state == GPIO_SHUTTER_CLOSED ? "closed" : "unknown";
     OUTPUT_ROUTE_STATUS display = output_route_status();
+    CPLD_STATUS reset;
+    cpld_control(NULL, &reset);
     int n=snprintf(out,capacity,"{\"ok\":true,\"liveview\":%s,\"fps\":%u,\"liveview_mirror\":%d,\"pseudo_color_mode\":%d,\"agc\":\"%s\",\"gamma\":%s,\"ffc\":%s,\"ffc_ready\":%s,\"capture_busy\":%s,"
         "\"output_route_active\":%d,\"dsi_submitted\":%u,\"dsi_dropped\":%u,\"dsi_overruns\":%u,\"dsi_restarts\":%u,\"dsi_error\":%d,\"test_pattern\":%u,\"mipi_source_active\":%u,\"mipi_raw_skipped\":%u,"
+        "\"cpld_mode\":\"%s\",\"cpld_level\":\"%s\",\"cpld_pending\":%s,"
         "\"nuc_active\":%s,\"nuc_table_loaded\":%s,\"nuc_phase\":%d,"
         "\"recording\":%s,\"shutter\":\"%s\",\"shutter_calibrating\":%s,\"saved\":%llu,\"skipped\":%llu,\"target\":%llu,\"reason\":\"%s\"}",
         running?"true":"false",liveview_get_fps(),liveview_get_mirror(),pseudo_get_mode(),agc_mode_name(agc_mode_get()),gamma_is_enabled()?"true":"false",ffc_is_enabled()?"true":"false",
         ffc_table_is_ready()?"true":"false",raw.capture_busy?"true":"false",
         display.route,display.submitted,display.dropped,display.overruns,display.restarts,display.error,display_test_pattern_get(),
         display.mipi_source,display.raw_skipped,
+        reset.mode, reset.level, reset.pending ? "true" : "false",
         running && nuc_is_enabled() && !liveview_manual_calibration_busy()?"true":"false",
         running && nuc_table_is_loaded()?"true":"false",nuc_calibration_phase(),
         raw.active?"true":"false",shutter,

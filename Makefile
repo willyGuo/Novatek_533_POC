@@ -70,6 +70,7 @@ SRC += \
 	Correction/FFC/ffc.c \
 	Correction/NUC/nuc.c \
 	Correction/TDC/tdc.c \
+	Device/CPLD/cpld.c \
 	Device/Sensor/ATTO640/atto640_register.c \
 	Device/SensorTemp/sensor_temp.c \
 	Device/SensorTemp/vtemp_d.c \

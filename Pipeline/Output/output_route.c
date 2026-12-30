@@ -1,6 +1,7 @@
 #include "output_route.h"
 #include "DSI/dsi_output.h"
 #include "DSI/mipi_raw.h"
+#include "../../Device/CPLD/cpld.h"
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -262,6 +263,17 @@ int output_route_push_raw(const HD_VIDEO_FRAME *frame, unsigned ticket)
 void output_route_raw_failed(unsigned ticket, HD_RESULT error)
 {
     if ((ticket & MIPI_SOURCE_MASK) && error != HD_OK) (void)deliver(NULL, ticket, 0, error);
+}
+
+void output_route_request_stop(void)
+{
+    pthread_mutex_lock(&lock);
+    /* Invalidate in-flight frames so they cannot rearm the reset timer.
+     * Keep scanout buffers until Stop and retry any failed GPIO write there. */
+    __atomic_store_n(&active_ticket, 0, __ATOMIC_RELEASE);
+    output.last_full_ms = 0;
+    (void)cpld_dsi_stop();
+    pthread_mutex_unlock(&lock);
 }
 
 HD_RESULT output_route_stop(void)

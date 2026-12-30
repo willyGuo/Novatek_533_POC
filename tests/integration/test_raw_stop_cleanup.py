@@ -49,6 +49,8 @@ static int stop_requested, waiter_created, waiter_exited, encoder_quiescent, yuv
 static pthread_mutex_t waiter_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t waiter_cond=PTHREAD_COND_INITIALIZER;
 static VIDEO_LIVEVIEW *active_stream;
+static int dsi_stop_requested;
+static void output_route_request_stop(void) { dsi_stop_requested=1; }
 static void nuc_calibration_cancel(void) {}
 static void raw_recording_stop(const char *reason) { assert(reason); }
 static void liveview_finish_ffc_test(int result) { assert(result==-1); }
@@ -61,7 +63,7 @@ static void uvc_output_request_stop(UVC_OUTPUT *output) {
 }
 static HD_RESULT uvc_output_stop(UVC_OUTPUT *output) {
     (void)output; ++output_stops;
-    assert(stop_requested && (!waiter_created || waiter_exited));
+    assert(dsi_stop_requested && stop_requested && (!waiter_created || waiter_exited));
     if (fail_output) return -10;
     encoder_quiescent=1;
     return HD_OK;
@@ -128,6 +130,7 @@ static void *waiting_display(void *unused) {
     (void)unused;
     pthread_mutex_lock(&waiter_lock);
     while (!stop_requested) pthread_cond_wait(&waiter_cond,&waiter_lock);
+    assert(dsi_stop_requested);
     waiter_exited=1;
     pthread_mutex_unlock(&waiter_lock);
     return NULL;
@@ -145,7 +148,7 @@ static void set_running(LIVEVIEW_CONTEXT *ctx) {
     fail_output=fail_vpe=fail_cap=fail_rawall=fail_close=0;
     rawall_stops=frees=closes=output_stops=cap_stops=0;
     module_exits=mem_exits=common_exits=0;
-    stop_requested=waiter_created=waiter_exited=encoder_quiescent=yuv_releases=0;
+    dsi_stop_requested=stop_requested=waiter_created=waiter_exited=encoder_quiescent=yuv_releases=0;
 }
 static void assert_retained(const LIVEVIEW_CONTEXT *ctx) {
     assert(!ctx->running && ctx->thermal_frame_created && ctx->proc_started);

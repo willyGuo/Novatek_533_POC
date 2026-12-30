@@ -2,6 +2,7 @@
 #include "dsi_output.h"
 #include "dsi_video.h"
 #include "mipi_format.h"
+#include "../../../Device/CPLD/cpld.h"
 #include "vendor_videoout.h"
 #include <stdio.h>
 
@@ -176,6 +177,8 @@ int dsi_output_started(void)
  * must not allow Liveview to free a pool still referenced by the display. */
 HD_RESULT dsi_output_stop(void)
 {
+    /* Cancel a pending release before HDAL can block in Stop. */
+    int reset_error = cpld_dsi_stop();
     HD_RESULT ret;
     if (output.started) {
         ret = hd_videoout_stop(output.path);
@@ -201,13 +204,15 @@ HD_RESULT dsi_output_stop(void)
         if (ret != HD_OK) return ret;
         output.initialized = 0;
     }
-    return HD_OK;
+    return reset_error ? HD_ERR_NG : HD_OK;
 }
 
 HD_RESULT dsi_output_start(int raw, OUTPUT_ERROR *error)
 {
     HD_VIDEOOUT_MODE mode = {0};
     HD_VIDEOOUT_IN input = {0};
+    if (cpld_dsi_start() != 0)
+        return fail_setup(error, "CPLD_RESET_FAILED", HD_ERR_NG);
     HD_RESULT ret = hd_videoout_init();
     if (ret != HD_OK) return fail_setup(error, "DSI_INIT_FAILED", ret);
     output.initialized = 1;
@@ -267,6 +272,7 @@ HD_RESULT dsi_output_start(int raw, OUTPUT_ERROR *error)
 HD_RESULT dsi_output_push(const HD_VIDEO_FRAME *frame, unsigned pattern, int *queue_full)
 {
     *queue_full = 0;
+    if (cpld_reset_failed()) return HD_ERR_NG;
     const unsigned width = output.raw ? MIPI_WIDTH : MIPI_IMAGE_WIDTH;
     if (!output.started || !frame || frame->pxlfmt != HD_VIDEO_PXLFMT_YUV420 ||
         frame->dim.w != width || frame->dim.h != MIPI_HEIGHT ||
@@ -289,6 +295,7 @@ HD_RESULT dsi_output_push(const HD_VIDEO_FRAME *frame, unsigned pattern, int *qu
         if (ret != HD_OK) return ret;
     }
     HD_RESULT ret = hd_videoout_push_in_buf(output.path, &display, NULL, 0);
+    if (ret == HD_OK) cpld_frame_submitted();
     *queue_full = ret == HD_ERR_OVERRUN;
     return ret;
 }

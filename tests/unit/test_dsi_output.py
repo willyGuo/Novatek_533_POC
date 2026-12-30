@@ -351,6 +351,40 @@ static int hd_videoout_push_in_buf(int handle,HD_VIDEO_FRAME *frame,void *dst,in
 }
 #include "Pipeline/Output/DSI/dsi_output.c"
 
+/* The route-stall clock is simulated in output_route.c. The independent
+ * CPLD timer uses a real pthread and must fire even if frames stop arriving. */
+#undef clock_gettime
+static int reset_fd, fail_open;
+static _Atomic int reset_level, high_count, fail_high;
+static uint64_t high_at;
+
+static uint64_t monotonic_us(void) {
+    struct timespec now;
+    assert(!clock_gettime(CLOCK_MONOTONIC,&now));
+    return (uint64_t)now.tv_sec*1000000 + now.tv_nsec/1000;
+}
+int gpio_open_output(unsigned line,int initial) {
+    assert(line==163 && initial==0 && !reset_fd);
+    if (fail_open) return -1;
+    reset_level=0;
+    return reset_fd=71;
+}
+int gpio_set_value(int fd,int value) {
+    assert(fd==71 && reset_fd==fd);
+    if (value) {
+        assert(!reset_level);
+        if (fail_high) return -1;
+        high_at=monotonic_us();
+        ++high_count;
+    }
+    reset_level=value;
+    return 0;
+}
+void gpio_close(int fd) {
+    assert(fd==71 && fd==reset_fd && !reset_level);
+    reset_fd=0;
+}
+
 static OUTPUT_ERROR switch_error;
 static int set_route(int route, int source) {
     return output_route_set(route, source, &switch_error);
@@ -484,6 +518,134 @@ static void fill_raw(uint8_t *dst) {
         pixels[i]=(uint16_t)(0x1234U + i*197U);
 }
 
+static void expect_release(uint64_t first, int count) {
+    while (!reset_level && monotonic_us()-first<1000000) usleep(1000);
+    assert(reset_level==1 && high_count==count);
+    /* Allow for host clock granularity. */
+    assert(high_at>=first+98000 && high_at<first+1000000);
+    printf("CPLD host release %llu us after frame submission started\n",
+           (unsigned long long)(high_at-first));
+}
+
+static void reset_command(const char *request, const char *mode, int high, int pending) {
+    CPLD_STATUS s;
+    assert(!cpld_control(request,&s));
+    assert(!strcmp(s.mode,mode) && !strcmp(s.level,high ? "HIGH" : "LOW"));
+    assert(s.delay_ms==100 && s.pending==pending && reset_level==high);
+}
+
+static void check_manual_reset(HD_VIDEO_FRAME *frame) {
+    int count=high_count;
+    /* Hold reset during the first submission, including across RAW changes. */
+    reset_command("LOW","LOW",0,0);
+    assert(!normal_route(2) && push_video(frame) && !set_route(1,3));
+    usleep(130000);
+    reset_command(NULL,"LOW",0,0);
+    assert(high_count==count);
+    reset_command("AUTO","AUTO",1,0); /* Deadline already passed. */
+    assert(high_count==++count);
+    reset_command("HIGH","HIGH",1,0);
+    output_route_request_stop();
+    assert(!output_route_stop() && !normal_route(0));
+    reset_command(NULL,"HIGH",1,0);
+    assert(!normal_route(1) && push_video(frame));
+    usleep(130000);
+    reset_command(NULL,"HIGH",1,0);
+    reset_command("AUTO","AUTO",1,0);
+    assert(high_count==count); /* No low pulse or redundant High. */
+    assert(!output_route_stop() && !reset_level);
+
+    /* Manual commands cancel a pending Auto edge, even at the same level. */
+    assert(!normal_route(2) && push_video(frame));
+    reset_command(NULL,"AUTO",0,1);
+    reset_command("LOW","LOW",0,0);
+    assert(push_video(frame) && !normal_route(1));
+    usleep(130000);
+    assert(!reset_level && high_count==count);
+    assert(!normal_route(0) && !normal_route(2) && push_video(frame));
+    reset_command(NULL,"LOW",0,0);
+    reset_command("AUTO","AUTO",0,1);
+    reset_command("HIGH","HIGH",1,0);
+    assert(high_count==++count);
+    usleep(130000);
+    assert(!output_route_stop() && reset_level && high_count==count);
+    reset_command("AUTO","AUTO",0,0); /* No active session. */
+
+    /* A rejected manual write must leave the original timer running. */
+    assert(!normal_route(2));
+    uint64_t first=monotonic_us();
+    assert(push_video(frame));
+    CPLD_STATUS status;
+    fail_high=1;
+    assert(!strcmp(cpld_control("HIGH",&status),"CPLD_GPIO_FAILED"));
+    fail_high=0;
+    assert(status.pending && !strcmp(status.mode,"AUTO"));
+    expect_release(first,++count);
+    assert(!output_route_stop());
+    puts("PASS: manual GPIO overrides persist across DSI sessions and AUTO uses the original deadline");
+}
+
+static void check_cpld(HD_VIDEO_FRAME *frame) {
+    int count=high_count;
+    assert(!reset_level && !normal_route(2));
+    push_error=HD_ERR_OVERRUN;
+    assert(!push_video(frame));
+    push_error=-11;
+    assert(!push_video(frame));
+    push_error=0;
+    usleep(130000);
+    assert(!reset_level && high_count==count);
+
+    uint64_t first=monotonic_us();
+    assert(push_video(frame) && !reset_level);
+    assert(push_video(frame) && !reset_level);
+    assert(!normal_route(1) && !set_route(2,3));
+    /* Switching to RAW before the timeout must not cancel the video timer. */
+    expect_release(first,++count);
+    assert(!set_route(1,5) && !normal_route(2));
+    output_route_video_changed();
+    assert(push_video(frame) && reset_level==1 && high_count==count);
+    assert(!normal_route(0) && !reset_level && reset_fd==71);
+
+    /* Stop during the delay. A stale timer must not release a new session. */
+    assert(!normal_route(1) && push_video(frame) && !reset_level);
+    assert(!normal_route(0) && !set_route(2,3));
+    usleep(130000);
+    assert(!reset_level && high_count==count);
+    HD_VIDEO_FRAME cap={.count=0x123456789ULL,.timestamp=25383333};
+    uint8_t *dst;
+    while (!(dst=mipi_raw_reserve(output_mipi_ticket(),&cap))) usleep(1000);
+    fill_raw(dst);
+    first=monotonic_us();
+    mipi_raw_finish(0);
+    expect_release(first,++count);
+    assert(!output_route_stop() && !reset_level);
+
+    /* A Liveview Stop may spend longer than the delay draining USB. */
+    assert(!normal_route(2) && push_video(frame));
+    unsigned stale=output_mipi_ticket();
+    output_route_request_stop();
+    assert(!output_mipi_ticket() && !output_route_push_dsi(frame,stale,0));
+    usleep(130000);
+    assert(!reset_level && high_count==count);
+    assert(!output_route_stop());
+
+    /* An asynchronous GPIO failure uses the normal DSI hard-error fallback. */
+    fail_high=1;
+    assert(!normal_route(2) && push_video(frame));
+    first=monotonic_us();
+    while (!cpld_reset_failed() && monotonic_us()-first<1000000) usleep(1000);
+    assert(cpld_reset_failed());
+    for (int i=0;i<30;i++) assert(!push_video(frame));
+    assert(!output_route_get() && !reset_level && !state && high_count==count);
+    fail_high=0;
+    assert(!normal_route(2) && push_video(frame) && !output_route_stop());
+    cpld_deinit();
+    usleep(120000);
+    assert(!reset_fd && high_count==count);
+    puts("PASS: L_GPIO(3) first accepted video/RAW + 100 ms, hot switching, cancellation and faults");
+}
+
 static void check_raw(HD_VIDEO_FRAME *frame) {
     assert(!normal_route(2));
     unsigned opens=init_calls;
@@ -583,7 +745,10 @@ static void check_recovery(HD_VIDEO_FRAME *frame)
     assert(!normal_route(2) && push_video(frame));
     unmap_fail=1;
     assert(normal_route(0)==-9 && !strcmp(switch_error.code,"DSI_STOP_FAILED"));
+    int count=high_count;
+    uint64_t first=monotonic_us();
     assert(output_route_get()==2 && push_video(frame));
+    expect_release(first,++count);
     unsigned opens=init_calls;
     unsigned ticket=output_mipi_ticket();
     push_error=HD_ERR_OVERRUN;
@@ -598,13 +763,16 @@ static void check_recovery(HD_VIDEO_FRAME *frame)
     assert(!push_video(frame));
     while (__atomic_load_n(&hold_stop,__ATOMIC_ACQUIRE)!=2) usleep(1000);
     /* A slow HDAL stop cannot block the normal UVC producer. */
+    assert(!reset_level);
     assert(output_route_targets(output_route_get(),1).uvc && !push_video(frame));
     __atomic_store_n(&hold_stop,0,__ATOMIC_RELEASE);
     while (!output_route_status().restarts) usleep(1000);
     assert(init_calls==opens+1 && output_route_get()==2 && output_mipi_ticket()!=ticket);
     push_error=0;
-    assert(!output_route_push_dsi(frame,ticket,0));
+    assert(!output_route_push_dsi(frame,ticket,0) && !reset_level);
+    first=monotonic_us();
     assert(push_video(frame) && !output_route_status().error);
+    expect_release(first,++count);
     assert(!output_route_stop() && !output_route_status().restarts);
     /* A failure before the HDAL push is a hard failure even for -55. */
     assert(!set_route(2,3));
@@ -721,6 +889,11 @@ int main(void) {
         .loff={672,688},.phy_addr={4112,400018},.timestamp=731,.count=65,.p_next=&frame};
     original=&frame;
     for (unsigned i=0;i<sizeof(image);i++) image[i]=(uint8_t)(i*53+i/127);
+    fail_open=1;
+    assert(cpld_init()<0 && normal_route(2)<0 && !strcmp(switch_error.code,"CPLD_RESET_FAILED"));
+    assert(!init_calls && !output_route_get());
+    fail_open=0;
+    assert(!cpld_init() && reset_fd==71 && !reset_level);
     assert(!normal_route(0) && !push_video(&frame) && !init_calls);
     assert(normal_route(-1)<0 && normal_route(3)<0 && !init_calls);
     set_range('Y');
@@ -779,6 +952,8 @@ int main(void) {
     check_raw_recovery(0);
     check_raw_recovery(1);
     for (int mode=FAIL_VB;mode<=FAIL_PUSH;mode++) check_raw_failure(mode);
+    check_manual_reset(&frame);
+    check_cpld(&frame);
     puts("PASS: video and RAW recover on next push after queue overruns, hard failures retire the worker");
     puts("PASS: LCD0 setup, nonblocking NV12, route switches, failed start/stop recovery and UVC fallback");
     return 0;
@@ -803,6 +978,7 @@ def main():
                         encoding="utf-8")
         subprocess.run([compiler, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-I", str(tmp), "-I", str(ROOT), str(unit),
+                        str(ROOT / "Device/CPLD/cpld.c"),
                         str(ROOT / "Pipeline/Output/output_route.c"),
                         "-pthread", "-o", str(exe)],
                        env=env, check=True)

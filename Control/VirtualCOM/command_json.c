@@ -7,6 +7,7 @@
 #include "../API/application_command.h"
 
 #include "../../Config/app_config.h"
+#include "../../Device/CPLD/cpld.h"
 
 #include "../../Correction/TDC/tdc_diagnostic.h"
 
@@ -129,6 +130,28 @@ const char *app_gamma_json(const VCOM_APP_COMMAND *cmd, char *out, size_t capaci
     return NULL;
 }
 
+/* GET, SET and the settings list share one atomic mode/level snapshot. */
+static int append_cpld_fields(char *out,size_t capacity,size_t *used,const CPLD_STATUS *s)
+{
+    return app_append(out,capacity,used,
+        "\"key\":\"cpld_reset\",\"module\":\"cpld\",\"parameter\":\"reset\","
+        "\"value\":\"%s\",\"mode\":\"%s\",\"level\":\"%s\",\"delay_ms\":%u,"
+        "\"pending\":%s,\"apply\":\"runtime_only\",\"persistent\":false",
+        s->mode,s->mode,s->level,s->delay_ms,s->pending ? "true" : "false");
+}
+
+const char *app_cpld_json(const char *request,char *out,size_t capacity)
+{
+    CPLD_STATUS status;
+    const char *error = cpld_control(request,&status);
+    if (error) return error;
+    size_t used=0;
+    if (app_append(out,capacity,&used,"{\"ok\":true,") ||
+        append_cpld_fields(out,capacity,&used,&status) ||
+        app_append(out,capacity,&used,"}")) return "CPLD_RESPONSE_FAILED";
+    return NULL;
+}
+
 static int app_runtime_json(char *out,size_t capacity,size_t *used,const char *module,int *first)
 {
     char value[32];
@@ -154,6 +177,12 @@ int app_list_settings(const char *module,char *out,size_t capacity)
     }
     if ((all || !strcmp(module,"gamma")) && app_runtime_json(out,capacity,&used,"gamma",&first)) return -1;
     if ((all || !strcmp(module,"shutter")) && app_runtime_json(out,capacity,&used,"shutter",&first)) return -1;
+    if (all || !strcmp(module,"cpld")) {
+        CPLD_STATUS status;
+        cpld_control(NULL,&status);
+        if (app_append(out,capacity,&used,"%s{\"group\":\"Liveview\",\"min\":0,\"max\":2,\"step\":1,",first ? "" : ",") ||
+            append_cpld_fields(out,capacity,&used,&status) || app_append(out,capacity,&used,"}")) return -1;
+    }
     return app_append(out,capacity,&used,"]}");
 }
 static const char *const app_read_commands[] = {
@@ -161,6 +190,7 @@ static const char *const app_read_commands[] = {
     "GET raw points", "GET tdc diagnostic", "GET liveview tone_curve",
     "GET gamma value", "SET gamma preview <value|keep> [enable]", "SET gamma value <value|keep> [enable]",
     "GET gamma enable", "SET gamma enable <value>", "GET shutter state", "SET shutter state <value>",
+    "GET cpld reset", "SET cpld reset <AUTO|LOW|HIGH>",
     "GET sensor temperature", "GET sensor vtemp", "GET lens temperature",
 };
 static const char *const app_file_commands[] = {
@@ -290,7 +320,7 @@ int app_status_json(const char *module,char *out,size_t capacity)
     }
     const char *const liveview[]={"liveview","fps","liveview_mirror","pseudo_color_mode",
         "output_route_active","dsi_submitted","dsi_dropped","dsi_overruns","dsi_restarts","dsi_error","test_pattern",
-        "mipi_source_active","mipi_raw_skipped",NULL};
+        "mipi_source_active","mipi_raw_skipped","cpld_mode","cpld_level","cpld_pending",NULL};
     const char *const nuc[]={"nuc_active","nuc_table_loaded","nuc_phase",NULL};
     const char *const ffc[]={"ffc","ffc_ready","shutter_calibrating",NULL};
     const char *const raw[]={"capture_busy","recording","saved","skipped","target","reason",NULL};

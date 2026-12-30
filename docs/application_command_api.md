@@ -13,7 +13,7 @@ Action 與 operation 大寫；module、parameter 小寫，完整名稱保留底�
 
 ## 設定參數
 
-下表 36 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 36 項及 Gamma、快門兩個即時開關，共 38 項。Gamma 項目另以 `curve` 回報 ISP 曲線。
+下表 36 項均支援 GET／SET。GET 回傳保存值。SET 驗證、保存並依各欄位的套用方式更新。`LIST system settings` 回傳這 36 項及 Gamma、快門、CPLD Reset 三項即時控制，共 39 項。Gamma 項目另以 `curve` 回報 ISP 曲線。
 
 CFG 已完整保存時，重複 SET 相同值會略過檔案重寫，仍會按原規則套用設定。例如 MIPI 啟動失敗而暫時使用 UVC 時，再送一次 `SET liveview output_route 2` 可重試雙輸出。若開機時 CFG 缺欄位或有無效值，下一次成功寫入會補存完整設定。上傳新 CFG 後仍須重啟 Liveview 才能個別寫入。
 
@@ -89,8 +89,22 @@ SET percentile_linear percentile_high 99
 | `SET gamma enable <value>` | value 為 0／1，立即套用，重啟重新採用 ISP CFG |
 | `GET shutter state` | GPIO 回報的 `open`、`closed` 或 `unknown` |
 | `SET shutter state <value>` | value 為 OPEN／CLOSE，立即控制快門 |
+| `GET cpld reset` | 查詢 NT533 的 L_GPIO(3) 模式、輸出電位及計時狀態 |
+| `SET cpld reset <value>` | 可用 AUTO、LOW、HIGH。即使 DSI 未啟動也可控制 |
 
-這兩項回覆 `persistent:false`、`apply:runtime_only`，不保存至 Application CFG。
+以上即時控制回覆 `persistent:false`、`apply:runtime_only`，不保存至 Application CFG。
+
+### CPLD Reset
+
+`LIST cpld settings` 和 `LIST system settings` 使用 `key=cpld_reset`。GET 和 SET 成功時回報同一時間點的模式與電位。例如第一幀成功提交後，100 ms 尚未到期時的回覆如下。
+
+```json
+{"ok":true,"key":"cpld_reset","module":"cpld","parameter":"reset","value":"AUTO","mode":"AUTO","level":"LOW","delay_ms":100,"pending":true,"apply":"runtime_only","persistent":false}
+```
+
+`level` 表示軟體記錄的輸出電位。未取得 GPIO 或自動切換失敗時為 `UNKNOWN`。實際電壓需另行量測。`GET liveview status` 和 `GET system status` 也會回報 `cpld_mode`、`cpld_level`、`cpld_pending`。
+
+手動設定不受 DSI 啟停影響，直到切回 AUTO 或重啟 APP。NT533 沿用本輪首幀的起算時間，詳見 [CPLD Reset 時序](mipi_raw.md#cpld-reset-時序)。模式名稱錯誤回覆 `INVALID_CPLD_MODE`，GPIO 或計時失敗回覆 `CPLD_GPIO_FAILED` 或 `CPLD_TIMER_FAILED`。SET 失敗時保留原控制模式。
 
 ## ISP Gamma 曲線
 

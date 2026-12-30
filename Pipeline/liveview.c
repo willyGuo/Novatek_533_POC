@@ -571,6 +571,7 @@ static HD_RESULT liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)
 	VIDEO_LIVEVIEW *stream = ctx->stream;
 	HD_RESULT ret;
 
+	output_route_request_stop();
 	nuc_calibration_cancel();
 	raw_recording_stop("Liveview stopped");
 	ctx->running = 0; /* Retained resources block Start until cleanup succeeds. */

@@ -23,6 +23,8 @@ unsigned output_mipi_ticket(void);
 void output_route_video_changed(void);
 int output_route_get(void);
 OUTPUT_ROUTE_STATUS output_route_status(void);
+/* Cancel pending DSI work before waiting for producers and USB to drain. */
+void output_route_request_stop(void);
 HD_RESULT output_route_stop(void);
 
 /* Take one snapshot per display frame. Keep USB/CDC open in DSI Only. */

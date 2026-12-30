@@ -40,6 +40,33 @@ GET liveview status
 
 改送 BPR 用 `SET liveview mipi_source 5`。恢復正常影像用 `SET liveview mipi_source 0`。來源會存入 APP CFG。UVC 和 MIPI 共用 **Liveview → FPS**，可設為 30 或 60，重啟 Liveview 後生效。舊 CFG 的獨立 RAW 幀率會被忽略，下次保存時移除。兩路從同一批影格取樣，校正停頓、封裝忙碌、提交或接收失敗仍會影響實收幀率。這項設定不改變 DSI 掃描時脈。
 
+## CPLD Reset 時序
+
+NT533 透過 `L_GPIO(3)`（`/dev/gpiochip0` 第 163 線）控制 DSI 轉 CSI 的 CPLD。Low 代表重置，High 代表解除重置。
+
+### 自動模式
+
+1. APP 啟動時預設為 AUTO，以 Low 取得 GPIO。UVC Only 或 DSI 尚未成功提交影格時，持續保持 Low。
+2. 一般影像、Test Pattern 或 RAW 的第一幀使 `hd_videoout_push_in_buf()` 回傳 `HD_OK` 時，背景計時器開始計時，100 ms 後輸出 High。計時期間照常送幀，佇列滿和提交失敗都不會啟動計時。
+3. DSI Only 和雙輸出互切，或切換影像來源，均保留原計時與電位。關閉 DSI、停止 Liveview 或因佇列持續滿載而重啟 LCD0 時，取消計時並拉 Low。重新啟動後，以新一輪首幀成功提交為準。
+
+若 APP 啟動時未取得 GPIO，UVC 仍可使用，啟用 DSI 或設定 Reset 時會重試。若自動拉 High 失敗，後續送幀會回報錯誤，沿用連續 30 次失敗後退回 UVC 的處理。
+
+### 手動測試
+
+可以在 DSI 停止時先由 UART 或 Virtual COM 設定電位。切換模式不會重啟影像串流。手動設定成功會取消待執行的自動切換。DSI 和 Liveview 啟停、LCD0 背景復原、切換來源或重新連接 Virtual COM 都會保留手動電位。正常結束 APP 時會嘗試拉 Low 再釋放 GPIO。手動模式不寫入 CFG。
+
+| UART 的 Liveview → 8 | Virtual COM 指令 | 結果 |
+|---|---|---|
+| 1. Auto | `SET cpld reset AUTO` | 回到本輪 DSI 的自動時序 |
+| 2. Force LOW | `SET cpld reset LOW` | 立即拉 Low 並維持重置 |
+| 3. Force HIGH | `SET cpld reset HIGH` | 立即拉 High 並解除重置 |
+| 查看選單狀態 | `GET cpld reset` | 查詢模式、軟體記錄的電位和計時狀態 |
+
+例如先設 LOW 再開始送 DSI，第 500 ms 手動設 HIGH，可觀察 NT539 能否開始收幀。此時切回 AUTO 會保持 High。若首幀提交後第 30 ms 就切回 AUTO，腳位會保持或回到 Low，等剩餘約 70 ms 後拉 High。未送出第一幀或已停止 DSI 時切回 AUTO 會拉 Low。
+
+板端請先確認 pinmux，以及 APP 取得 GPIO 前的上電電位。100 ms 從 HDAL 接受影格起算。可用示波器比對 DSI 訊號與 Reset 上升緣，並在 NT539 確認 CSI 收幀，兩端實際時序需以量測為準。
+
 ## 板端整合
 
 - 此專案的 `Driver/Display/panel.c` 和 `Driver/Display/dispdev_ifdsi.c` 是同一組 Linux NT35510 面板驅動原始碼。在對應 SDK 的工作副本，將這兩份檔放入 `code/hdal/ext_devices/panel/display_panel/disp_ifdsi_lcd1_nt35510/`，沿用 SDK 的 Makefile、panel_ver.c 及公共標頭。以該板的 Linux 設定重建並部署 `disp_ifdsi_lcd1_nt35510.ko` 和完整重編的 APP。APP Only 更新不會替換舊面板模組。
@@ -60,6 +87,7 @@ GET liveview status
 
 | SET 失敗代碼 | 檢查方式 |
 |---|---|
+| `CPLD_RESET_FAILED` | 確認 `L_GPIO(3)` 的 pinmux、GPIO 使用權限及是否被占用。若已取得 GPIO，檢查計時執行緒是否能啟動。 |
 | `MIPI_CAPS_FAILED` | VideoOut 無法取得尺寸。確認資料路徑已開啟，再查詢 `HD_VIDEOOUT_PARAM_SYSCAPS`，並檢查板端 HDAL 錯誤。 |
 | `MIPI_OUTPUT_SIZE_MISMATCH`、`MIPI_INPUT_SIZE_MISMATCH` | 回覆的 `width`、`height` 是 VideoOut 報告的實際尺寸。所有來源的輸入與輸出都應為 1280×480。 |
 | `MIPI_INPUT_FORMAT_MISMATCH` | 檢查輸入是否為 NV12 且沒有旋轉或鏡射。 |

@@ -34,6 +34,7 @@ Novatek_533_POC/
 │  │  └─ Spatial_NR/              Spatial NR 與 NEON 核心
 │  └─ Preview/                    將校正影像打包為預覽輸入，整合兩種降噪
 ├─ Device/
+│  ├─ CPLD/                       MIPI DSI 轉 CSI 的 CPLD Reset 控制
 │  ├─ Sensor/ATTO640/             Sensor 暫存器讀寫
 │  ├─ SensorTemp/                 VTEMP_D 樣本篩選、平均與溫度換算
 │  └─ Shutter/                    快門控制、重試與狀態
@@ -114,16 +115,18 @@ make rootfs && make pack
 ```text
 main()
   -> app_init()
+       -> cpld_init() 取得 L_GPIO(3) 並輸出 Low
        -> liveview_init()
        -> liveview_start()
             -> 同步初始化 HDAL / ISP / thermal buffer
-            -> 建立 raw_pipeline_thread
-            -> 啟動 VCAP / VideoProc / VideoOut
+            -> 啟動 VCAP / VideoProc / UVC，依設定啟動 DSI
+            -> 建立 display_pipeline_thread 和 raw_pipeline_thread
             -> 返回 menu thread
   -> app_run()
        -> 顯示 Thermal menu
   -> app_deinit()
-       -> 停止並 join raw_pipeline_thread
+       -> 停止 Liveview，取消 CPLD 計時
+       -> cpld_deinit() 拉回 Low 後釋放 L_GPIO(3)
        -> 釋放 runtime 資源
 ```
 
@@ -170,6 +173,8 @@ q. Quit
 | 0 | UVC Only（預設） | 主機開啟預覽時送 MJPEG | 關閉 |
 | 1 | MIPI DSI Only | 暫停送出新影格 | 持續輸出 |
 | 2 | UVC + MIPI DSI | 主機開啟預覽時送 MJPEG | 持續輸出 |
+
+NT533 用 `L_GPIO(3)` 控制 CPLD Reset。預設 **Auto** 在 DSI 成功提交第一幀後等 100 ms 拉 High。**Force LOW** 持續重置，**Force HIGH** 立即解除重置。手動模式在 UVC Only、Liveview 停止或重啟後仍有效，直到切回 Auto 或 APP 重新啟動。詳見 [CPLD Reset 時序](docs/mipi_raw.md#cpld-reset-時序)。
 
 三種模式均保留 USB 列舉、Virtual COM、校正和 RAW 傳輸。切到 DSI Only 時，電腦的 UVC 播放器可能停在最後一幀或因逾時關閉預覽。切回 UVC 後若播放器已結束串流，重新開啟預覽即可。`fps` 和鏡像設定仍依原規則重啟 Liveview 後生效。
 
@@ -226,8 +231,11 @@ Liveview menu
 5. Recording RAW
 6. Test pattern
 7. Read current Tone Curve
+8. CPLD Reset control
 0. Back
 ```
+
+UART 進入 **1. Liveview → 8. CPLD Reset control**，選 `1` 自動、`2` 強制 Low、`3` 強制 High、`0` 返回。在 Toolkit 使用 **Serial Terminal → Device Settings → Liveview → CPLD Reset**。兩個介面共用同一狀態，最後成功的指令生效。用 `GET cpld reset` 查詢目前設定。請同步更新 Toolkit，以支援新增的即時設定。
 
 UART 的 `1. Status` 顯示最近最多 8 筆成功提交樣本的平均與峰值（µs）。RAW 執行緒每 7 次取樣一次，依序列出 pull（等候取像）、correct（校正與提交前準備）、display（AGC 預覽打包，含時間與空間降噪及必要的 RAW 映射）、export（擷取與釋放）、drain（等候校正鎖與前一幀處理完成）、submit（曲線設定與提交）。這些數字不含背景 LUT 執行時間及後續編碼、USB 傳輸，不能直接換算 UVC FPS。重新啟動串流會清除統計。
 
@@ -947,7 +955,7 @@ GPIO 初始化後輸出為 low，讓 shutter 維持開啟。開啟或關閉 shut
 - `Pipeline/Export/` 在影格有效時複製 RAW，由 `raw_transfer.c` 的背景執行緒送出並等待 PC 保存確認。
 - CDC 與 UVC 同時開啟。Liveview Restart 會讓 COM 重新列舉，須在 PC 重新連線。
 
-Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 38 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma／快門兩項 runtime 設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 BPR 壞點表重載，以及 TDC 操作指引、重載與讀溫。
+Toolkit Serial Terminal 會自動 `HELLO`、`LIST system settings`、`GET system status`。韌體回報 36 個 CFG 設定的群組、範圍、保存值與套用方式，另提供 Gamma、快門、CPLD Reset 三項即時設定。Gamma 以 `SET gamma enable 0|1` 控制當前狀態。NUC 兩點校正可從 Toolkit 的 **Calibrate NUC (Two-Point)** 操作，PC 端 BPR 與 TDC 校正可用 **Calibrate BPR** 和 **Calibrate TDC**。UART 提供 BPR 壞點表重載，以及 TDC 操作指引、重載與讀溫。
 
 Toolkit **File Transfer** 支援原樣上傳 Application CFG 與 ISP CFG，目的地對應上表。韌體校驗完整檔案後替換並保留上一版 `.bak`。收到 Saved 後執行 Liveview Restart 套用。
 

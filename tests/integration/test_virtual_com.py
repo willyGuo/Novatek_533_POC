@@ -25,6 +25,21 @@ HARNESS = r'''
 #include "Pipeline/liveview.h"
 #include "Device/SensorTemp/sensor_temp.h"
 #include "Device/SensorTemp/vtemp_d.h"
+#include "Device/CPLD/cpld.h"
+#include "Driver/GPIO/gpio_control.h"
+static int mock_reset, mock_gpio_fault;
+int gpio_open_output(unsigned line,int initial) {
+    assert(line==163);
+    mock_reset=initial;
+    return 73;
+}
+int gpio_set_value(int fd,int value) {
+    assert(fd==73);
+    if (mock_gpio_fault) return -1;
+    mock_reset=value;
+    return 0;
+}
+void gpio_close(int fd) { assert(fd==73 && !mock_reset); }
 static int vtemp_failure;
 int vtemp_d_read(VTEMP_D_READING *out) {
     if (vtemp_failure) return -1;
@@ -623,6 +638,7 @@ def main():
                         "-I", str(ROOT / "tests/mocks"), f'-DTHERMAL_ISP_CONFIG_PATH="{tmp.as_posix()}/isp.cfg"',
                         str(ROOT / "Enhancement/Gamma/gamma.c"), str(ROOT / "Enhancement/Gamma/gamma_profile.c"),
                         str(ROOT / "tests/mocks/isp_gamma.c"),
+                        str(ROOT / "Device/CPLD/cpld.c"),
                         str(ROOT / "Control/VirtualCOM/virtual_com.c"),
                         str(ROOT / "Control/VirtualCOM/command_json.c"), str(ROOT / "Control/API/application_command.c"), str(ROOT / "Control/VirtualCOM/command.c"), str(ROOT / "Control/VirtualCOM/vcom_protocol.c"),
                         str(ROOT / "Control/VirtualCOM/cfg_upload.c"), str(ROOT / "Config/config_file.c"),

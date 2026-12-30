@@ -49,7 +49,7 @@ const size_t vcom_app_operation_count = sizeof(vcom_app_operations)/sizeof(vcom_
 const char *const vcom_app_modules[] = {
     "system", "liveview", "weighted_mapping", "percentile_linear",
     "bpr", "nuc", "ffc", "tdc",
-    "gamma", "shutter", "sensor", "lens", "raw", "firmware", "file"
+    "gamma", "shutter", "cpld", "sensor", "lens", "raw", "firmware", "file"
 };
 const size_t vcom_app_module_count = sizeof(vcom_app_modules)/sizeof(vcom_app_modules[0]);
 static int vcom_app_module_exists(const char *module)
@@ -147,6 +147,8 @@ void vcom_app_parse(char *body,VCOM_APP_COMMAND *out)
         out->kind=writing ? VCOM_APP_GAMMA_SET : VCOM_APP_GAMMA_GET;
     else if (!strcmp(out->module,"shutter") && !strcmp(out->parameter,"state"))
         out->kind=writing ? VCOM_APP_SHUTTER_SET : VCOM_APP_SHUTTER_GET;
+    else if (!strcmp(out->module,"cpld") && !strcmp(out->parameter,"reset"))
+        out->kind=writing ? VCOM_APP_CPLD_SET : VCOM_APP_CPLD_GET;
     else if (!writing && !strcmp(out->parameter,"status") &&
         (!strcmp(out->module,"system") || !strcmp(out->module,"liveview") || !strcmp(out->module,"nuc") ||
          !strcmp(out->module,"tdc") ||

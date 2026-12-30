@@ -679,7 +679,8 @@ static void execute(char *line)
     if (cmd.kind==VCOM_APP_EXECUTE) { execute_operation(id,&cmd);return; }
     int readonly=cmd.kind==VCOM_APP_CFG_GET || cmd.kind==VCOM_APP_STATUS ||
         cmd.kind==VCOM_APP_TONE_CURVE || cmd.kind==VCOM_APP_TDC_DIAGNOSTIC || cmd.kind==VCOM_APP_GAMMA_GET ||
-        cmd.kind==VCOM_APP_GAMMA_VALUE || cmd.kind==VCOM_APP_SHUTTER_GET || cmd.kind==VCOM_APP_SENSOR_GET ||
+        cmd.kind==VCOM_APP_GAMMA_VALUE || cmd.kind==VCOM_APP_SHUTTER_GET || cmd.kind==VCOM_APP_CPLD_GET ||
+        cmd.kind==VCOM_APP_SENSOR_GET ||
         cmd.kind==VCOM_APP_LIST_MODULES || cmd.kind==VCOM_APP_LIST_COMMANDS || cmd.kind==VCOM_APP_LIST_SETTINGS;
     if (!readonly && nuc_epoch) { error_response(id,"NUC_BUSY");return; }
     if (!readonly && cfg_upload_active()) { error_response(id,cfg_upload_info()->downloading ? "FILE_DOWNLOAD_BUSY" : "CFG_UPLOAD_BUSY");return; }
@@ -711,6 +712,12 @@ static void execute(char *line)
         if ((strcmp(cmd.value,"0") && strcmp(cmd.value,"1")) || liveview_remote_gamma(!strcmp(cmd.value,"1"))) { error_response(id,"GAMMA_FAILED_OR_UNAVAILABLE");return; }
         snprintf(value,sizeof(value),"%s",cmd.value);
         goto runtime_reply;
+    case VCOM_APP_CPLD_GET:
+    case VCOM_APP_CPLD_SET: {
+        const char *error = app_cpld_json(cmd.value,json,sizeof(json));
+        if (error) { error_response(id,error);return; }
+        break;
+    }
     case VCOM_APP_SHUTTER_SET:
         if ((strcmp(cmd.value,"OPEN") && strcmp(cmd.value,"CLOSE")) || liveview_remote_shutter(!strcmp(cmd.value,"OPEN"))) { error_response(id,"SHUTTER_FAILED_OR_BUSY");return; }
         snprintf(value,sizeof(value),"%s",!strcmp(cmd.value,"OPEN") ? "open" : "closed");

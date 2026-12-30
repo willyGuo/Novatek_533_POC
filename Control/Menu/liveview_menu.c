@@ -12,6 +12,7 @@
 	Copyright Novatek Microelectronics Corp. 2024.  All rights reserved.
 */
 #include "menu.h"
+#include "../../Device/CPLD/cpld.h"
 #include "../../Pipeline/liveview.h"
 #include "../../Pipeline/Diagnostics/pipeline_profile.h"
 #include "../../Pipeline/Export/export_status.h"
@@ -73,6 +74,34 @@ static int liveview_control_menu_run(void)
 	}
 
 	return ret;
+}
+
+static void print_cpld_status(void)
+{
+	CPLD_STATUS status;
+	cpld_control(NULL, &status);
+	printf("CPLD Reset L_GPIO(3)  Mode=%s  Level=%s  Delay=%u ms  Pending=%s\n",
+	       status.mode, status.level, status.delay_ms, status.pending ? "yes" : "no");
+}
+
+static void cpld_menu_run(void)
+{
+	static const char *const modes[] = { "AUTO", "LOW", "HIGH" };
+	for (;;) {
+		printf("----------------------------------------\nCPLD Reset control\n");
+		print_cpld_status();
+		printf("1. Auto\n2. Force LOW\n3. Force HIGH\n0. Back\n");
+		int option = menu_read_option();
+		if (!option || option == -1) return;
+		if (option == MENU_OPTION_REFRESH) continue;
+		if (option < 1 || option > 3) {
+			printf("Invalid option\n");
+			continue;
+		}
+		CPLD_STATUS status;
+		const char *error = cpld_control(modes[option - 1], &status);
+		if (error) printf("CPLD Reset failed (%s)\n", error);
+	}
 }
 
 static int liveview_shutter_control_menu_run(void)
@@ -232,6 +261,7 @@ int liveview_menu_run(void)
 		printf("5. Recording RAW\n");
 		printf("6. Test pattern\n");
 		printf("7. Read current Tone Curve\n");
+		printf("8. CPLD Reset control\n");
 		printf("0. Back\n");
 		printf("----------------------------------------\n");
 		printf("Settings: CFG Setting -> Liveview setting\n");
@@ -251,6 +281,7 @@ int liveview_menu_run(void)
 				       status.route, status.submitted, status.dropped, status.overruns, status.restarts, status.error);
 				printf("MIPI source=%u, RAW skipped=%u\n", status.mipi_source, status.raw_skipped);
 				printf("Test pattern=%u (0 Off)\n", display_test_pattern_get());
+				print_cpld_status();
 			}
 			raw_profile_print();
 			break;
@@ -307,6 +338,10 @@ int liveview_menu_run(void)
                 printf("Right  %5u %5u %5u\n", i, 2048U + i * 128U, (unsigned)curve.right[i]);
             break;
         }
+
+		case 8:
+			cpld_menu_run();
+			break;
 
 		case 0:
 		case -1:
