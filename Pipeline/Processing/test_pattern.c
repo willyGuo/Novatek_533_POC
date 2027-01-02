@@ -205,6 +205,14 @@ unsigned display_test_pattern_get(void)
     return id;
 }
 
+int display_test_pattern_active(void)
+{
+    pthread_mutex_lock(&lock);
+    int active = leaving_raw || selected != NULL;
+    pthread_mutex_unlock(&lock);
+    return active;
+}
+
 int display_test_pattern_acquire(HD_VIDEO_FRAME *frame)
 {
     pthread_mutex_lock(&lock);

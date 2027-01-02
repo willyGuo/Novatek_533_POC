@@ -1,8 +1,9 @@
-/* LCD0 converts 1280x480 NV12 to RGB888. Only video and patterns use FB0. */
+/* LCD0 converts 1280x480 NV12 to RGB888. Only palette frames use FB0. */
 #include "dsi_output.h"
 #include "dsi_video.h"
 #include "mipi_format.h"
 #include "../../../Device/CPLD/cpld.h"
+#include "../../../ISP/Pseudo/pseudo.h"
 #include "vendor_videoout.h"
 #include <stdio.h>
 
@@ -34,7 +35,7 @@ static struct {
     int initialized, control_open, path_open, started, raw;
 } output;
 
-/* Allocate FB0 on first video use, then toggle visibility without disturbing
+/* Allocate FB0 on first palette use, then toggle visibility without disturbing
  * LCD0. Never detach the DMA allocation during a normal source change. */
 static struct {
     UINTPTR pa;
@@ -153,7 +154,13 @@ static HD_RESULT select_mask(int enable, OUTPUT_ERROR *error)
     return HD_OK;
 }
 
-HD_RESULT dsi_output_set_raw(int raw, OUTPUT_ERROR *error)
+/* Use the applied palette, never a pending request. Patterns bypass pseudo color. */
+static int needs_mask(int raw, unsigned pattern)
+{
+    return !raw && !pattern && pseudo_get_mode() != PSEUDO_TYPE_NORMAL;
+}
+
+HD_RESULT dsi_output_set_raw(int raw, int pattern, OUTPUT_ERROR *error)
 {
     HD_RESULT ret = check_range(error);
     if (ret != HD_OK) return ret;
@@ -163,7 +170,7 @@ HD_RESULT dsi_output_set_raw(int raw, OUTPUT_ERROR *error)
         ret = dsi_video_release();
         if (ret != HD_OK) return fail_setup(error, "MIPI_VIDEO_RELEASE_FAILED", ret);
     }
-    ret = select_mask(!raw, error);
+    ret = select_mask(needs_mask(raw, pattern), error);
     if (ret == HD_OK) output.raw = raw;
     return ret;
 }
@@ -207,7 +214,7 @@ HD_RESULT dsi_output_stop(void)
     return reset_error ? HD_ERR_NG : HD_OK;
 }
 
-HD_RESULT dsi_output_start(int raw, OUTPUT_ERROR *error)
+HD_RESULT dsi_output_start(int raw, int pattern, OUTPUT_ERROR *error)
 {
     HD_VIDEOOUT_MODE mode = {0};
     HD_VIDEOOUT_IN input = {0};
@@ -258,10 +265,12 @@ HD_RESULT dsi_output_start(int raw, OUTPUT_ERROR *error)
         if (actual.pxlfmt != HD_VIDEO_PXLFMT_YUV420 || actual.dir != HD_VIDEO_DIR_NONE)
             return fail_setup(error, "MIPI_INPUT_FORMAT_MISMATCH", HD_ERR_NG);
     }
-    if (!raw) {
-        ret = select_mask(1, error);
-        if (ret != HD_OK) return ret;
-    }
+    ret = select_mask(needs_mask(raw, pattern), error);
+    if (ret != HD_OK) return ret;
+    /* Use LCD0's input path, not its control handle. Keep every push nonblocking. */
+    VENDOR_VIDEOOUT_IN queue = { .queue_depth = MIPI_QUEUE_DEPTH };
+    ret = vendor_videoout_set(output.path, VENDOR_VIDEOOUT_ITEM_PARAM_IN, &queue);
+    if (ret != HD_OK) return fail_setup(error, "MIPI_QUEUE_SET_FAILED", ret);
     ret = hd_videoout_start(output.path);
     if (ret != HD_OK) return fail_setup(error, "DSI_START_FAILED", ret);
     output.raw = raw;
@@ -281,21 +290,35 @@ HD_RESULT dsi_output_push(const HD_VIDEO_FRAME *frame, unsigned pattern, int *qu
         frame->loff[0] < width || frame->loff[1] < width)
         return HD_ERR_NG;
 
-    if (mask.enabled < 0) {
-        HD_RESULT ret = set_mask_enabled(!output.raw);
-        if (ret != HD_OK) return ret;
-    }
+    const int color = needs_mask(output.raw, pattern);
     /* HDAL may modify the descriptor and takes a VB reference on success. */
     HD_VIDEO_FRAME display;
     if (output.raw) {
         display = *frame;
         display.p_next = NULL;
     } else {
-        HD_RESULT ret = dsi_video_prepare(frame, pattern, &display);
+        HD_RESULT ret = dsi_video_prepare(frame, pattern, color, &display);
         if (ret != HD_OK) return ret;
     }
+    /* Palette and pattern changes do not reopen LCD0. Wait until the new
+     * image is ready before changing the previous scanout's mask. */
+    const int prior = mask.enabled;
+    if (prior != color) {
+        OUTPUT_ERROR error = {0};
+        HD_RESULT ret = select_mask(color, &error);
+        if (ret != HD_OK) {
+            printf("DSI mask switch failed: %s (%d)\n", error.code, ret);
+            return ret;
+        }
+    }
     HD_RESULT ret = hd_videoout_push_in_buf(output.path, &display, NULL, 0);
-    if (ret == HD_OK) cpld_frame_submitted();
+    if (ret == HD_OK) {
+        cpld_frame_submitted();
+    } else if (prior >= 0 && prior != color) {
+        /* VideoOut may repeat the last frame after a rejected submission. */
+        HD_RESULT restore = set_mask_enabled(prior);
+        if (restore != HD_OK) return restore;
+    }
     *queue_full = ret == HD_ERR_OVERRUN;
     return ret;
 }

@@ -1,4 +1,4 @@
-/* Exact horizontal 2x replication before the IDE converts NV12 to RGB888. */
+/* Gray inserts black directly. Palette frames need the LCD0 mask after RGB conversion. */
 #include "dsi_video.h"
 #include "dsi_frame.h"
 #include <unistd.h>
@@ -29,10 +29,9 @@ HD_RESULT dsi_video_release(void)
     return ret == HD_OK ? dsi_frame_release(&video.output) : ret;
 }
 
-static void repeat_rows(uint8_t *dst, const uint8_t *src, unsigned stride, unsigned uv)
+static void expand_rows(uint8_t *dst, const uint8_t *src, unsigned stride, unsigned uv, int color)
 {
-    /* Y0 Y1 -> Y0 Y0 Y1 Y1. Each UV sample covers two adjacent Y pixels,
-     * so U0 V0 U1 V1 -> U0 V0 U0 V0 U1 V1 U1 V1. Never repeat U/V separately. */
+    /* Gray: 0 Y0 0 Y1. Palette: Y0 Y0 Y1 Y1, with UV duplicated in pairs. */
     const unsigned rows = uv ? MIPI_HEIGHT / 2 : MIPI_HEIGHT;
     for (unsigned y = 0; y < rows; ++y) {
         const uint8_t *in = src + y * stride;
@@ -46,8 +45,8 @@ static void repeat_rows(uint8_t *dst, const uint8_t *src, unsigned stride, unsig
                 vst1q_u8(out + 2*x, vreinterpretq_u8_u16(twice.val[0]));
                 vst1q_u8(out + 2*x + 16, vreinterpretq_u8_u16(twice.val[1]));
             } else {
-                uint8x16x2_t twice = {{v, v}};
-                vst2q_u8(out + 2*x, twice);
+                uint8x16x2_t pair = {{color ? v : vdupq_n_u8(0), v}};
+                vst2q_u8(out + 2*x, pair);
             }
         }
 #else
@@ -57,14 +56,16 @@ static void repeat_rows(uint8_t *dst, const uint8_t *src, unsigned stride, unsig
                 out[2*x+1] = out[2*x+3] = in[x+1];
             }
         } else {
-            for (unsigned x = 0; x < MIPI_IMAGE_WIDTH; ++x)
-                out[2*x] = out[2*x+1] = in[x];
+            for (unsigned x = 0; x < MIPI_IMAGE_WIDTH; ++x) {
+                out[2*x] = color ? in[x] : 0;
+                out[2*x+1] = in[x];
+            }
         }
 #endif
     }
 }
 
-static HD_RESULT expand_nv12(const HD_VIDEO_FRAME *src)
+static HD_RESULT expand_nv12(const HD_VIDEO_FRAME *src, int color)
 {
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0 || (page & (page - 1))) return HD_ERR_NG;
@@ -77,11 +78,12 @@ static HD_RESULT expand_nv12(const HD_VIDEO_FRAME *src)
         end[i] = src->phy_addr[i] + (UINTPTR)span;
     }
     if (src->phy_addr[0] < end[1] && src->phy_addr[1] < end[0]) return HD_ERR_NG;
-    /* Common case: map both planes once. Split buffers may have unrelated
-     * physical addresses, page offsets and line strides. */
-    const int together = src->phy_addr[1] == end[0] ||
-        (src->phy_addr[1] > end[0] && src->phy_addr[1] - end[0] == src->loff[0] - MIPI_IMAGE_WIDTH);
-    for (unsigned i = 0; i < 2; ++i) {
+    /* Only palette frames read UV. Even on contiguous gray input, map and
+     * synchronize just the span through the last active Y sample. */
+    const int together = color && (src->phy_addr[1] == end[0] ||
+        (src->phy_addr[1] > end[0] && src->phy_addr[1] - end[0] == src->loff[0] - MIPI_IMAGE_WIDTH));
+    const unsigned mappings = color && !together ? 2 : 1;
+    for (unsigned i = 0; i < mappings; ++i) {
         UINTPTR base = src->phy_addr[i] & ~mask;
         UINTPTR size = end[together ? 1 : i] - base;
         if (size > UINT32_MAX) return HD_ERR_NG;
@@ -95,17 +97,20 @@ static HD_RESULT expand_nv12(const HD_VIDEO_FRAME *src)
             return ret;
         }
         if (!i)
-            repeat_rows(video.output.pixels, (uint8_t *)map + (src->phy_addr[0] - base), src->loff[0], 0);
+            expand_rows(video.output.pixels, (uint8_t *)map + (src->phy_addr[0] - base), src->loff[0], 0, color);
         if (i || together)
-            repeat_rows(video.output.pixels + MIPI_Y_BYTES,
-                        (uint8_t *)map + (src->phy_addr[1] - base), src->loff[1], 1);
+            expand_rows(video.output.pixels + MIPI_Y_BYTES,
+                        (uint8_t *)map + (src->phy_addr[1] - base), src->loff[1], 1, color);
         ret = unmap_input();
-        if (ret != HD_OK || together) return ret;
+        if (ret != HD_OK) return ret;
     }
+    /* A freshly leased common block may contain arbitrary chroma. */
+    if (!color) memset(video.output.pixels + MIPI_Y_BYTES, 128, MIPI_Y_BYTES / 2);
     return HD_OK;
 }
 
-HD_RESULT dsi_video_prepare(const HD_VIDEO_FRAME *source, unsigned pattern, HD_VIDEO_FRAME *frame)
+HD_RESULT dsi_video_prepare(const HD_VIDEO_FRAME *source, unsigned pattern, int color,
+                            HD_VIDEO_FRAME *frame)
 {
     if (!pattern || pattern != video.pattern) {
         video.pattern = 0;
@@ -113,7 +118,7 @@ HD_RESULT dsi_video_prepare(const HD_VIDEO_FRAME *source, unsigned pattern, HD_V
         if (ret != HD_OK) return ret;
         ret = dsi_frame_acquire(&video.output);
         if (ret != HD_OK) return ret;
-        ret = expand_nv12(source);
+        ret = expand_nv12(source, color);
         if (ret != HD_OK) return ret;
         ret = hd_common_mem_flush_cache(video.output.pixels, MIPI_NV12_BYTES);
         if (ret != HD_OK) return ret;

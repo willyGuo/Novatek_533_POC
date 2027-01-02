@@ -120,7 +120,7 @@ int app_config_get_int(const char *key, int *value)
 int app_config_set_remote(const char *key, const char *value, OUTPUT_ERROR *error)
 {
     assert(control_locked && !strcmp(key, "mipi_source") && !strcmp(value, "0"));
-    assert(raw_source && !display_test_pattern_get());
+    assert(raw_source && !display_test_pattern_get() && display_test_pattern_active());
     HD_VIDEO_FRAME frame;
     assert(display_test_pattern_acquire(&frame) == DISPLAY_PATTERN_PENDING);
     ++cfg_writes;
@@ -173,11 +173,12 @@ int main(void)
     flush_error = 0;
     cfg_failure = "OUTPUT_CFG_SAVE_FAILED";
     assert(!strcmp(liveview_remote_test_pattern(2), cfg_failure));
-    assert(raw_source == 3 && !display_test_pattern_acquire(&frame));
+    assert(raw_source == 3 && !display_test_pattern_active() && !display_test_pattern_acquire(&frame));
     for (unsigned i = 0; i < SLOT_COUNT; ++i) assert(!blocks[i].owned && !blocks[i].mapped);
     cfg_failure = NULL;
     for (unsigned id = 1; id <= LIVEVIEW_TEST_PATTERN_MAX; ++id) {
         assert(!liveview_remote_test_pattern(id));
+        assert(display_test_pattern_active());
         assert(display_test_pattern_get() == id && display_test_pattern_acquire(&frame) == (int)id);
         check_pixels(&frame, id);
         display_test_pattern_complete();
@@ -200,7 +201,7 @@ int main(void)
 
     assert(display_test_pattern_acquire(&frame));
     check_pixels(&frame, 8);
-    assert(!liveview_remote_test_pattern(0) && !display_test_pattern_get());
+    assert(!liveview_remote_test_pattern(0) && !display_test_pattern_get() && !display_test_pattern_active());
     check_pixels(&frame, 8);
     display_test_pattern_complete();
     assert(!display_test_pattern_acquire(&frame));

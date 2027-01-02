@@ -183,7 +183,7 @@ NT533 用 `L_GPIO(3)` 控制 CPLD Reset。預設 **Auto** 在 DSI 成功提交�
 | 輸出 | 影像處理 | 接收端格式 |
 |---|---|---|
 | UVC | 原尺寸送 JPEG 編碼 | 640×480 MJPEG |
-| MIPI DSI | VideoOut 疊加黑色與透明交錯的遮罩，每對先送黑色再送原像素 | 1280×480 RGB888 |
+| MIPI DSI | 每對先送黑色再送原像素。灰階直接寫入黑色，偽彩使用 FB0 遮罩 | 1280×480 RGB888 |
 
 一般影像與測試圖的接收端要取每對的**第二個像素**。以 1 開始編號，位置 1、3、5… 的三個分量都應為零，位置 2、4、6… 依序是 P1、P2、P3…。480 列都採用相同排列。
 
@@ -192,11 +192,19 @@ NT533 用 `L_GPIO(3)` 控制 CPLD Reset。預設 **Auto** 在 DSI 成功提交�
 RGB   [ 00 00 00 ] [ R1 G1 B1 ] [ 00 00 00 ] [ R2 G2 B2 ] … [ 00 00 00 ] [ R640 G640 B640 ]
 ```
 
-MIPI 的 NV12 緩衝區仍保留 `Y1 Y1 Y2 Y2` 及成對展開的 UV。相鄰像素共用色度，直接把 Y 寫成 0 可能留下偽彩。因此 LCD0 用 FB0 的 ARGB4444 遮罩蓋住每對的第一個像素。所有來源共用已開啟的 LCD0。首次選擇一般影像或測試圖時建立遮罩，切到 RAW 時停用遮罩，兩個位置都用來送資料。切回影像時直接啟用原遮罩。
+MIPI 一般灰階（`pseudo_color_mode=0`）與測試圖只讀取來源的 Y 平面，輸出依序寫成 `0 Y1 0 Y2 … 0 Y640`。每次取得新的 NV12 輸出緩衝區都將 UV 填為 128。相同測試圖沿用已準備好的影格。
+
+偽彩模式 1～3 保留 `Y1 Y1 Y2 Y2` 和成對展開的 UV。相鄰像素共用色度，LCD0 透過 FB0 的 ARGB4444 遮罩蓋黑每對的第一個像素。切回灰階、測試圖或 RAW 時關閉遮罩，LCD0 持續運作。
 
 雙輸出時，若板子有獨立供電，拔除 USB 或電腦關閉預覽後 MIPI 會繼續送圖。重新接上 USB 並開啟 UVC 預覽後，韌體等 SDK 確認舊傳輸已結束，再送新的影格。
 
-**板端條件**　請用 `Driver/Display/` 的 `panel.c` 和 `dispdev_ifdsi.c` 重建 `disp_ifdsi_lcd1_nt35510.ko`，搭配新版 APP 部署。開機腳本 `Driver/S10_SysInit2` 已列入面板模組及 `nvt_fb.ko`。所有 MIPI 來源都需要新版面板回報 `full_range=Y`，一般影像與測試圖另需可用的 FB0。詳見[板端整合](docs/mipi_raw.md#板端整合)。
+**雙輸出 60 FPS 量測**
+
+Windows 上關閉佔用相機與 Virtual COM 的程式，連接單台 533。確認目前為雙輸出、一般影像、60 FPS，且沒有錄影或校正作業，再執行 `python -B tools/measure_dual_fps.py --seconds 300`。若 Toolkit 不在同一專案的 `08_Tool`，以 `--toolkit` 指定其根目錄。工具會建立新的 COM 工作階段，記錄接收時間、板端狀態及統計，不保存影像、不改 CFG。
+
+比較兩版時保持同一場景、快門週期與影像設定。UVC 採電腦解碼後取得的影格。DSI 採板端成功提交數，另列拒絕與重啟次數。接收端實收率仍須在接收板量測。整段平均包含自動 FFC 停頓，另列排除有板端校正紀錄之停頓的結果。使用 `--poll 0` 時只讀取首尾狀態，無法將中途停頓歸因於 FFC。
+
+**板端條件**　請用 `Driver/Display/` 的 `panel.c` 和 `dispdev_ifdsi.c` 重建 `disp_ifdsi_lcd1_nt35510.ko`，搭配新版 APP 部署。開機腳本 `Driver/S10_SysInit2` 已列入面板模組及 `nvt_fb.ko`。所有 MIPI 來源都需要新版面板回報 `full_range=Y`，偽彩影像另需可用的 FB0。詳見[板端整合](docs/mipi_raw.md#板端整合)。
 
 **上板檢查**
 
@@ -298,7 +306,8 @@ VCAP RAW
   -> VideoProc RAWCAP
      -> No active sink: release YUV
      -> Camera (optional VPE mirror and pseudo color) or test pattern -> NV12 640x480
-        |-> Repeat pixels -> NV12 1280x480 -> LCD0 + FB0 -> DSI RGB888 (black, P1, black, P2, ...)
+        |-> Gray or pattern -> NV12 1280x480 (0 Y1 0 Y2 ..., UV=128) -> LCD0 -> DSI RGB888
+        |-> Palette -> NV12 1280x480 (repeat Y and UV pairs) -> LCD0 + FB0 -> DSI RGB888
         |-> JPEG / UVC 640x480 (if selected and streaming)
 ```
 
@@ -644,9 +653,9 @@ VCAP、VideoProc 和 VPE 鏡像流程使用 `Pipeline/Buffer/frame_lease.h` 記�
 
 開啟預覽時，每個影格在鏡像處理前記下目前的 UVC session。JPEG 完成時核對 timestamp，複製和交付 USB 時核對 session。關閉再重開預覽會丟棄尚未交付的舊影格。每次最多一張 YUV 送入 JPEG，等待上限為 500 ms。逾時會停止管線並保留 YUV／VPE output，直到編碼器成功停止。實際 USB 重連、JPEG timestamp 和 FPS 仍需上板驗證。
 
-共用記憶體池配置 21 個 RAW block、11 個 640×480 YUV block，另預留 4 個由影像與 RAW 共用的 1280×480 NV12 block（約 3.52 MiB，未計對齊與 metadata）。RAW 配置包含 14 個熱影像處理緩衝區、2 個 RAWALL 輸入位置，並依 SDK 平行擷取範例為 VCAP 預留 `2 + VCAP_OUTPUT_DEPTH` 個 block。輸出佇列深度為 3，因此 VCAP 預留 5 個 block。YUV 配置包含原有的 6 個 block、2 個鏡像輸出位置與 3 個 Test Pattern block。Test Pattern 新增的 3 個 block 約需 1.32 MiB 影像空間，另計 SDK metadata 與對齊。初始化早於讀取 CFG，因此所有模式均預留。
+共用記憶體池配置 21 個 RAW block、11 個 640×480 YUV block，另預留 5 個由影像與 RAW 共用的 1280×480 NV12 block（約 4.39 MiB，未計對齊與 metadata）。RAW 配置包含 14 個熱影像處理緩衝區、2 個 RAWALL 輸入位置，並依 SDK 平行擷取範例為 VCAP 預留 `2 + VCAP_OUTPUT_DEPTH` 個 block。VCAP 的輸出佇列深度為 3，因此 VCAP 預留 5 個 block。YUV 配置包含原有的 6 個 block、2 個鏡像輸出位置與 3 個 Test Pattern block。Test Pattern 新增的 3 個 block 約需 1.32 MiB 影像空間，另計 SDK metadata 與對齊。初始化早於讀取 CFG，因此所有模式均預留。
 
-MIPI 首次使用一般影像或測試圖時配置一張 1,200 KiB 的 FB0 遮罩，保留至關閉 MIPI。RAW 額外使用兩張各 600 KiB 的暫存，離開 RAW 時釋放。直接啟動 RAW 時不需要遮罩。UVC Only 不配置這兩類記憶體。
+MIPI 的 VideoOut 輸入佇列最多暫存 3 張，另外 2 個 block 留給掃描輸出與準備下一張影像。送出時不等待，佇列滿時會計入 `dsi_overruns`。MIPI 首次使用偽彩時配置一張 1,200 KiB 的 FB0 遮罩，保留至關閉 MIPI。RAW 額外使用兩張各 600 KiB 的暫存，離開 RAW 時釋放。直接啟動 RAW 時不需要遮罩。UVC Only 不配置這兩類記憶體。
 
 停止時依序釋放資源。若模組、ISP、記憶體池或 HDAL common 釋放失敗，UART 會提示重試 Stop，並保留尚未完成的步驟。後續重試會略過已釋放的資源。
 

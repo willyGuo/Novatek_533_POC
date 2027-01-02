@@ -55,7 +55,8 @@ typedef struct {
 VENDOR = r"""
 #ifndef TEST_VENDOR_VIDEOOUT_H
 #define TEST_VENDOR_VIDEOOUT_H
-enum { VENDOR_VIDEOOUT_ID0=0, VENDOR_VIDEOOUT_ITEM_FB_INIT, VENDOR_VIDEOOUT_ITEM_FB_UNINIT };
+enum { VENDOR_VIDEOOUT_ID0=0, VENDOR_VIDEOOUT_ITEM_FB_INIT, VENDOR_VIDEOOUT_ITEM_FB_UNINIT, VENDOR_VIDEOOUT_ITEM_PARAM_IN };
+typedef struct { unsigned queue_depth; } VENDOR_VIDEOOUT_IN;
 typedef struct { int fb_id; UINTPTR pa_addr; unsigned buf_len; } VENDOR_FB_INIT;
 typedef struct { int fb_id; } VENDOR_FB_UNINIT;
 #endif
@@ -71,7 +72,12 @@ CASES = r"""
 #include <unistd.h>
 #include "Pipeline/Output/DSI/mipi_raw.h"
 #include "Pipeline/Output/output_route.h"
+#include "Pipeline/Processing/test_pattern.h"
+#include "ISP/Pseudo/pseudo.h"
 #define MIPI_FULL_RANGE_PATH "full_range"
+static int palette, pattern_active;
+int pseudo_get_mode(void) { return palette; }
+int display_test_pattern_active(void) { return pattern_active; }
 static int bad_caps, bad_input, allocated, mapped, pack_stall;
 static unsigned hold_until_switch;
 enum { OSD_FMT=1, OSD_DIM, OSD_ALPHA, OSD_READ, OSD_OFFSET, OSD_ALLOC, OSD_ALIGN, OSD_INIT,
@@ -90,7 +96,16 @@ static int hd_common_mem_alloc(char *name,UINTPTR *pa,void **va,unsigned bytes,i
     fb_allocated=1;
     return HD_OK;
 }
+#include "Pipeline/Output/DSI/mipi_format.h"
+static int queue_configured, reject_queue;
 static int vendor_videoout_set(int id,int item,void *data) {
+    if (item==VENDOR_VIDEOOUT_ITEM_PARAM_IN) {
+        assert(id==102 && !queue_configured && data);
+        assert(((VENDOR_VIDEOOUT_IN *)data)->queue_depth==3 && MIPI_POOL_BLOCKS==5);
+        if (reject_queue) return -72;
+        queue_configured=1;
+        return HD_OK;
+    }
     assert(id==VENDOR_VIDEOOUT_ID0 && fb_allocated && !enabled);
     if (item==VENDOR_VIDEOOUT_ITEM_FB_INIT) {
         VENDOR_FB_INIT *fb=data;
@@ -122,6 +137,7 @@ static HD_VIDEO_FRAME *original;
 static HD_COMMON_MEM_VB_BLK hd_common_mem_get_block(int pool, unsigned bytes, int ddr) {
     assert(pool==HD_COMMON_MEM_COMMON_POOL && bytes==MIPI_NV12_BYTES && ddr==DDR_ID0 && !allocated);
     if (fail_raw==FAIL_VB) return HD_COMMON_MEM_VB_INVALID_BLK;
+    memset(surface,0xa5,sizeof(surface)); /* Common blocks need fresh chroma on every lease. */
     allocated=1;
     return 73;
 }
@@ -129,7 +145,9 @@ static UINTPTR hd_common_mem_blk2pa(unsigned block) { assert(block==73); return 
 static void *hd_common_mem_mmap(int kind,UINTPTR pa,unsigned size) {
     assert(kind==HD_COMMON_MEM_MEM_TYPE_CACHE);
     if (pa!=(UINTPTR)surface) {
-        assert(mapped && enabled && !input_mapped && !(pa%4096) && pa>=4096 && pa-4096+size<=sizeof(image));
+        assert(mapped && !input_mapped && !(pa%4096) && pa>=4096 && pa-4096+size<=sizeof(image));
+        if (!palette || pattern_active)
+            assert(pa+size==original->phy_addr[0]+479*original->loff[0]+640);
         ++input_maps;
         input_mapped=size;
         return image+(pa-4096);
@@ -155,7 +173,7 @@ static int hd_common_mem_flush_cache(void *p,unsigned size) {
         return HD_OK;
     }
     assert(p==surface && mapped && size==MIPI_NV12_BYTES && !input_mapped);
-    if (enabled) ++video_flushes;
+    if (!(output_mipi_ticket() & MIPI_SOURCE_MASK)) ++video_flushes;
     if(fail_raw==FAIL_FLUSH) return -41;
     if (hold_until_switch) {
         /* Force RAW to finish packing after publication of the video source. */
@@ -286,6 +304,7 @@ static int hd_videoout_get(int handle,int param,void *data) {
     return HD_OK;
 }
 static int hd_videoout_start(int handle) {
+    assert(queue_configured);
     assert(handle==102 && enabled==(unsigned)attached && attached==fb_allocated);
     return next(5);
 }
@@ -304,6 +323,7 @@ static int hd_videoout_close(int handle) {
     if (handle==102) assert(state==4 || state==5);
     else assert(handle==101 && (state==2 || state==3));
     if (close_error==handle) return -8;
+    if (handle==102) queue_configured=0;
     state=handle==102 ? 3:1;
     return 0;
 }
@@ -315,7 +335,7 @@ static int hd_videoout_uninit(void) {
 static int hd_videoout_push_in_buf(int handle,HD_VIDEO_FRAME *frame,void *dst,int wait) {
     assert(state==6 && handle==102 && !dst && !wait && !frame->p_next);
     unsigned source=output_mipi_ticket() & MIPI_SOURCE_MASK;
-    assert(enabled==!source && (!enabled || attached));
+    assert(enabled==(!source && palette && !pattern_active) && (!enabled || attached));
     if (source) {
         assert(frame->blk==73 && frame->phy_addr[0]==(UINTPTR)surface);
         assert(frame->phy_addr[1]==(UINTPTR)(surface+MIPI_Y_BYTES));
@@ -342,7 +362,8 @@ static int hd_videoout_push_in_buf(int handle,HD_VIDEO_FRAME *frame,void *dst,in
         const uint8_t *src=image+(original->phy_addr[plane]-4096)+(row-plane*480)*original->loff[plane];
         for (unsigned x=0;x<1280;x++) {
             unsigned index=plane ? 2*(x/4)+(x&1) : x/2;
-            assert(surface[row*1280+x]==src[index]);
+            uint8_t expected = enabled ? src[index] : plane ? 128 : (x&1) ? src[index] : 0;
+            assert(surface[row*1280+x]==expected);
         }
     }
     ++push_calls;
@@ -399,6 +420,7 @@ static void set_range(int flag) {
     assert(file && fputc(flag,file)==flag && !fclose(file));
 }
 static void check_video_mask(HD_VIDEO_FRAME *frame) {
+    palette=PSEUDO_TYPE_RAINBOW;
     /* Both video and RAW require a confirmed full-range output. */
     assert(!remove(MIPI_FULL_RANGE_PATH));
     assert(normal_route(2)<0 && !strcmp(switch_error.code,"MIPI_FULL_RANGE_REQUIRED"));
@@ -438,6 +460,7 @@ static void check_video_mask(HD_VIDEO_FRAME *frame) {
         assert(!set_route(2,1) && output_route_status().mipi_source==1 && !enabled && !fb_allocated);
         assert(!output_route_stop());
     }
+    palette=PSEUDO_TYPE_NORMAL;
     puts("PASS: 614400 ARGB4444 entries, setup faults, old panel rejection, RAW rollback and safe detach retry");
 }
 typedef uint8_t UINT8;
@@ -450,7 +473,10 @@ static void check_video(HD_VIDEO_FRAME *frame) {
     assert(switch_error.width==640 && switch_error.height==480);
     bad_input=1;
     assert(normal_route(1)<0 && !state && !strcmp(switch_error.code,"MIPI_INPUT_SIZE_MISMATCH"));
-    assert(!normal_route(2) && enabled && !queue.running);
+    reject_queue=1;
+    assert(normal_route(2)==-72 && !state && !strcmp(switch_error.code,"MIPI_QUEUE_SET_FAILED"));
+    reject_queue=0;
+    assert(!normal_route(2) && !enabled && !fb_allocated && !queue.running);
     unsigned opens=init_calls, ticket=output_mipi_ticket(), masks=mask_flushes;
     assert(!normal_route(2) && ticket==output_mipi_ticket());
     assert(!output_route_push_raw(frame,ticket));
@@ -458,6 +484,8 @@ static void check_video(HD_VIDEO_FRAME *frame) {
     frame->loff[0]=frame->loff[1]=640;
     frame->phy_addr[0]=4096;
     frame->phy_addr[1]=4096+640*480;
+    pattern_active=1;
+    palette=PSEUDO_TYPE_HOT_IRON; /* Patterns always bypass the camera palette. */
     for (unsigned id=1;id<=10;id++) {
         unsigned flushes=video_flushes, maps=input_maps;
         static uint8_t expected[PATTERN_FRAME_BYTES];
@@ -473,16 +501,16 @@ static void check_video(HD_VIDEO_FRAME *frame) {
         assert(video_flushes==flushes+1 && input_maps==maps+1 && input_maps==input_syncs);
         assert(!memcmp(image,expected,sizeof(expected))); /* JPEG input remains unchanged. */
         if (id==5) {
-            /* Test the receiver checker against the software reference for a
-             * neutral-chroma ramp. Only a DSI capture can test actual blending. */
+            /* No overlay is used to synthesize black in the receiver fixture. */
+            assert(!enabled && !fb_allocated);
             FILE *rgb=fopen("pattern5.rgb","wb");
             assert(rgb);
             for (unsigned y=0;y<480;y++) {
                 uint8_t line[1280*3];
                 for (unsigned x=0;x<1280;x++) {
                     unsigned i=y*1280+x;
-                    assert(surface[i]==(uint8_t)(x/2));
-                    memset(line+x*3,overlay[i] ? 0 : surface[i],3);
+                    assert(surface[i]==((x&1) ? (uint8_t)(x/2) : 0));
+                    memset(line+x*3,surface[i],3);
                 }
                 assert(fwrite(line,1,sizeof(line),rgb)==sizeof(line));
             }
@@ -490,12 +518,14 @@ static void check_video(HD_VIDEO_FRAME *frame) {
         }
     }
     *frame=saved;
+    palette=PSEUDO_TYPE_NORMAL;
+    pattern_active=0;
     output_route_video_changed();
     unsigned flushes=video_flushes, maps=input_maps;
     assert(push_video(frame));
     image[16]^=0xff;
     assert(push_video(frame));
-    assert(video_flushes==flushes+2 && input_maps==maps+4 && init_calls==opens && mask_flushes==masks);
+    assert(video_flushes==flushes+2 && input_maps==maps+2 && init_calls==opens && mask_flushes==masks);
     for (int fail=FAIL_VB;fail<=FAIL_FLUSH;fail++) {
         fail_raw=fail;
         assert(!push_video(frame));
@@ -510,6 +540,62 @@ static void check_video(HD_VIDEO_FRAME *frame) {
     assert(output_route_stop()==-9 && allocated && mapped);
     assert(!output_route_stop() && !input_mapped && !allocated && !mapped);
     puts("PASS: 1280x480 Y/UV pairs, padding, ten cached patterns, source changes, faults and Stop retry");
+}
+
+static void check_palette_switches(HD_VIDEO_FRAME *frame) {
+    HD_VIDEO_FRAME saved=*frame;
+    frame->loff[0]=frame->loff[1]=640;
+    frame->phy_addr[0]=4096;
+    frame->phy_addr[1]=4096+640*480;
+    HD_VIDEO_FRAME input;
+    memcpy(&input,frame,sizeof(input));
+    static uint8_t source[sizeof(image)];
+    for (unsigned i=0;i<sizeof(image);++i) image[i]=(uint8_t)(i*71U+i/137U);
+    memcpy(source,image,sizeof(image));
+    osd_error=OSD_INIT;
+    assert(!normal_route(2) && push_video(frame) && !enabled && !fb_allocated);
+    unsigned opens=init_calls, masks=mask_flushes, ticket=output_mipi_ticket();
+    palette=PSEUDO_TYPE_REVERSE;
+    assert(!push_video(frame) && !enabled && !fb_allocated);
+    osd_error=0;
+    push_error=HD_ERR_OVERRUN;
+    assert(!push_video(frame) && attached && !enabled); /* Keep the old gray scanout. */
+    push_error=0;
+    for (int mode=1;mode<=3;mode++) {
+        palette=mode;
+        assert(push_video(frame) && enabled);
+    }
+    assert(mask_flushes==masks+1);
+    palette=PSEUDO_TYPE_NORMAL;
+    sync_error=-29;
+    assert(!push_video(frame) && enabled);
+    sync_error=0;
+    osd_error=OSD_DISABLE;
+    assert(!push_video(frame) && enabled);
+    osd_error=0;
+    push_error=HD_ERR_OVERRUN;
+    assert(!push_video(frame) && enabled); /* Keep the old palette scanout. */
+    push_error=0;
+    assert(push_video(frame) && !enabled && attached);
+    assert(!memcmp(image,source,sizeof(image)) && !memcmp(frame,&input,sizeof(input)));
+    assert(output_mipi_ticket()==ticket && init_calls==opens && mask_flushes==masks+1);
+    assert(!output_route_stop() && !attached && !fb_allocated);
+
+    /* A pattern selected before enabling MIPI must not require FB0 even
+     * when the last live camera frame used a palette. */
+    palette=PSEUDO_TYPE_HOT_IRON;
+    pattern_active=1;
+    osd_error=OSD_INIT;
+    assert(!normal_route(1) && !fb_allocated);
+    assert(output_route_push_dsi(frame,output_mipi_ticket(),5) && !enabled && !fb_allocated);
+    osd_error=0;
+    pattern_active=0;
+    output_route_video_changed();
+    assert(push_video(frame) && enabled && mask_flushes==masks+2);
+    assert(!output_route_stop() && !fb_allocated);
+    palette=PSEUDO_TYPE_NORMAL;
+    *frame=saved;
+    puts("PASS: gray without FB0, palette hot switches, failed push rollback and pattern-only startup");
 }
 
 static void fill_raw(uint8_t *dst) {
@@ -647,6 +733,7 @@ static void check_cpld(HD_VIDEO_FRAME *frame) {
 }
 
 static void check_raw(HD_VIDEO_FRAME *frame) {
+    palette=PSEUDO_TYPE_RAINBOW;
     assert(!normal_route(2));
     unsigned opens=init_calls;
     assert(!remove(MIPI_FULL_RANGE_PATH));
@@ -726,17 +813,20 @@ static void check_raw(HD_VIDEO_FRAME *frame) {
         mipi_raw_finish(0);
         while (__atomic_load_n(&pack_stall,__ATOMIC_ACQUIRE)!=2) usleep(1000);
         unsigned submitted=output_route_status().submitted;
-        assert(!normal_route(2) && enabled && !queue.running && !allocated);
+        pattern_active=1; /* Leaving RAW directly for a pattern must not enable FB0. */
+        assert(!normal_route(2) && !enabled && !queue.running && !allocated);
         hold_until_switch=0;
         __atomic_store_n(&pack_stall,0,__ATOMIC_RELEASE);
         assert(output_route_status().submitted==submitted);
         output_route_video_changed();
         assert(output_route_push_dsi(frame,output_mipi_ticket(),id));
+        pattern_active=0;
         output_route_video_changed();
         assert(push_video(frame));
     }
     assert(init_calls==opens && stop_calls==stops && mask_flushes==masks);
     assert(!output_route_stop() && !state);
+    palette=PSEUDO_TYPE_NORMAL;
     puts("PASS: hot video/RAW switching without stopping LCD0 or reallocating FB0, rollback and stale frame rejection");
 }
 
@@ -947,6 +1037,7 @@ int main(void) {
     assert(!output_route_stop() && !output_route_stop());
     check_video_mask(&frame);
     check_video(&frame);
+    check_palette_switches(&frame);
     check_raw(&frame);
     check_recovery(&frame);
     check_raw_recovery(0);

@@ -1,6 +1,7 @@
 #include "output_route.h"
 #include "DSI/dsi_output.h"
 #include "DSI/mipi_raw.h"
+#include "../Processing/test_pattern.h"
 #include "../../Device/CPLD/cpld.h"
 #include <pthread.h>
 #include <stdint.h>
@@ -79,6 +80,8 @@ static void *recover_output(void *unused)
 {
     (void)unused;
     pthread_detach(pthread_self());
+    /* Pattern publication takes the pattern lock before the route lock. */
+    const int pattern = display_test_pattern_active();
     pthread_mutex_lock(&lock);
     unsigned ticket = output.recovery_ticket;
     if (ticket == output_mipi_ticket() && output.last_full_ms &&
@@ -87,7 +90,7 @@ static void *recover_output(void *unused)
         OUTPUT_ERROR error = {0};
         output.last_full_ms = 0;
         HD_RESULT ret = dsi_output_stop();
-        if (ret == HD_OK) ret = dsi_output_start(source != 0, &error);
+        if (ret == HD_OK) ret = dsi_output_start(source != 0, pattern, &error);
         if (ret == HD_OK) {
             ++output.restarts;
             publish(output_route_get(), source);
@@ -131,7 +134,7 @@ static void queue_full_locked(unsigned ticket)
 /* All inputs have identical wire timing and VideoOut geometry. Prepare the
  * new producer before publishing its ticket. Old work can never be submitted
  * after publication, even if a RAW job was still being packed. */
-static HD_RESULT select_locked(int route, unsigned source, int opening, OUTPUT_ERROR *error)
+static HD_RESULT select_locked(int route, unsigned source, int opening, int pattern, OUTPUT_ERROR *error)
 {
     HD_RESULT ret;
     if (source) {
@@ -141,7 +144,8 @@ static HD_RESULT select_locked(int route, unsigned source, int opening, OUTPUT_E
             return ret;
         }
     }
-    ret = opening ? dsi_output_start(source != 0, error) : dsi_output_set_raw(source != 0, error);
+    ret = opening ? dsi_output_start(source != 0, pattern, error)
+                  : dsi_output_set_raw(source != 0, pattern, error);
     if (ret != HD_OK) {
         /* A failed open is cleaned up by close_locked() in the caller. */
         if (!opening && source) (void)mipi_raw_stop();
@@ -164,6 +168,8 @@ HD_RESULT output_route_set(int route, int requested_source, OUTPUT_ERROR *error)
         requested_source < LIVEVIEW_MIPI_VIDEO || requested_source > LIVEVIEW_MIPI_BPR)
         return HD_ERR_NG;
     const unsigned source = route == LIVEVIEW_OUTPUT_UVC ? 0 : (unsigned)requested_source;
+    /* Read before taking lock, including a pending RAW-to-pattern switch. */
+    const int pattern = display_test_pattern_active();
     pthread_mutex_lock(&lock);
     const int previous = output_route_get();
     const unsigned previous_source = output_mipi_ticket() & MIPI_SOURCE_MASK;
@@ -179,7 +185,7 @@ HD_RESULT output_route_set(int route, int requested_source, OUTPUT_ERROR *error)
         if ((source != 0) == (previous_source != 0))
             publish(route, source);
         else
-            ret = select_locked(route, source, 0, error);
+            ret = select_locked(route, source, 0, pattern, error);
     } else {
         ret = close_locked();
         if (ret != HD_OK) {
@@ -189,7 +195,7 @@ HD_RESULT output_route_set(int route, int requested_source, OUTPUT_ERROR *error)
             if (previous != LIVEVIEW_OUTPUT_UVC && !dsi_output_started()) {
                 OUTPUT_ERROR restore = {0};
                 HD_RESULT retry = close_locked();
-                if (retry == HD_OK) retry = select_locked(previous, previous_source, 1, &restore);
+                if (retry == HD_OK) retry = select_locked(previous, previous_source, 1, pattern, &restore);
                 if (retry != HD_OK) {
                     *error = (OUTPUT_ERROR){"DSI_STOP_RESTORE_FAILED", retry, restore.width, restore.height};
                     ret = retry;
@@ -198,7 +204,7 @@ HD_RESULT output_route_set(int route, int requested_source, OUTPUT_ERROR *error)
             }
         }
         if (ret == HD_OK && route != LIVEVIEW_OUTPUT_UVC) {
-            ret = select_locked(route, source, 1, error);
+            ret = select_locked(route, source, 1, pattern, error);
             if (ret != HD_OK) {
                 HD_RESULT cleanup = close_locked();
                 if (cleanup != HD_OK) printf("DSI cleanup failed=%d\n", cleanup);

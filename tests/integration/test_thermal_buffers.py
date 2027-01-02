@@ -54,7 +54,8 @@ static int hd_common_mem_init(const HD_COMMON_MEM_INIT_CONFIG *cfg) {
     assert(cfg->pool_info[0].blk_size == 32 + 4 + 4 + ATTO640_INPUT_POOL_WIDTH * RAW_SIZE_H * 2U);
     assert(cfg->pool_info[1].blk_cnt == 11);
     assert(cfg->pool_info[2].blk_cnt == 5);
-    assert(cfg->pool_info[5].blk_cnt == 4 && cfg->pool_info[5].blk_size == 1280 * 480 * 3 / 2 + 32);
+    /* Three queued frames, one being scanned out and one being prepared. */
+    assert(cfg->pool_info[5].blk_cnt == 5 && cfg->pool_info[5].blk_size == 1280 * 480 * 3 / 2 + 32);
     for (unsigned i = 0; i < 6; ++i) {
         assert(cfg->pool_info[i].type == HD_COMMON_MEM_COMMON_POOL);
         assert(cfg->pool_info[i].ddr_id == DDR_ID0);

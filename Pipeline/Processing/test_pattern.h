@@ -7,6 +7,8 @@
 #define DISPLAY_PATTERN_PENDING (-1)
 
 unsigned display_test_pattern_get(void);
+/* Includes the RAW-to-pattern transition before the pattern is published. */
+int display_test_pattern_active(void);
 /* Returns a leased ID, zero for camera or DISPLAY_PATTERN_PENDING
  * to hold MIPI while UVC continues with camera frames. After a failed JPEG
  * completion it leaves the lease held until the encoder has stopped. */

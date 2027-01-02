@@ -72,9 +72,10 @@ NT533 透過 `L_GPIO(3)`（`/dev/gpiochip0` 第 163 線）控制 DSI 轉 CSI 的
 - 此專案的 `Driver/Display/panel.c` 和 `Driver/Display/dispdev_ifdsi.c` 是同一組 Linux NT35510 面板驅動原始碼。在對應 SDK 的工作副本，將這兩份檔放入 `code/hdal/ext_devices/panel/display_panel/disp_ifdsi_lcd1_nt35510/`，沿用 SDK 的 Makefile、panel_ver.c 及公共標頭。以該板的 Linux 設定重建並部署 `disp_ifdsi_lcd1_nt35510.ko` 和完整重編的 APP。APP Only 更新不會替換舊面板模組。
 - 開機腳本 `Driver/S10_SysInit2` 已列入面板及 `nvt_fb.ko`。APP 依 `mipi_source` 選擇資料來源，面板共用一組輸出設定。
 - 四條資料線使用 DSI Video Mode。所有來源共用 1280×480 有效區、1538 水平總長與 512 垂直總長。面板啟用 YCbCr 轉 RGB，關閉顯示端 Gamma、限幅、抖色和水平低通。前端 ISP Gamma 和偽彩沿用原設定。啟用 LCD0 後，唯讀參數 `/sys/module/disp_ifdsi_lcd1_nt35510/parameters/full_range` 應為 `Y`，表示色彩轉換、限幅、顯示 Gamma、DSI 時鐘與時序設定和 TX 啟動均已成功。線上數值仍須由接收端核對。
-- 一般影像和測試圖共用一張 1280×480 的 FB0 遮罩。APP 在 FB_INIT 後依序寫入 ARGB4444 的 `0xF000`（不透明黑）及 `0x0000`（透明），刷新快取後啟用。首次使用時配置 1,228,800 bytes。切到 RAW 僅停用遮罩，切回時直接啟用，關閉 MIPI 才釋放。直接啟動 RAW 時不需先建立遮罩。UVC 使用原本的 640×480 影像。
+- 一般灰階（`pseudo_color_mode=0`）和測試圖只讀取每列的 640 個 Y 值，依序寫成 `0 Y1 0 Y2 … 0 Y640`。每次取得新的共用緩衝區時，APP 將全部 307,200 個 UV 位元組填為 128。相同測試圖可重用已展開的影格。UVC 繼續使用原本的 640×480 影像。
+- 偽彩模式 1～3 重複每個 Y 和每組 UV，使用 FB0 將每對的第一個像素蓋黑。首次準備偽彩時配置 1,228,800 bytes，FB_INIT 後交錯寫入 ARGB4444 的 `0xF000`（不透明黑）與 `0x0000`（透明）。切回灰階、測試圖或 RAW 時停用遮罩，關閉 MIPI 才釋放。
 - 選擇 **Image Source** 時 LCD0 持續開啟。APP 在進入 RAW 時啟動封裝執行緒，離開時停止。從 RAW 直接切至測試圖時，儲存 CFG 期間暫停提交一般影像到 MIPI，UVC 可繼續送預覽。來源切換成功後，尚未提交的舊來源影格會被略過。VideoOut 可能仍在掃描已提交的影格，且 FB0 的變更與畫面更新未同步到同一個垂直同步訊號。接收端應等畫面穩定再擷取新來源。
-- 若模組參數不存在、FB0 切換失敗、HDAL 回報的尺寸或輸入格式不符，APP 拒絕切換並嘗試保留原來源。
+- 若模組參數不存在、切換輸出時 FB0 設定失敗，或 HDAL 回報的尺寸或輸入格式不符，APP 拒絕切換並嘗試保留原來源。預覽中切換偽彩或測試圖時，APP 會在提交影格前調整遮罩。若提交失敗，會嘗試恢復上一幀的遮罩狀態。
 - 僅當 `hd_videoout_push_in_buf()` 回傳 `HD_ERR_OVERRUN`（`-55`）時，才計為佇列滿。偶發時略過當幀。連續滿 2 秒，APP 會在背景重啟 LCD0 並沿用目前來源。成功提交、其他錯誤，或兩次嘗試間隔超過 1 秒，都會重新計時。重啟成功會增加 `dsi_restarts`，請再確認 `dsi_submitted` 和接收端畫面持續更新。
 - 開機無法啟動 DSI、背景復原失敗，或其他準備、提交錯誤連續發生 30 次時，系統退回 UVC 並保留 CFG。若當時正在送 RAW，封裝執行緒會退出並釋放兩個私有暫存。已保存來源可用 `GET liveview mipi_source` 查詢。
 - 重寫與目前運作中相同的 DSI 設定，會保留正在封裝的影格和錯誤計數。已退回 UVC 時，排除故障後再按 **Write** 即可重試 DSI。
@@ -174,4 +175,4 @@ python tests/integration/check_mipi_video.py pattern5.rgb --pattern5
 python tests/integration/check_mipi_video.py normal.rgb
 ```
 
-工具會列出第一個不符的影格、列、像素位置（均從 1 開始）和 RGB 值。請使用實際線路擷取檔。APP 的 NV12 緩衝區尚未套用硬體遮罩，UVC 及 RAW 也不使用這個排列。
+工具會列出第一個不符的影格、列、像素位置（均從 1 開始）和 RGB 值。請使用實際線路擷取檔。一般灰階與測試圖的 NV12 已在 Y 平面交錯寫入零值，偽彩則由 LCD0 疊加遮罩。UVC 和 RAW 保留各自的排列。

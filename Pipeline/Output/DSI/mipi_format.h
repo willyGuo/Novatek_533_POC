@@ -10,7 +10,8 @@ enum {
     MIPI_WIDTH = 2 * MIPI_IMAGE_WIDTH,
     MIPI_Y_BYTES = MIPI_WIDTH * MIPI_HEIGHT,
     MIPI_NV12_BYTES = MIPI_Y_BYTES * 3 / 2,
-    MIPI_POOL_BLOCKS = 4
+    /* Leave two blocks for scanout and the producer outside the waiting queue. */
+    MIPI_QUEUE_DEPTH = 3, MIPI_POOL_BLOCKS = MIPI_QUEUE_DEPTH + 2
 };
 
 /* NT533 stores RAW16 low byte first, the same order used on MIPI. */

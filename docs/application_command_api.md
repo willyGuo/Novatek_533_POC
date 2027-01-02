@@ -246,9 +246,9 @@ SET sensor cint 0x0005
 
 ### Test Pattern
 
-`EXEC liveview TEST PATTERN <0-10>` 在 UVC 和 MIPI DSI 分流前切換影像來源。`1`～`10` 選擇 12/26 範例的 640×480 NV12 灰階圖樣，`0` 關閉測試圖，若目前在傳 RAW 則保持 RAW。三種輸出模式均支援此功能。雙輸出時 UVC 將 640×480 圖樣編成 MJPEG。MIPI 的測試圖與一般影像都以 1280×480 RGB888 傳送，沒有資訊列。每列從 1 開始編號，奇數位置送 `00 00 00`，偶數位置依序送 P1～P640。兩者之間切換時共用同一張 FB0 遮罩，不重開 LCD0。RAW 模式關閉遮罩。
+`EXEC liveview TEST PATTERN <0-10>` 在 UVC 和 MIPI DSI 分流前切換影像來源。`1`～`10` 選擇 12/26 範例的 640×480 NV12 灰階圖樣，`0` 關閉測試圖，若目前在傳 RAW 則保持 RAW。三種輸出模式均支援此功能。雙輸出時 UVC 將 640×480 圖樣編成 MJPEG。MIPI 的測試圖與一般影像都以 1280×480 RGB888 傳送，沒有資訊列。每列從 1 開始編號，奇數位置送 `00 00 00`，偶數位置依序送 P1～P640。切換來源時 LCD0 持續運作。一般灰階和測試圖直接交錯寫入黑色，僅偽彩使用 FB0 遮罩。RAW 模式關閉遮罩。
 
-Toolkit 將兩種指令整合在 **Image Source**。從 RAW 選擇 `1`～`10` 的測試圖時，韌體先準備圖樣，再切回一般影像並保存 `mipi_source=0`，最後才顯示圖樣。若無法建立圖樣、切換 FB0 遮罩或儲存 CFG，會回覆錯誤。`SET liveview mipi_source <0-5>` 成功時會清除圖樣，之後切回一般影像不會恢復舊圖樣。失敗後可用 `GET liveview status` 核對 `test_pattern` 與 `mipi_source_active`。
+Toolkit 將兩種指令整合在 **Image Source**。從 RAW 選擇 `1`～`10` 的測試圖時，韌體先準備圖樣，再切回一般影像並保存 `mipi_source=0`，最後才顯示圖樣。若無法建立圖樣、切回一般影像或儲存 CFG，會回覆錯誤。`SET liveview mipi_source <0-5>` 成功時會清除圖樣，之後切回一般影像不會恢復舊圖樣。失敗後可用 `GET liveview status` 核對 `test_pattern` 與 `mipi_source_active`。
 
 成功回覆含 `test_pattern` 和 `persistent:false`，`GET liveview status` 也會顯示目前選擇。切換輸出路徑會沿用目前的圖樣。停止 Liveview 會將選擇歸零，停止時送指令會回覆 `LIVEVIEW_REQUIRED`。
 
