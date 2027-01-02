@@ -61,7 +61,6 @@ typedef struct {
 } VIDEO_LIVEVIEW;
 typedef struct { VIDEO_LIVEVIEW stream[1]; int module_open_attempted; } LIVEVIEW_CONTEXT;
 static unsigned startup_fps;
-static unsigned cfg_startup_fps(void) { return startup_fps; }
 enum {
     HD_VIDEOCAP_PARAM_DRV_CONFIG = 1,
     HD_VIDEOCAP_PARAM_CTRL, HD_VIDEOCAP_PARAM_IN, HD_VIDEOCAP_PARAM_IN_CROP,
@@ -411,6 +410,12 @@ static void test_startup_skip(void)
     puts("PASS: startup skip counts released frames and bounds continuous capture failures");
 }
 
+static HD_RESULT open_with_usb(VIDEO_LIVEVIEW *stream, HD_DIM *dim)
+{
+    HD_RESULT ret = open_module(stream, dim);
+    return ret == HD_OK ? liveview_finalize_usb(stream) : ret;
+}
+
 static void expect_calls(const unsigned *expected, unsigned count)
 {
     assert(calls == count);
@@ -452,37 +457,37 @@ int main(void)
     expect_calls(cap_param, 4);
     VIDEO_LIVEVIEW stream60 = {0};
     reset(0);
-    assert(open_module(&stream60, &dim) == HD_OK && stream60.uvc_output.uvac_opened);
+    assert(open_with_usb(&stream60, &dim) == HD_OK && stream60.uvc_output.uvac_opened);
     LIVEVIEW_CONTEXT ctx = {0};
     reset(0);
-    assert(liveview_prepare_usb(&ctx,0)==HD_OK && !calls && !ctx.module_open_attempted);
+    assert(liveview_prepare_usb(&ctx,0,startup_fps)==HD_OK && !calls && !ctx.module_open_attempted);
     startup_fps=60;
-    assert(liveview_prepare_usb(&ctx,0)==HD_OK && calls==1 && ctx.module_open_attempted);
+    assert(liveview_prepare_usb(&ctx,0,startup_fps)==HD_OK && calls==1 && ctx.module_open_attempted);
     startup_fps=0;
     reset(0);
-    assert(open_module(ctx.stream, &dim)==HD_OK && calls==11 && !usb_closes);
+    assert(open_with_usb(ctx.stream, &dim)==HD_OK && calls==11 && !usb_closes);
     ctx=(LIVEVIEW_CONTEXT){0};
     startup_fps=30;
     reset(0);
-    assert(liveview_prepare_usb(&ctx,0)==HD_OK && ctx.stream[0].uvc_output.fps==30);
+    assert(liveview_prepare_usb(&ctx,0,startup_fps)==HD_OK && ctx.stream[0].uvc_output.fps==30);
     startup_fps=0;
     reset(0);
-    assert(open_module(ctx.stream, &dim)==HD_OK && calls==12 && usb_closes==1);
+    assert(open_with_usb(ctx.stream, &dim)==HD_OK && calls==12 && usb_closes==1);
     assert(ctx.stream[0].uvc_output.uvac_opened && ctx.stream[0].uvc_output.fps==60);
     VIDEO_LIVEVIEW early = {.uvc_output={1,30}};
     fail_usb_close=1;
     reset(0);
-    assert(open_module(&early, &dim)==injected_error && calls==11 && usb_closes==2);
+    assert(open_with_usb(&early, &dim)==injected_error && calls==11 && usb_closes==2);
     assert(early.uvc_output.uvac_opened && early.uvc_output.fps==30);
     fail_usb_close=0;
     ctx=(LIVEVIEW_CONTEXT){0};
     startup_fps=60;
     reset(1);
-    assert(liveview_prepare_usb(&ctx,0)==HD_OK && calls==1 && usb_closes==3);
+    assert(liveview_prepare_usb(&ctx,0,startup_fps)==HD_OK && calls==1 && usb_closes==3);
     assert(!ctx.stream[0].uvc_output.uvac_opened);
     startup_fps=0;
     reset(0);
-    assert(open_module(ctx.stream, &dim)==HD_OK && calls==12);
+    assert(open_with_usb(ctx.stream, &dim)==HD_OK && calls==12);
     assert(ctx.stream[0].uvc_output.fps==60);
     puts("PASS: reuse early UVC only for matching FPS and retain failed close for Stop");
     for (unsigned fps = 0; fps <= 61; ++fps) {
@@ -511,7 +516,7 @@ int main(void)
     assert(calls == 2 && keys[0] == HD_VIDEOPROC_PARAM_IN_CROP);
     for (unsigned fail = 0; fail <= 12; ++fail) {
         VIDEO_LIVEVIEW stream = {0}; reset(fail);
-        assert(open_module(&stream, &dim) == (fail ? injected_error : HD_OK));
+        assert(open_with_usb(&stream, &dim) == (fail ? injected_error : HD_OK));
         assert(calls == (fail ? fail : 12));
         /* A successful open remains published even if its configuration fails. */
         assert(stream.cap_ctrl == (fail == 1 ? 0U : 1001U));
@@ -589,19 +594,21 @@ def main():
     display = fw.pipeline("Processing/display_pipeline.c")
     raw = fw.pipeline("Processing/raw_pipeline.c")
     startup = extract_function(source, "liveview_start_pipeline", "int")
-    order = ("liveview_prepare_usb(", "init_thermal_frame(", "nuc_bind_runtime(",
-             "liveview_start_nuc(", "vendor_isp_set_iq(", "ffc_bind_runtime(",
-             "init_thermal_TDC_mem(", "liveview_wait_nuc(", "app_config_load(",
-             "open_module(", "uvc_output_enable_control(")
+    order = ("cfg_read_startup(", "liveview_prepare_usb(", "init_thermal_frame(", "nuc_bind_runtime(",
+             "liveview_start_nuc(", "vendor_isp_set_iq(", "liveview_start_ffc(",
+             "init_thermal_TDC_mem(", "open_module(", "liveview_start_capture(ctx, startup.sensor)",
+             "skip_vcap_frame(", "liveview_capture_startup_ffc(", "liveview_wait_tables(",
+             "app_config_load(", "memcmp(cfg.sensor", "liveview_finalize_usb(",
+             "liveview_finish_startup_ffc(", "uvc_output_enable_control(", "uvc_output_start(")
     offsets = [startup.index(step) for step in order]
     assert offsets == sorted(offsets)
     assert not re.search(r"\b(?:sleep|usleep|nanosleep|liveview_sleep_ms)\s*\(", startup), \
-        "Liveview startup should wait for captured frames in the RAW worker"
+        "Liveview startup must wait for captured frames rather than a fixed sleep"
     modes = re.findall(r"^#define ATTO640_MODE_\d+_FPS .+$", source, re.MULTILINE)
     assert len(modes) == 1
     selected = ("\n".join(modes) + "\n" + fw.definitions(capture, "set_cap_cfg", "set_cap_param") +
                 fw.definitions(display, "set_proc_cfg", "set_proc_param") +
-                fw.definitions(source, "liveview_prepare_usb", "open_module"))
+                fw.definitions(source, "liveview_prepare_usb", "open_module", "liveview_finalize_usb"))
     selected += re.search(r"^#define STARTUP_VCAP_STALL_MS .+$", source, re.M)[0] + "\n"
     selected += extract_function(source, "liveview_is_stopping", "inline int")
     selected += fw.definitions(capture, "skip_vcap_frame")

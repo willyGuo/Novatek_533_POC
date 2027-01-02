@@ -610,8 +610,10 @@ def main():
     startup = section(live, "static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)\n{",
                       "static HD_RESULT liveview_stop_pipeline(")
     assert (startup.index("IQT_ITEM_RLD_CONFIG") < startup.index("bpr_disable_isp()")
-            < startup.index("bpr_load_table()") < startup.index("app_config_load(")
-            < startup.index("hd_videocap_start(") < startup.index("hd_videoproc_start(")
+            < startup.index("bpr_load_table()") < startup.index("liveview_start_capture(")
+            < startup.index("if (bpr_disable_isp()", startup.index("liveview_start_capture("))
+            < startup.index("liveview_capture_startup_ffc(") < startup.index("app_config_load(")
+            < startup.index("hd_videoproc_start(")
             < startup.rindex("bpr_disable_isp()") < startup.index("uvc_output_start("))
     preview = fw.definitions(fw.pipeline("Processing/raw_pipeline.c"), "liveview_process_live_frame")
     assert (preview.index("liveview_service_raw_copy(") < preview.index("tdc_apply(")

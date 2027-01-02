@@ -68,11 +68,13 @@ def main():
         (tmp / "vendor_gfx.h").write_text(GFX, encoding="utf-8")
         seq = fw.pipeline("Calibration/ffc_sequence.c")
         worker = (fw.definitions(fw.pipeline("Buffer/raw_buffer.c"), "raw_active_row",
-                                 "copy_active_rows", "copy_active_raw_frame") +
+                                 "copy_active_rows", "copy_active_raw_frame", "raw_cpu_output_frame") +
                   fw.definitions(seq, "liveview_sync_ffc_upstream", "liveview_poll_corrections",
                                  "liveview_collect_ffc_sum", "liveview_drain_shutter_queue",
-                                 "liveview_wait_shutter", "liveview_ffc_average", "liveview_update_ffc",
-                                 "liveview_finish_shutter", "liveview_run_shading_calibration",
+                                 "liveview_wait_shutter", "liveview_capture_startup_ffc",
+                                 "liveview_ffc_average", "liveview_update_ffc",
+                                 "liveview_finish_shutter", "liveview_finish_startup_ffc",
+                                 "liveview_run_shading_calibration",
                                  "liveview_run_shutter_calibration_cycle"))
         (tmp / "worker.inc").write_text(worker, encoding="utf-8")
         controller = ("void liveview_control_lock(void) { pthread_mutex_lock(&g_liveview_lifecycle_lock); }\n"

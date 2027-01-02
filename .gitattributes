@@ -1,1 +1,6 @@
 Driver/S10_SysInit2 text eol=lf
+Driver/Boot/S08_Userdata text eol=lf
+Driver/Boot/S10_SysInit2 text eol=lf
+Driver/Boot/rcS text eol=lf
+# Unified diffs prefix each context line (including empty lines) with a space.
+Driver/Boot/*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab

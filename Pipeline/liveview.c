@@ -221,11 +221,15 @@ static HD_RESULT open_module(VIDEO_LIVEVIEW *p_stream, HD_DIM* p_proc_max_dim)
 		return ret;
 	if ((ret = hd_videoproc_open(HD_VIDEOPROC_0_IN_0, HD_VIDEOPROC_0_OUT_0, &p_stream->proc_path)) != HD_OK)
 		return ret;
+	return HD_OK;
+}
 
+static HD_RESULT liveview_finalize_usb(VIDEO_LIVEVIEW *p_stream)
+{
 	/* The applied profile is authoritative, even if it changed during startup. */
 	if (p_stream->uvc_output.uvac_opened) {
 		if (p_stream->uvc_output.fps == g_fps) return HD_OK;
-		ret = uvc_output_close(&p_stream->uvc_output);
+		HD_RESULT ret = uvc_output_close(&p_stream->uvc_output);
 		if (ret != HD_OK) return ret;
 	}
 	return uvc_output_open(&p_stream->uvc_output,
@@ -258,9 +262,8 @@ static HD_RESULT close_module(VIDEO_LIVEVIEW *p_stream)
 	return ret;
 }
 
-static HD_RESULT liveview_prepare_usb(LIVEVIEW_CONTEXT *ctx, UINT64 setup_start_ms)
+static HD_RESULT liveview_prepare_usb(LIVEVIEW_CONTEXT *ctx, UINT64 setup_start_ms, UINT32 fps)
 {
-	const UINT32 fps = cfg_startup_fps();
 	UVC_OUTPUT *output = &ctx->stream[0].uvc_output;
 	if (!fps) return HD_OK;
 
@@ -277,11 +280,11 @@ static HD_RESULT liveview_prepare_usb(LIVEVIEW_CONTEXT *ctx, UINT64 setup_start_
 	return HD_OK;
 }
 
-static void liveview_apply_startup_sensor(void)
+static void liveview_apply_startup_sensor(const int *early_sensor)
 {
 	for (unsigned i = 0; i < ATTO_SENSOR_COUNT; ++i) {
 		uint16_t previous, actual;
-		int requested = app_config_startup_sensor(i);
+		int requested = early_sensor ? early_sensor[i] : app_config_startup_sensor(i);
 		const char *label = atto_sensor_specs[i].label;
 
 		if (requested < 0)
@@ -310,6 +313,19 @@ static void liveview_apply_startup_sensor(void)
 	}
 }
 
+static HD_RESULT liveview_start_capture(LIVEVIEW_CONTEXT *ctx, const int *early_sensor)
+{
+	HD_RESULT ret = hd_videocap_start(ctx->stream[0].cap_path);
+	if (ret != HD_OK) {
+		printf("videocap start failed=%d\n", ret);
+		return ret;
+	}
+	ctx->cap_started = 1;
+	/* Sensor mode initialization resets these registers. */
+	liveview_apply_startup_sensor(early_sensor);
+	return HD_OK;
+}
+
 static void *liveview_load_nuc(void *unused)
 {
 	const UINT64 start_ms = liveview_get_time_ms();
@@ -332,16 +348,48 @@ static void liveview_start_nuc(LIVEVIEW_CONTEXT *ctx)
 	}
 }
 
-static HD_RESULT liveview_wait_nuc(LIVEVIEW_CONTEXT *ctx)
+static void *liveview_load_ffc(void *arg)
 {
-	if (!ctx->nuc_thread_created) return HD_OK;
-	int err = pthread_join(ctx->nuc_thread_id, NULL);
+	VIDEO_LIVEVIEW *stream = arg;
+	const UINT64 start_ms = liveview_get_time_ms();
+	ffc_bind_runtime(stream->thermal_ffc_b_plus_va, stream->thermal_ffc_b_minus_va,
+	                 VDO_RAW_BUFSIZE(RAW_SIZE_W, RAW_SIZE_H, CAP_OUT_FMT));
+	int status = ffc_init_table();
+	printf("FFC init result=%d, elapsed=%llu ms\n", status,
+	       (unsigned long long)(liveview_get_time_ms() - start_ms));
+	return NULL;
+}
+
+static void liveview_start_ffc(LIVEVIEW_CONTEXT *ctx, int parallel)
+{
+	if (parallel) {
+		int err = pthread_create(&ctx->ffc_thread_id, NULL, liveview_load_ffc, ctx->stream);
+		if (!err) {
+			ctx->ffc_thread_created = 1;
+			return;
+		}
+		printf("FFC worker unavailable=%d, loading synchronously\n", err);
+	}
+	liveview_load_ffc(ctx->stream);
+}
+
+static HD_RESULT liveview_join_loader(pthread_t *id, int *created, const char *name)
+{
+	if (!*created) return HD_OK;
+	int err = pthread_join(*id, NULL);
 	if (err != 0) {
-		printf("NUC join failed=%d; retain buffers and retry Stop\n", err);
+		printf("%s join failed=%d; retain buffers and retry Stop\n", name, err);
 		return HD_ERR_NG;
 	}
-	ctx->nuc_thread_created = 0;
+	*created = 0;
 	return HD_OK;
+}
+
+static HD_RESULT liveview_wait_tables(LIVEVIEW_CONTEXT *ctx)
+{
+	HD_RESULT nuc = liveview_join_loader(&ctx->nuc_thread_id, &ctx->nuc_thread_created, "NUC");
+	HD_RESULT ffc = liveview_join_loader(&ctx->ffc_thread_id, &ctx->ffc_thread_created, "FFC");
+	return nuc != HD_OK ? nuc : ffc;
 }
 
 /* The lifecycle lock stays held during Start and Stop. The RAW worker must
@@ -370,6 +418,8 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 	const UINT64 setup_start_ms = liveview_get_time_ms();
 	HD_RESULT ret = HD_OK;
 	VIDEO_LIVEVIEW *stream = ctx->stream;
+	APP_CONFIG_VALUES startup;
+	STARTUP_FFC dark = {0};
 	HD_DIM main_dim;
 	ISPT_C_GAIN cgain = {0};
 	IQT_CFG_INFO cfg_info = {0};
@@ -413,7 +463,8 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 	ctx->isp_inited = 1;
 
 	/* Begin host enumeration before allocating and populating correction planes. */
-	ret = liveview_prepare_usb(ctx, setup_start_ms);
+	const int early = cfg_read_startup(&startup);
+	ret = liveview_prepare_usb(ctx, setup_start_ms, startup.fps);
 	if (ret != HD_OK) goto exit;
 
 	ctx->thermal_frame_created = 1;
@@ -490,49 +541,69 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 	}
 	liveview_set_shutter_fault(0);
 
-	ffc_bind_runtime(stream[0].thermal_ffc_b_plus_va,
-					 stream[0].thermal_ffc_b_minus_va,
-			 VDO_RAW_BUFSIZE(RAW_SIZE_W, RAW_SIZE_H, CAP_OUT_FMT));
-	fprintf(stderr, "[BOOT-D2] FFC bind returned; FFC init begin\n");
-	int ffc_status = ffc_init_table();
-	fprintf(stderr, "[BOOT-D2] FFC init returned %d; TDC init begin\n", ffc_status);
+	liveview_start_ffc(ctx, early);
 	ret = init_thermal_TDC_mem();
-	fprintf(stderr, "[BOOT-D2] TDC init returned %d\n", (int)ret);
 	if (ret != HD_OK) {
 		printf("init thermal mem failed\n");
 		goto exit;
 	}
 
-	/* CFG defaults must see the final table availability. */
-	ret = liveview_wait_nuc(ctx);
-	if (ret != HD_OK) goto exit;
-	fprintf(stderr, "[BOOT-D2] APP config begin\n");
-	ret = app_config_load();
-	fprintf(stderr, "[BOOT-D2] APP config returned %d\n", (int)ret);
-	if (ret != 0) {
-		printf("apply CFG settings failed; check the messages above\n");
-	}
-	// open video_liveview modules (main)
-	stream[0].proc_max_dim.w = VDO_SIZE_W; //assign by user
-	stream[0].proc_max_dim.h = VDO_SIZE_H; //assign by user
+	stream[0].proc_max_dim.w = VDO_SIZE_W;
+	stream[0].proc_max_dim.h = VDO_SIZE_H;
 	ctx->module_open_attempted = 1;
-	ret = open_module(&stream[0], &stream[0].proc_max_dim);
-	if (ret != HD_OK) {
-		printf("open fail=%d\n", ret);
-		goto exit;
-	}
-	ret = uvc_output_enable_control(&stream[0].uvc_output);
-	if (ret != HD_OK) {
-		printf("CDC control start failed=%d\n", ret);
-		goto exit;
+	if (early) {
+		/* VCAP has a fixed 60 Hz mode. No correction plane or VideoProc
+		 * output is read while the two loaders own the calibration data. */
+		ret = open_module(stream, &stream[0].proc_max_dim);
+		if (ret != HD_OK) goto exit;
+		ret = set_cap_param(stream[0].cap_path);
+		if (ret != HD_OK) goto exit;
+		ret = liveview_start_capture(ctx, startup.sensor);
+		if (ret != HD_OK) goto exit;
+		if (bpr_disable_isp() != 0) {
+			printf("ISP DPC still enabled before startup dark frames\n");
+			ret = HD_ERR_NG;
+			goto exit;
+		}
+		printf("Early startup skip %u frames at pipeline +%llu ms\n",
+		       startup.startup_skip_frames, (unsigned long long)(liveview_get_time_ms() - setup_start_ms));
+		skip_vcap_frame(stream, startup.startup_skip_frames);
+		if (liveview_is_stopping(stream) ||
+		    liveview_capture_startup_ffc(stream, &dark, startup.shutter_close_wait_ms) != 0) {
+			printf("Startup dark frame capture failed\n");
+			ret = HD_ERR_NG;
+			goto exit;
+		}
+		printf("Startup dark frames saved at pipeline +%llu ms\n",
+		       (unsigned long long)(liveview_get_time_ms() - setup_start_ms));
 	}
 
-	// set videocap parameter
-	ret = set_cap_param(stream[0].cap_path);
-	if (ret != HD_OK) {
-		printf("set cap fail=%d\n", ret);
-		goto exit;
+	/* CFG defaults must see the final table availability. */
+	ret = liveview_wait_tables(ctx);
+	if (ret != HD_OK) goto exit;
+	ret = app_config_load();
+	if (ret != 0) {
+		printf("apply CFG settings failed; check the messages above\n");
+		if (early) goto exit;
 	}
+	const APP_CONFIG_VALUES cfg = cfg_snapshot();
+	if (early) {
+		if (!cfg.ffc_startup_enable || cfg.startup_skip_frames != startup.startup_skip_frames ||
+		    cfg.shutter_close_wait_ms != startup.shutter_close_wait_ms ||
+		    memcmp(cfg.sensor, startup.sensor, sizeof(cfg.sensor)) != 0) {
+			printf("Startup settings changed during capture. Restart Liveview.\n");
+			ret = HD_ERR_NG;
+			goto exit;
+		}
+	} else {
+		ret = open_module(stream, &stream[0].proc_max_dim);
+		if (ret != HD_OK) goto exit;
+		ret = set_cap_param(stream[0].cap_path);
+		if (ret != HD_OK) goto exit;
+	}
+
+	ret = liveview_finalize_usb(stream);
+	if (ret != HD_OK) goto exit;
 
 	// Keep VideoProc at camera resolution. Only the LCD0 branch expands the width.
 	main_dim.w = RAW_ACTIVE_W;
@@ -589,16 +660,10 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 	printf("Pseudo color mode=%d (%s)\n", pseudo_get_mode(),
 	       pseudo_mode_name(pseudo_get_mode()));
 
-	// start video_liveview modules (main)
-	ret = hd_videocap_start(stream[0].cap_path);
-	if (ret != HD_OK) {
-		printf("videocap start failed=%d\n", ret);
-		goto exit;
+	if (!early) {
+		ret = liveview_start_capture(ctx, NULL);
+		if (ret != HD_OK) goto exit;
 	}
-	ctx->cap_started = 1;
-
-	/* Apply sensor overrides after mode initialization, before RAW processing and startup FFC. */
-	liveview_apply_startup_sensor();
 
 	ret = hd_videoproc_start(stream[0].proc_path);
 	if (ret != HD_OK) {
@@ -614,16 +679,28 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 		goto exit;
 	}
 
-	/* The RAW worker skips startup frames and runs the configured startup FFC. */
+	if (early) {
+		if (liveview_finish_startup_ffc(stream, &dark) != 0) {
+			printf("Startup dark frame correction failed\n");
+			ret = HD_ERR_NG;
+			goto exit;
+		}
+		printf("Startup FFC complete at pipeline +%llu ms\n",
+		       (unsigned long long)(liveview_get_time_ms() - setup_start_ms));
+	}
+	ret = uvc_output_enable_control(&stream[0].uvc_output);
+	if (ret != HD_OK) {
+		printf("CDC control start failed=%d\n", ret);
+		goto exit;
+	}
 	ret = uvc_output_start(&stream[0].uvc_output);
 	if (ret != HD_OK) {
 		printf("UVC output start failed=%d\n", ret);
 		goto exit;
 	}
 
-	/* Overlap real sensor warm-up and startup FFC with display setup.
+	/* Legacy profiles warm up in the RAW worker during display setup.
 	 * No frame can reach VideoProc or a RAW output before the signal. */
-	const APP_CONFIG_VALUES cfg = cfg_snapshot();
 	const int route = cfg.output_route;
 	OUTPUT_ERROR error = {0};
 	raw_profile_reset();
@@ -668,7 +745,7 @@ static HD_RESULT liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)
 	VIDEO_LIVEVIEW *stream = ctx->stream;
 	HD_RESULT ret;
 
-	ret = liveview_wait_nuc(ctx);
+	ret = liveview_wait_tables(ctx);
 	if (ret != HD_OK) goto failed;
 	output_route_request_stop();
 	nuc_calibration_cancel();

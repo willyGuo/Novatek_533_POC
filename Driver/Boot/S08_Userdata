@@ -1,0 +1,56 @@
+#!/bin/sh
+#
+# Mount the userdata partition (jffs2) on /mnt/userdata.
+#
+# Pega 533: /dev is a tmpfs (see fstab) and "mdev -s" is only executed by
+# S15_NvtAppInit, i.e. AFTER this script. mtdblock nodes therefore do not
+# exist yet when we get here, so populate /dev first (or mknod the node).
+
+if [ -e /proc/nvt_info/bootts ]; then
+	echo "ud0" > /proc/nvt_info/bootts
+fi
+
+if [ ! -f /proc/mtd ]; then
+	echo "[userdata] /proc/mtd not ready"
+	exit 0
+fi
+
+num=$(awk -F'"' '$2 == "userdata" || $2 == "user0_0" { dev = $1; sub(/:.*/, "", dev); sub(/^mtd/, "", dev); print dev; exit }' /proc/mtd)
+if [ -z "$num" ]; then
+	echo "[userdata] partition not found"
+	exit 0
+fi
+
+# /dev is a fresh tmpfs at this point (fstab mount -a). Create the mtdblock
+# node directly from sysfs instead of running a full "mdev -s" scan (S10 runs
+# mdev -s anyway). Ensure /dev/null exists for shell redirection first.
+[ -e /dev/null ] || mknod /dev/null c 1 3
+node=/dev/mtdblock$num
+if [ ! -e "$node" ]; then
+	dev=$(cat /sys/class/block/mtdblock$num/dev 2>/dev/null)
+	if [ -n "$dev" ]; then
+		mknod "$node" b "${dev%%:*}" "${dev#*:}" 2>/dev/null
+	else
+		# fallback: mtdblock major is 31 on this kernel
+		mknod "$node" b 31 "$num" 2>/dev/null
+	fi
+fi
+
+if [ -e /proc/nvt_info/bootts ]; then
+	echo "ud1" > /proc/nvt_info/bootts
+fi
+
+if [ ! -e "$node" ]; then
+	echo "[userdata] $node not available"
+	exit 1
+fi
+
+mkdir -p /mnt/userdata
+if ! mount -t jffs2 "$node" /mnt/userdata; then
+	echo "[userdata] mount failed"
+	exit 1
+fi
+
+if [ -e /proc/nvt_info/bootts ]; then
+	echo "ud2" > /proc/nvt_info/bootts
+fi

@@ -118,26 +118,26 @@ int main(void)
         value = 99;
         assert(lens_temp_read(&value) != 0 && value == 99);
     }
-    liveview_apply_startup_sensor();
+    liveview_apply_startup_sensor(NULL);
     assert(!gsk_reads && !sensor_writes);
     overrides[ATTO_GSK] = 0x016d;
-    liveview_apply_startup_sensor();
+    liveview_apply_startup_sensor(overrides);
     assert(regs[0x4C] == 0x01 && regs[0x4D] == 0x6d && gsk_reads == 4 && gsk_writes == 2);
     overrides[ATTO_GSK] = 0;
     fail_gsk_write = gsk_writes + 2;
-    liveview_apply_startup_sensor();
+    liveview_apply_startup_sensor(NULL);
     assert(regs[0x4C] == 0x01 && regs[0x4D] == 0x6d && gsk_writes == 6);
     fail_gsk_read = 1;
-    liveview_apply_startup_sensor();
+    liveview_apply_startup_sensor(NULL);
     assert(gsk_writes == 6);
     fail_gsk_read = 0;
-    liveview_apply_startup_sensor();
+    liveview_apply_startup_sensor(NULL);
     assert(regs[0x4C] == 0 && regs[0x4D] == 0 && gsk_writes == 8);
     overrides[ATTO_GSK]=-1;
     overrides[ATTO_GFID]=0x91;
     overrides[ATTO_TINT]=0x0123;
     overrides[ATTO_CINT]=2;
-    liveview_apply_startup_sensor();
+    liveview_apply_startup_sensor(NULL);
     assert(regs[0x4B]==0x91 && regs[0x4F]==1 && regs[0x50]==0x23 && regs[0x5C]==5);
     assert(regs[0x40]==0x27 && gsk_writes==8);
     uint16_t field;
@@ -151,10 +151,10 @@ int main(void)
     fail_once=0x50;
     overrides[ATTO_TINT]=0x0273;
     overrides[ATTO_CINT]=0;
-    liveview_apply_startup_sensor();
+    liveview_apply_startup_sensor(NULL);
     assert(regs[0x4F]==1 && regs[0x50]==0x23 && regs[0x5C]==5 && regs[0x40]==0x83);
     overrides[ATTO_TINT]=0x05D6;
-    liveview_apply_startup_sensor();
+    liveview_apply_startup_sensor(NULL);
     assert(regs[0x4F]==5 && regs[0x50]==0xD6 && regs[0x5C]==5);
     assert(!atto_sensor_write(ATTO_TINT,0x2D6,30));
     assert(!atto_sensor_write(ATTO_TINT,0x5D6,60));
@@ -173,7 +173,7 @@ int main(void)
     drop_once=0x40;
     assert(atto_sensor_write(ATTO_CINT,5,30));
     drop_once=0x50;
-    liveview_apply_startup_sensor();
+    liveview_apply_startup_sensor(NULL);
     assert(regs[0x4F]==0 && regs[0x50]==10 && regs[0x5C]==5);
     drop_once=0x5C;
     assert(atto_sensor_write(ATTO_TINT,0x123,30) && regs[0x5C]==5 && regs[0x50]==10);
@@ -212,10 +212,12 @@ def main():
         unit, exe = tmp / "temperature.c", tmp / "temperature.exe"
         liveview = (ROOT / "Pipeline/liveview.c").read_text(encoding="utf-8")
         startup = extract_function(liveview, "liveview_start_pipeline", "int")
-        assert startup.index("ctx->cap_started = 1;") < startup.index("liveview_apply_startup_sensor();")
+        sensor = extract_function(liveview, "liveview_start_capture", "HD_RESULT")
+        assert sensor.index("hd_videocap_start(") < sensor.index("ctx->cap_started = 1;") < sensor.index("liveview_apply_startup_sensor(")
         display = startup.index("pthread_create(&stream[0].proc_thread_id")
         capture = startup.index("pthread_create(&stream[0].cap_thread_id")
-        assert startup.index("liveview_apply_startup_sensor();") < startup.index("uvc_output_start(")
+        assert startup.index("liveview_start_capture(ctx, startup.sensor)") < startup.index("skip_vcap_frame(")
+        assert startup.index("liveview_start_capture(ctx, NULL)") < startup.index("uvc_output_start(")
         assert startup.index("uvc_output_start(") < capture < startup.index("output_route_set(")
         assert startup.index("output_route_set(") < display < startup.index("liveview_signal_outputs(")
         overrides = extract_function(liveview, "liveview_apply_startup_sensor", "void")

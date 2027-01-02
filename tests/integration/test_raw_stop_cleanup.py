@@ -23,6 +23,7 @@ typedef struct {
     FRAME_LEASE proc_lease, cap_lease;
     UVC_OUTPUT uvc_output;
     uint64_t raw_input_timestamp, raw_input_count;
+    uintptr_t thermal_ffc_b_plus_va, thermal_ffc_b_minus_va;
     unsigned raw_input_next_slot;
 } VIDEO_LIVEVIEW;
 static int liveview_is_stopping(const VIDEO_LIVEVIEW *s) {
@@ -35,6 +36,8 @@ typedef struct {
     int isp_inited, thermal_frame_created;
     pthread_t nuc_thread_id;
     int nuc_thread_created;
+    pthread_t ffc_thread_id;
+    int ffc_thread_created;
     int module_open_attempted, cap_thread_created, proc_thread_created;
     int pseudo_started, snapshot_writer_started;
     int cap_started, proc_started;
@@ -130,7 +133,13 @@ static HD_RESULT mem_exit(void) { ++mem_exits; return fail_mem ? -21 : HD_OK; }
 static HD_RESULT hd_common_uninit(void) { ++common_exits; return fail_common ? -22 : HD_OK; }
 typedef uint64_t UINT64;
 static UINT64 liveview_get_time_ms(void) { return 0; }
-static int fail_create, fail_join, fail_table, nuc_loads;
+#define VDO_RAW_BUFSIZE(w,h,fmt) 614400U
+static int fail_create, fail_join, fail_table, nuc_loads, ffc_loads;
+static int ffc_init_table(void) {
+    assert(!frees);
+    ++ffc_loads;
+    return 0;
+}
 static int nuc_init_table(void) {
     assert(!frees);
     ++nuc_loads;
@@ -195,20 +204,24 @@ int main(void) {
     set_running(&ctx);
     fail_create=1;
     liveview_start_nuc(&ctx);
-    assert(!ctx.nuc_thread_created && nuc_loads==1 && liveview_wait_nuc(&ctx)==HD_OK);
+    liveview_start_ffc(&ctx,1);
+    assert(!ctx.nuc_thread_created && !ctx.ffc_thread_created && liveview_wait_tables(&ctx)==HD_OK);
+    assert(nuc_loads==1 && ffc_loads==1);
     fail_create=0; fail_table=1;
     liveview_start_nuc(&ctx);
-    assert(ctx.nuc_thread_created && liveview_wait_nuc(&ctx)==HD_OK && nuc_loads==2);
-    assert(!ctx.nuc_thread_created);
+    liveview_start_ffc(&ctx,1);
+    assert(ctx.nuc_thread_created && ctx.ffc_thread_created && liveview_wait_tables(&ctx)==HD_OK);
+    assert(!ctx.nuc_thread_created && !ctx.ffc_thread_created && nuc_loads==2 && ffc_loads==2);
     fail_table=0;
     liveview_start_nuc(&ctx);
+    liveview_start_ffc(&ctx,1);
     fail_join=1;
-    assert(liveview_stop_pipeline(&ctx)==HD_ERR_NG && ctx.nuc_thread_created);
+    assert(liveview_stop_pipeline(&ctx)==HD_ERR_NG && ctx.nuc_thread_created && ctx.ffc_thread_created);
     assert(ctx.thermal_frame_created && !frees && !closes && !module_exits);
     fail_join=0;
     assert(liveview_stop_pipeline(&ctx)==HD_OK && !ctx.nuc_thread_created);
-    assert(nuc_loads==3 && !ctx.thermal_frame_created);
-    puts("PASS: Stop releases RAW startup wait and joins NUC before freeing buffers");
+    assert(!ctx.ffc_thread_created && nuc_loads==3 && ffc_loads==3 && !ctx.thermal_frame_created);
+    puts("PASS: Stop releases RAW startup wait and joins both loaders before freeing buffers");
     set_running(&ctx);
     ctx.stream[0].proc_lease.held=1;
     waiter_created=ctx.proc_thread_created=1;

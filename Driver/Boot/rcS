@@ -1,0 +1,52 @@
+#!/bin/sh
+# fstab devices create
+mount -a
+# source profile_prjcfg on /etc/init.d/rcS (init script cycle) and /etc/profile (after startup cycle)
+export LD_LIBRARY_PATH="/lib"
+rc_profile /tmp/profile_prjcfg /sys/firmware/fdt
+source /tmp/profile_prjcfg
+
+echo "ker" > /proc/nvt_info/bootts
+echo "rcS" > /proc/nvt_info/bootts
+
+# On the NT533 thermal image S10 uses only rootfs. Join the mount before
+# any other service, especially S11, can seed the persistent settings.
+userdata_pid=
+userdata_failed=0
+wait_userdata() {
+	if ! wait "$userdata_pid" || ! grep -q ' /mnt/userdata jffs2 ' /proc/mounts; then
+		echo "[userdata] mount unavailable, skipping S11_BootApp"
+		userdata_failed=1
+	fi
+	userdata_pid=
+}
+
+for initscript in /etc/init.d/S[0-9][0-9]*
+do
+	[ -x "$initscript" ] || continue
+	if [ -n "$userdata_pid" ] && [ "$initscript" != /etc/init.d/S10_SysInit2 ]; then
+		wait_userdata
+	fi
+	if [ "$initscript" = /etc/init.d/S11_BootApp ] && [ "$userdata_failed" = 1 ]; then
+		continue
+	fi
+	echo "[Start] $initscript"
+	if [ "$initscript" = /etc/init.d/S08_Userdata ] &&
+	   [ "$SENSOR1" = sen_atto640 ] && [ -x /bin/Tiffany_thermal_533 ] &&
+	   [ -x /etc/init.d/S10_SysInit2 ]; then
+		# /dev is a fresh tmpfs. BusyBox ash opens /dev/null for background
+		# stdin before S08 can create the node and before S10 runs mdev.
+		if [ ! -c /dev/null ] && ! mknod /dev/null c 1 3; then
+			echo "[userdata] cannot create /dev/null, skipping S11_BootApp" >&2
+			userdata_failed=1
+			continue
+		fi
+		"$initscript" &
+		userdata_pid=$!
+	else
+		"$initscript"
+	fi
+done
+if [ -n "$userdata_pid" ]; then wait_userdata; fi
+
+echo "rcS" > /proc/nvt_info/bootts

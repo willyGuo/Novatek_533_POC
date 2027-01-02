@@ -536,26 +536,27 @@ void *raw_pipeline_thread(void *arg)
 {
 	VIDEO_LIVEVIEW* p_stream0 = (VIDEO_LIVEVIEW *)arg;
 	const UINT64 startup_ms = liveview_get_time_ms();
-	UINT64 tdc_next_update_ms = 0;
+	UINT64 tdc_next_update_ms = p_stream0->startup_tdc_next_ms;
 	UINT64 next_shutter_ms = 0;
 	VCAP_RATE_LIMIT rate = liveview_vcap_rate_init(g_fps);
 	int startup_ffc_pending;
 	int waiting_for_outputs = 1;
 
-	// Skip unstable frames once when the liveview pipeline starts.
-	printf("startup skip %u frame ++\r\n", g_startup_skip_frames);
-	skip_vcap_frame(p_stream0, g_startup_skip_frames);
-	printf("startup skip %u frame --\r\n", g_startup_skip_frames);
-
-	/* Prepare TDC before the first FFC reference and before streaming RAW. */
-	pthread_mutex_lock(&g_manual_calibration_lock);
-	if (!liveview_is_stopping(p_stream0) && !g_manual_calibration_active &&
-	    tdc_update_correction_table() == HD_OK) {
-		tdc_next_update_ms = liveview_get_time_ms() + (UINT64)tdc_get_interval_sec() * 1000U;
+	/* Early FFC already warmed up VCAP and latched the upstream TDC bank.
+	 * Rebuilding that bank here could invalidate the new reference. */
+	if (!p_stream0->startup_ffc_done) {
+		printf("startup skip %u frame ++\r\n", g_startup_skip_frames);
+		skip_vcap_frame(p_stream0, g_startup_skip_frames);
+		printf("startup skip %u frame --\r\n", g_startup_skip_frames);
+		pthread_mutex_lock(&g_manual_calibration_lock);
+		if (!liveview_is_stopping(p_stream0) && !g_manual_calibration_active &&
+		    tdc_update_correction_table() == HD_OK) {
+			tdc_next_update_ms = liveview_get_time_ms() + (UINT64)tdc_get_interval_sec() * 1000U;
+		}
+		pthread_mutex_unlock(&g_manual_calibration_lock);
 	}
-	pthread_mutex_unlock(&g_manual_calibration_lock);
 
-	startup_ffc_pending = ffc_is_startup_enabled();
+	startup_ffc_pending = !p_stream0->startup_ffc_done && ffc_is_startup_enabled();
 	while (!liveview_is_stopping(p_stream0)) {
 		const int paused = liveview_prepare_shutter_interval(&next_shutter_ms);
 		const int requested = !paused && liveview_ffc_request_pending();

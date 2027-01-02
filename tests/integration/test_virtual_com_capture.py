@@ -34,6 +34,8 @@ typedef int HD_RESULT;
 typedef struct { unsigned char *data; UINT64 timestamp; } HD_VIDEO_FRAME;
 typedef struct {
     int stop_requested;
+    int startup_ffc_done;
+    UINT64 startup_tdc_next_ms;
     int corrected_q3;
     unsigned cap_snap;
     struct { int held; } cap_lease;
@@ -109,7 +111,8 @@ static int raw_submit_failure, sleep_calls;
 static int request_kind, expected_request, finished_tests, forced_refresh, fail_cycle;
 static pthread_mutex_t g_manual_calibration_lock=PTHREAD_MUTEX_INITIALIZER;
 static int g_manual_calibration_active;
-static int tdc_update_correction_table(void) { return HD_OK; }
+static int tdc_inits;
+static int tdc_update_correction_table(void) { ++tdc_inits; return HD_OK; }
 static unsigned tdc_get_interval_sec(void) { return 60; }
 static int rawall_pending=1, drain_calls, drain_failure, fault_stops;
 static int startup_ffc;
@@ -120,7 +123,7 @@ static void skip_vcap_frame(VIDEO_LIVEVIEW *s,unsigned n) {
 }
 static void liveview_wait_for_outputs(VIDEO_LIVEVIEW *s) {
     assert(++output_waits==1 && !resumed);
-    if (startup_ffc) assert(skipped==30 && calibrated==1);
+    if (startup_ffc) assert(skipped==(s->startup_ffc_done ? 0U : 30U) && calibrated==1);
     if (abort_outputs) s->stop_requested=1;
 }
 static int ffc_is_startup_enabled(void) { return startup_ffc; }
@@ -539,6 +542,11 @@ int main(void)
     raw_pipeline_thread(&stream);
     assert(skipped == 30 && calibrated == 1 && resumed == 1 && !fault_stops);
     puts("PASS: skipped startup frames and completed startup FFC before first live frame");
+    stream=(VIDEO_LIVEVIEW){.startup_ffc_done=1,.startup_tdc_next_ms=60000};
+    output_waits=resumed=skipped=tdc_inits=drain_calls=0;
+    raw_pipeline_thread(&stream);
+    assert(!skipped && !tdc_inits && !drain_calls && calibrated==1 && resumed==1 && output_waits==1);
+    puts("PASS: early FFC keeps the TDC bank and does not repeat skip or close the shutter again");
     fail_cycle=1;
     for (cancel_calibration=0; cancel_calibration<=1; ++cancel_calibration) {
         stream=(VIDEO_LIVEVIEW){0};

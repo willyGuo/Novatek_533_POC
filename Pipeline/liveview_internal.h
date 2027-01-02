@@ -131,6 +131,8 @@ typedef struct _VIDEO_LIVEVIEW {
 	pthread_t  proc_thread_id;
 	int stop_requested;
 	int outputs_ready;
+	int startup_ffc_done;
+	UINT64 startup_tdc_next_ms;
 	volatile UINT32 cap_snap; /* Published RAW stage mask, or zero when idle. */
 
 	// (2)
@@ -224,6 +226,8 @@ typedef struct {
 	int thermal_frame_created;
 	pthread_t nuc_thread_id;
 	int nuc_thread_created;
+	pthread_t ffc_thread_id;
+	int ffc_thread_created;
 	int module_open_attempted;
 	int cap_thread_created;
 	int proc_thread_created;

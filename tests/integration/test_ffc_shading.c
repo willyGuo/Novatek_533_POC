@@ -65,9 +65,15 @@ int vendor_gfx_grph_trigger(int id, VENDOR_GFX_GRPH_TRIGGER_PARAM *p)
 #define SHUTTER_CALIBRATION_PAUSED 1
 #define PIXELS ((size_t)RAW_SIZE_W*RAW_SIZE_H)
 #define BYTES (PIXELS*sizeof(UINT16))
+#define RAW_INPUT_SLOT_COUNT 2U
+typedef struct { UINTPTR pa, blk, va; } RAW_INPUT_SLOT;
+typedef struct { HD_VIDEO_FRAME frames[FFC_AVERAGE_FRAME_COUNT]; UINT64 opened_ms; } STARTUP_FFC;
 typedef struct {
     int cap_path, stop_requested;
-    struct { UINTPTR pa, blk, va; } thermal_tdc_out, thermal_nuc_out, thermal_ffc_out;
+    int startup_ffc_done;
+    UINT64 startup_tdc_next_ms;
+    RAW_INPUT_SLOT thermal_tdc_out, thermal_nuc_out, thermal_ffc_out;
+    RAW_INPUT_SLOT raw_input_slots[RAW_INPUT_SLOT_COUNT], thermal_lut_source;
     UINTPTR thermal_k_frame_pa, thermal_b_plus_pa, thermal_b_minus_pa;
     UINTPTR thermal_nuc_minus_pa, thermal_nuc_plus_pa;
 } VIDEO_LIVEVIEW;
@@ -81,6 +87,15 @@ static int nuc_enabled=1, tdc_enabled, temp_updates;
 static int pulled, released, held, drained, open_calls, close_calls, reads;
 static int fail_pull, fail_nuc, fail_read, fail_open, stop_at;
 static int raw_constant=-1, vary_raw, padded_rows;
+static int replay, replay_nuc, shutter_fault;
+static void liveview_set_shutter_fault(int fault) { shutter_fault=fault; }
+static HD_RESULT tdc_update_correction_table(void) { return HD_OK; }
+static UINT32 tdc_get_interval_sec(void) { return 60; }
+#define HD_COMMON_MEM_DMA_TO_DEVICE 1
+static HD_RESULT hd_common_mem_cache_sync(void *p, UINT32 n, int dir) {
+    assert(!held && p && n==BYTES && dir==HD_COMMON_MEM_DMA_TO_DEVICE);
+    return hd_common_mem_flush_cache(p,n);
+}
 static UINT16 *raw_frame, *nuc_frame, *scratch, *plus, *minus, *out, *intermediate;
 static VIDEO_LIVEVIEW *running_stream;
 int nuc_is_enabled(void) { return nuc_enabled; }
@@ -142,6 +157,11 @@ HD_RESULT nuc_apply(HD_VIDEO_FRAME *in, HD_VIDEO_FRAME *output, UINTPTR k,
 {
     (void)k; (void)bp; (void)bm; (void)nm; (void)np; (void)dst; (void)blk; (void)w; (void)h;
     if (fail_nuc) return -8;
+    if (replay) {
+        assert(!held && !shutter_closed && in->loff[0]==RAW_SIZE_W*2);
+        assert(((UINT16 *)in->phy_addr[0])[0]==808+replay_nuc);
+        ++replay_nuc;
+    }
     for (size_t i=0; i<PIXELS; ++i) nuc_frame[i]=((UINT16 *)in->phy_addr[0])[i]+20;
     *output=*in; output->phy_addr[0]=(UINTPTR)nuc_frame;
     return 0;
@@ -151,7 +171,7 @@ static int mapped;
 static int raw_cpu_read_open(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *f, RAW_CPU_READ *read)
 {
     (void)stream;
-    assert(held && !mapped);
+    assert((replay ? !held : held) && !mapped);
     if (++reads==fail_read) return HD_ERR_NG;
     read->data=(const UINT16 *)f->phy_addr[0];
     read->stride=f->loff[0];
@@ -161,7 +181,7 @@ static int raw_cpu_read_open(VIDEO_LIVEVIEW *stream, const HD_VIDEO_FRAME *f, RA
 static int raw_cpu_read_close(VIDEO_LIVEVIEW *stream, const RAW_CPU_READ *read)
 {
     (void)stream; (void)read;
-    assert(held && mapped);
+    assert((replay ? !held : held) && mapped);
     mapped=0;
     return HD_OK;
 }
@@ -269,6 +289,62 @@ static void reset_capture(VIDEO_LIVEVIEW *stream)
     fail_pull=fail_nuc=fail_read=fail_open=stop_at=0;
     shutter_closed=0; stream->stop_requested=0;
     running_stream=stream;
+}
+
+static void test_startup_ffc(void)
+{
+    VIDEO_LIVEVIEW stream={0};
+    STARTUP_FFC dark={0};
+    RAW_INPUT_SLOT *slots[]={&stream.raw_input_slots[0], &stream.raw_input_slots[1],
+                             &stream.thermal_ffc_out, &stream.thermal_lut_source};
+    for (int i=0;i<4;++i) {
+        UINTPTR address=(UINTPTR)malloc(BYTES);
+        assert(address);
+        *slots[i]=(RAW_INPUT_SLOT){address,address,address};
+    }
+    g_shutter_close_wait_ms=200;
+    vary_raw=1;
+    for (unsigned delay=0;delay<=300;delay+=150) {
+        reset_capture(&stream);
+        stream.startup_ffc_done=0;
+        padded_rows=1;
+        assert(!liveview_capture_startup_ffc(&stream,&dark,200));
+        assert(wait_closed==200 && !wait_open && !held && !mapped && !shutter_closed);
+        assert(pulled==6 && pulled==released && close_calls==1 && open_calls==1);
+        for (int i=0;i<4;++i) {
+            assert(dark.frames[i].phy_addr[0]==slots[i]->pa);
+            assert(((UINT16 *)slots[i]->va)[PIXELS-1]==798+i);
+        }
+        memset(raw_frame,0,BYTES);
+        padded_rows=0;
+        elapsed_ms=delay;
+        replay=1; replay_nuc=0;
+        assert(!liveview_finish_startup_ffc(&stream,&dark));
+        replay=0;
+        assert(replay_nuc==4 && stream.startup_ffc_done && stream.startup_tdc_next_ms);
+        assert(wait_open==(delay<200 ? 200-delay : 0) && pulled==8 && released==8);
+        assert(!held && !mapped && open_calls==1 && close_calls==1);
+    }
+    vary_raw=0;
+    for (int failure=0; failure<5; ++failure) {
+        reset_capture(&stream);
+        stream.startup_ffc_done=shutter_fault=0;
+        if (failure==0) fail_pull=5;
+        if (failure==1) fail_read=2;
+        if (failure==2) fail_cache_after=3;
+        if (failure==3) stop_at=4;
+        if (failure==4) fail_open=1;
+        assert(liveview_capture_startup_ffc(&stream,&dark,200)<0 && !stream.startup_ffc_done);
+        assert(!held && !mapped && open_calls==1 && close_calls==1);
+        assert(shutter_fault==(failure==4) && shutter_closed==shutter_fault);
+    }
+    reset_capture(&stream);
+    assert(!liveview_capture_startup_ffc(&stream,&dark,200));
+    fail_nuc=1;
+    assert(liveview_finish_startup_ffc(&stream,&dark)<0 && !stream.startup_ffc_done);
+    assert(!held && !mapped && !shutter_closed && pulled==released);
+    for (int i=0;i<4;++i) free((void *)slots[i]->va);
+    puts("PASS: four independent dark frames, one shutter cycle, remaining settle and failure cleanup");
 }
 
 static void test_shading_upload(void)
@@ -524,6 +600,7 @@ int main(void)
     assert(liveview_run_shutter_calibration_cycle(&stream,&next,0,0,NULL)==0);
     assert(!held && !shutter_closed && pulled==released && reads==4);
     assert(pulled==4+2*2 && drained==6);
+    test_startup_ffc();
     reset_capture(&stream);
     g_shutter_close_wait_ms=200;
     gfx_elapsed=50;
@@ -635,7 +712,7 @@ int main(void)
     assert(liveview_run_shutter_calibration_cycle(&stream,&next,0,0,NULL)==0);
     for (size_t i=0; i<PIXELS; ++i) assert(scratch[i]==0x5a5a && plus[i]==0 && minus[i]==0);
     reset_capture(&stream);
-    UINT32 *sum32=liveview_collect_ffc_sum(&stream,32,NULL);
+    UINT32 *sum32=liveview_collect_ffc_sum(&stream,32,NULL,NULL);
     assert(sum32);
     UINT16 *mean32=liveview_ffc_average(sum32,32);
     assert(mean32);

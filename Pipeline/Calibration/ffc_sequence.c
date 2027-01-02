@@ -261,18 +261,21 @@ int liveview_poll_corrections(UINT64 *tdc_next_update_ms)
 /* Hold the correction lock across the entire sequence. Neither the static
  * nor the previous runtime mask may modify the frames used for detection. */
 static UINT32 *liveview_collect_ffc_sum(VIDEO_LIVEVIEW *stream, UINT32 frames,
-    LIVEVIEW_FFC_RAW_CAPTURE *capture)
+    LIVEVIEW_FFC_RAW_CAPTURE *capture, const STARTUP_FFC *dark)
 {
     UINT32 *sum = calloc((size_t)RAW_ACTIVE_W * RAW_ACTIVE_H, sizeof(*sum));
     UINT32 frame;
     if (!sum) return NULL;
+    if (dark && (capture || frames != FFC_AVERAGE_FRAME_COUNT)) goto done;
     if (capture && (!capture->frames || capture->frame_bytes != SNAPSHOT_FRAME_BYTES ||
                     frames > LIVEVIEW_FFC_RAW_COUNT)) goto done;
     liveview_sync_ffc_upstream();
     for (frame = 0; frame < frames && !liveview_is_stopping(stream); ++frame) {
         HD_VIDEO_FRAME captured = {0}, tdc_frame = {0}, nuc_frame = {0};
         HD_VIDEO_FRAME *current = &captured;
-        HD_RESULT status = liveview_cap_pull(stream, &captured, 1000);
+        HD_RESULT status = HD_OK;
+        if (dark) captured = dark->frames[frame];
+        else status = liveview_cap_pull(stream, &captured, 1000);
         if (status != HD_OK) {
             printf("FFC calibration capture failed: frame=%u error=%d\n", frame + 1U, status);
             goto done;
@@ -316,7 +319,7 @@ static UINT32 *liveview_collect_ffc_sum(VIDEO_LIVEVIEW *stream, UINT32 frames,
             copy_active_raw_frame(stream, &captured, capture->frames + 2U * frame * capture->frame_bytes,
                                   capture->frame_bytes, 0) != 0)
             status = HD_ERR_NG;
-        HD_RESULT released = liveview_cap_release(stream);
+        HD_RESULT released = dark ? HD_OK : liveview_cap_release(stream);
         if (status != HD_OK || released != HD_OK) goto done;
         if (capture) ++capture->count;
     }
@@ -338,13 +341,50 @@ static int liveview_drain_shutter_queue(VIDEO_LIVEVIEW *stream)
     return -1;
 }
 
-static int liveview_wait_shutter(VIDEO_LIVEVIEW *stream, UINT64 switched_ms)
+static int liveview_wait_shutter(VIDEO_LIVEVIEW *stream, UINT64 switched_ms, UINT32 wait_ms)
 {
     UINT64 now = liveview_get_time_ms();
     UINT64 elapsed = switched_ms && now >= switched_ms ? now - switched_ms : 0;
-    if (elapsed < g_shutter_close_wait_ms)
-        liveview_sleep_ms(g_shutter_close_wait_ms - (UINT32)elapsed);
+    if (elapsed < wait_ms)
+        liveview_sleep_ms(wait_ms - (UINT32)elapsed);
     return liveview_drain_shutter_queue(stream);
+}
+
+/* Only Start can use these four planes. The LUT worker has not received a
+ * loan, no frame has gone to VideoProc, and the FFC loader only writes B+/-.
+ * The TDC and NUC output planes must stay separate for replay. */
+int liveview_capture_startup_ffc(VIDEO_LIVEVIEW *stream, STARTUP_FFC *dark, UINT32 wait_ms)
+{
+    const RAW_INPUT_SLOT *slots[] = {
+        &stream->raw_input_slots[0], &stream->raw_input_slots[1],
+        &stream->thermal_ffc_out, &stream->thermal_lut_source
+    };
+    _Static_assert(RAW_INPUT_SLOT_COUNT >= 2U &&
+                   sizeof(slots) / sizeof(slots[0]) == FFC_AVERAGE_FRAME_COUNT,
+                   "Each startup exposure needs its own RAW plane");
+    int result = -1;
+    if (gpio_shutter_close() != 0) goto reopen;
+    if (liveview_wait_shutter(stream, liveview_get_time_ms(), wait_ms) != 0) goto reopen;
+    for (unsigned i = 0; i < FFC_AVERAGE_FRAME_COUNT; ++i) {
+        HD_VIDEO_FRAME frame = {0};
+        const RAW_INPUT_SLOT *slot = slots[i];
+        if (liveview_is_stopping(stream) || liveview_cap_pull(stream, &frame, 1000) != HD_OK)
+            goto reopen;
+        int copied = copy_active_raw_frame(stream, &frame, (unsigned char *)slot->va,
+                                           SNAPSHOT_FRAME_BYTES, 0);
+        if (liveview_cap_release(stream) != HD_OK || copied != 0) goto reopen;
+        if (hd_common_mem_cache_sync((void *)slot->va, SNAPSHOT_FRAME_BYTES,
+                                     HD_COMMON_MEM_DMA_TO_DEVICE) != HD_OK) goto reopen;
+        raw_cpu_output_frame(&dark->frames[i], &frame, slot->blk, slot->pa);
+    }
+    if (!liveview_is_stopping(stream)) result = 0;
+reopen:
+    if (gpio_shutter_open() != 0) {
+        liveview_set_shutter_fault(1);
+        return -1;
+    }
+    dark->opened_ms = liveview_get_time_ms();
+    return result;
 }
 
 static UINT16 *liveview_ffc_average(const UINT32 *sum, unsigned frames)
@@ -380,9 +420,9 @@ static int liveview_update_ffc(VIDEO_LIVEVIEW *stream, int test_mode,
 }
 
 static int liveview_finish_shutter(VIDEO_LIVEVIEW *stream, const UINT32 *sum,
-    const UINT16 *open_raw, int test_mode)
+    const UINT16 *open_raw, int test_mode, UINT64 opened_ms)
 {
-    const UINT64 opened_ms = liveview_get_time_ms();
+    const UINT64 compute_start_ms = liveview_get_time_ms();
     const unsigned frames = open_raw ? 32U : FFC_AVERAGE_FRAME_COUNT;
     BPR_PLAN *pending = NULL;
     int result = -1;
@@ -398,12 +438,36 @@ static int liveview_finish_shutter(VIDEO_LIVEVIEW *stream, const UINT32 *sum,
         }
     }
     UINT64 computed_ms = liveview_get_time_ms();
-    if (liveview_wait_shutter(stream, opened_ms) != 0) result = -1;
+    if (liveview_wait_shutter(stream, opened_ms, g_shutter_close_wait_ms) != 0) result = -1;
     if (result == 0) bpr_publish_runtime(pending);
     else bpr_discard_table(pending);
-    if (opened_ms && computed_ms >= opened_ms)
+    if (compute_start_ms && computed_ms >= compute_start_ms)
         printf("FFC after reopen: processing=%llu ms, settle=%u ms, result=%d\n",
-               (unsigned long long)(computed_ms - opened_ms), g_shutter_close_wait_ms, result);
+               (unsigned long long)(computed_ms - compute_start_ms), g_shutter_close_wait_ms, result);
+    return result;
+}
+
+/* Apply the final upstream tables to each uncorrected exposure before
+ * averaging so GFX rounding, saturation and BPR stay intact. */
+int liveview_finish_startup_ffc(VIDEO_LIVEVIEW *stream, const STARTUP_FFC *dark)
+{
+    int result = -1;
+    pthread_mutex_lock(&g_shutter_calibration_lock);
+    pthread_mutex_lock(&g_manual_calibration_lock);
+    if (!liveview_is_stopping(stream) && !g_manual_calibration_active && !liveview_bpr_capture_active()) {
+        if (tdc_update_correction_table() == HD_OK)
+            stream->startup_tdc_next_ms = liveview_get_time_ms() + (UINT64)tdc_get_interval_sec() * 1000U;
+        liveview_update_temperature_tables_locked(&stream->startup_tdc_next_ms);
+        UINT32 *sum = liveview_collect_ffc_sum(stream, FFC_AVERAGE_FRAME_COUNT, NULL, dark);
+        result = liveview_finish_shutter(stream, sum, NULL, 0, dark->opened_ms);
+        free(sum);
+        if (result == 0) {
+            stream->startup_ffc_done = 1;
+            __atomic_add_fetch(&g_weighted_history_generation, 1U, __ATOMIC_RELAXED);
+        }
+    }
+    pthread_mutex_unlock(&g_manual_calibration_lock);
+    pthread_mutex_unlock(&g_shutter_calibration_lock);
     return result;
 }
 
@@ -430,21 +494,22 @@ int liveview_run_shading_calibration(VIDEO_LIVEVIEW *stream,
 		goto done;
 	}
 	shutter_touched = 1;
-	if (gpio_shutter_open() != 0 || liveview_wait_shutter(stream, liveview_get_time_ms()) != 0)
+	if (gpio_shutter_open() != 0 ||
+	    liveview_wait_shutter(stream, liveview_get_time_ms(), g_shutter_close_wait_ms) != 0)
 		goto done;
 	printf("Shading: capture uniform blackbody, 32 frames (NUC on, FFC bypassed)\n");
-	sum = liveview_collect_ffc_sum(stream, 32U, NULL);
+	sum = liveview_collect_ffc_sum(stream, 32U, NULL, NULL);
 	if (!sum) goto done;
 	open_raw = liveview_ffc_average(sum, 32U);
 	free(sum);
 	sum = NULL;
 	if (!open_raw || gpio_shutter_close() != 0 ||
-	    liveview_wait_shutter(stream, liveview_get_time_ms()) != 0) goto done;
+	    liveview_wait_shutter(stream, liveview_get_time_ms(), g_shutter_close_wait_ms) != 0) goto done;
 	printf("Shading: capture closed shutter, 32 frames (same NUC/TDC)\n");
-	sum = liveview_collect_ffc_sum(stream, 32U, NULL);
+	sum = liveview_collect_ffc_sum(stream, 32U, NULL, NULL);
 	if (gpio_shutter_open() != 0) goto done;
 	shutter_touched = 0;
-	if (liveview_finish_shutter(stream, sum, open_raw, 0) != 0) goto done;
+	if (liveview_finish_shutter(stream, sum, open_raw, 0, liveview_get_time_ms()) != 0) goto done;
 	printf("Shading calibration complete. Enable ffc_shading_enable in Shutter / FFC setting.\n");
 	result = 0;
 done:
@@ -452,7 +517,7 @@ done:
     __atomic_add_fetch(&g_weighted_history_generation, 1U, __ATOMIC_RELAXED);
 	if (shutter_touched) {
 		if (gpio_shutter_open() != 0) result = -1;
-		else if (liveview_wait_shutter(stream, liveview_get_time_ms()) != 0) result = -1;
+		else if (liveview_wait_shutter(stream, liveview_get_time_ms(), g_shutter_close_wait_ms) != 0) result = -1;
 	}
 	free(open_raw);
 	free(sum);
@@ -492,15 +557,15 @@ int liveview_run_shutter_calibration_cycle(
 		return -1;
 	}
 
-	if (liveview_wait_shutter(p_stream0, liveview_get_time_ms()) == 0)
-		sum = liveview_collect_ffc_sum(p_stream0, FFC_AVERAGE_FRAME_COUNT, capture);
+	if (liveview_wait_shutter(p_stream0, liveview_get_time_ms(), g_shutter_close_wait_ms) == 0)
+		sum = liveview_collect_ffc_sum(p_stream0, FFC_AVERAGE_FRAME_COUNT, capture, NULL);
 
 	/* Always try to reopen, even if the queue drain or capture failed. */
 	if (gpio_shutter_open() != 0) {
 		printf("Shutter calibration open shutter fail\n");
 	} else {
 		if (capture) capture->shutter_reopened = 1;
-		shutter_result = liveview_finish_shutter(p_stream0, sum, NULL, test_mode);
+		shutter_result = liveview_finish_shutter(p_stream0, sum, NULL, test_mode, liveview_get_time_ms());
 	}
 	free(sum);
 	pthread_mutex_unlock(&g_manual_calibration_lock);

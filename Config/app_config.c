@@ -90,27 +90,38 @@ static int cfg_read_pair(FILE *fp, char *line, int size, char **key, char **valu
 	}
 }
 
-unsigned int cfg_startup_fps(void)
+int cfg_read_startup(APP_CONFIG_VALUES *startup)
 {
-	/* Runtime defaults depend on the calibration tables. Only parse FPS here,
-	 * without initializing, applying or migrating the profile. */
-	APP_CONFIG_VALUES candidate = {0};
+	/* Never seed the runtime defaults here. Missing sensor overrides mean
+	 * leave the driver values alone, just as in cfg_read_profile(). */
 	char line[512], *key, *value;
-	unsigned int fps = 0;
-	int pair;
+	int pair, valid = 1, have_skip = 0, have_wait = 0;
 
+	memset(startup, 0, sizeof(*startup));
+	cfg_reset_sensor_overrides(startup);
 	cfg_lock();
 	FILE *fp = cfg_open_read(APP_CONFIG_PATH);
 	if (fp) {
 		while ((pair = cfg_read_pair(fp, line, sizeof(line), &key, &value)) != 0) {
-			if (pair > 0 && !strcmp(key, "fps"))
-				fps = cfg_store_pair(&candidate, key, value) == 0 ? candidate.fps : 0;
+			if (pair < 0) {
+				valid = 0;
+				continue;
+			}
+			if (!strcmp(key, "fps")) {
+				if (cfg_store_pair(startup, key, value) != 0) startup->fps = 0;
+				continue;
+			}
+			if (!strcmp(key, "startup_skip_frames")) have_skip = 1;
+			else if (!strcmp(key, "shutter_close_wait_ms")) have_wait = 1;
+			else if (strcmp(key, "ffc_startup_enable") && strncmp(key, "sensor_", 7))
+				continue;
+			if (cfg_store_pair(startup, key, value) < 0) valid = 0;
 		}
-		if (ferror(fp)) fps = 0;
-		if (fclose(fp) != 0) fps = 0;
+		if (ferror(fp)) startup->fps = 0;
+		if (fclose(fp) != 0) startup->fps = 0;
 	}
 	cfg_unlock();
-	return fps;
+	return valid && startup->fps && have_skip && have_wait && startup->ffc_startup_enable;
 }
 
 static int cfg_make_dir(void)

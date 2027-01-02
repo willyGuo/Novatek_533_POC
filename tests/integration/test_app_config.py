@@ -153,9 +153,11 @@ static void check_spatial_nr_migration(void) {
     assert(app_config_spatial_nr_strength()==3);
 }
 static void check_early_usb_fps(void) {
-    assert(cfg_startup_fps()==30);
+    APP_CONFIG_VALUES startup;
+    cfg_read_startup(&startup);
+    assert(startup.fps==30);
     assert(!rename(APP_CONFIG_PATH,APP_CONFIG_PATH ".base"));
-    assert(!cfg_startup_fps());
+    assert(!cfg_read_startup(&startup) && !startup.fps);
     const char *rows[]={"# fps=60\nsensor_fps=60\n", "fps=60\nfps=45\n",
         "\xef\xbb\xbf  fps = 60 \r\n", "fps=60\nfps=30", "fps=30\nfps=60\n",
         "fps=60junk\n"};
@@ -163,8 +165,23 @@ static void check_early_usb_fps(void) {
     for (unsigned i=0;i<sizeof(expected)/sizeof(expected[0]);++i) {
         FILE *fp=fopen(APP_CONFIG_PATH,"wb");
         assert(fp && fputs(rows[i],fp)!=EOF && !fclose(fp));
-        assert(cfg_startup_fps()==expected[i]);
+        assert(!cfg_read_startup(&startup) && startup.fps==expected[i]);
         assert(!host_apply_calls && host_fps==30 && !g_app_config.fps);
+    }
+    const char *tail[]={"sensor_gsk=0x0167\n", "sensor_gsk=bogus\n",
+                        "ffc_startup_enable=0\n", "shutter_close_wait_ms=0\n",
+                        "startup_skip_frames=-1\n", "bad line\n"};
+    for (unsigned i=0;i<sizeof(tail)/sizeof(tail[0]);++i) {
+        FILE *fp=fopen(APP_CONFIG_PATH,"wb");
+        assert(fp && fputs("fps=60\nstartup_skip_frames=30\nffc_startup_enable=1\n"
+                           "shutter_close_wait_ms=200\n",fp)!=EOF);
+        assert(fputs(tail[i],fp)!=EOF && !fclose(fp));
+        assert(cfg_read_startup(&startup)==(i==0) && startup.fps==60);
+        if (!i) {
+            assert(startup.sensor[ATTO_GSK]==0x0167 && startup.sensor[ATTO_GFID]==-1);
+            assert(startup.startup_skip_frames==30 && startup.shutter_close_wait_ms==200);
+        }
+        assert(!host_apply_calls && !g_app_config.fps);
     }
     assert(!remove(APP_CONFIG_PATH));
     assert(!rename(APP_CONFIG_PATH ".base",APP_CONFIG_PATH));
