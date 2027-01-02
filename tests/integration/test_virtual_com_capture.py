@@ -114,7 +114,15 @@ static unsigned tdc_get_interval_sec(void) { return 60; }
 static int rawall_pending=1, drain_calls, drain_failure, fault_stops;
 static int startup_ffc;
 static unsigned skipped;
-static void skip_vcap_frame(VIDEO_LIVEVIEW *s,unsigned n) { (void)s; skipped += n; }
+static int output_waits, abort_outputs, cancel_calibration;
+static void skip_vcap_frame(VIDEO_LIVEVIEW *s,unsigned n) {
+    (void)s; skipped += n; output_waits=0;
+}
+static void liveview_wait_for_outputs(VIDEO_LIVEVIEW *s) {
+    assert(++output_waits==1 && !resumed);
+    if (startup_ffc) assert(skipped==30 && calibrated==1);
+    if (abort_outputs) s->stop_requested=1;
+}
 static int ffc_is_startup_enabled(void) { return startup_ffc; }
 static int liveview_prepare_shutter_interval(UINT64 *next) {
     if (!*next) *next = calibrated ? 10000 : 123;
@@ -169,11 +177,13 @@ static int liveview_run_shutter_calibration_cycle(VIDEO_LIVEVIEW *s,UINT64 *next
     assert(g_shutter_calibrating && !raw_recording_transfer_pending());
     assert(drain_calls==1 && !rawall_pending);
     ++calibrated;
+    if (cancel_calibration) s->stop_requested=1;
     return fail_cycle ? -1 : 0;
 }
 static void raw_points_cancel(const char *reason) { assert(reason); }
 static int liveview_process_live_frame(VIDEO_LIVEVIEW *s,VCAP_RATE_LIMIT *rate,int record_frame)
 {
+    assert(output_waits==1 && !abort_outputs);
     assert(rate->period_us==33333 && !rate->next_us);
     if (record_frame) {
         assert(calibrated==1 && !g_shutter_calibrating);
@@ -529,6 +539,23 @@ int main(void)
     raw_pipeline_thread(&stream);
     assert(skipped == 30 && calibrated == 1 && resumed == 1 && !fault_stops);
     puts("PASS: skipped startup frames and completed startup FFC before first live frame");
+    fail_cycle=1;
+    for (cancel_calibration=0; cancel_calibration<=1; ++cancel_calibration) {
+        stream=(VIDEO_LIVEVIEW){0};
+        skipped=calibrated=resumed=drain_calls=fault_stops=0;
+        rawall_pending=1;
+        raw_pipeline_thread(&stream);
+        assert(skipped==30 && calibrated==1 && !resumed && !output_waits);
+        assert(fault_stops==!cancel_calibration);
+    }
+    cancel_calibration=fail_cycle=0;
+    puts("PASS: startup FFC failure stops RAW; cancelled FFC does not request a second Stop");
+    stream = (VIDEO_LIVEVIEW){0};
+    startup_ffc = calibrated = resumed = skipped = drain_calls = 0;
+    abort_outputs = 1;
+    raw_pipeline_thread(&stream);
+    assert(skipped==30 && output_waits==1 && !calibrated && !resumed && !drain_calls);
+    puts("PASS: no first frame on display startup failure with startup FFC off");
     test_capture_start_checks();
     puts("PASS: real RAW writer thread holds copied buffers, skips while busy, and counts only PC-confirmed files");
     puts("PASS: Stop finishes the in-flight file; PC failure stops without counting; all three snapshot stages transmit");

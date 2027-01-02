@@ -535,10 +535,12 @@ release_vcap_frame:
 void *raw_pipeline_thread(void *arg)
 {
 	VIDEO_LIVEVIEW* p_stream0 = (VIDEO_LIVEVIEW *)arg;
+	const UINT64 startup_ms = liveview_get_time_ms();
 	UINT64 tdc_next_update_ms = 0;
 	UINT64 next_shutter_ms = 0;
 	VCAP_RATE_LIMIT rate = liveview_vcap_rate_init(g_fps);
 	int startup_ffc_pending;
+	int waiting_for_outputs = 1;
 
 	// Skip unstable frames once when the liveview pipeline starts.
 	printf("startup skip %u frame ++\r\n", g_startup_skip_frames);
@@ -558,6 +560,7 @@ void *raw_pipeline_thread(void *arg)
 		const int paused = liveview_prepare_shutter_interval(&next_shutter_ms);
 		const int requested = !paused && liveview_ffc_request_pending();
 		int force_ffc = 0;
+		int due = 0;
 		int operation = 0;
 		LIVEVIEW_FFC_RAW_CAPTURE *capture = NULL;
 		int result;
@@ -567,19 +570,30 @@ void *raw_pipeline_thread(void *arg)
 		if (!requested) {
 			int refresh = liveview_poll_corrections(&tdc_next_update_ms);
 			force_ffc = startup_ffc_pending || refresh;
-			const int due = !paused && (force_ffc ||
+			due = !paused && (force_ffc ||
 				(next_shutter_ms && liveview_get_time_ms() >= next_shutter_ms));
-			if (!due) {
-				/* VCAP paces successful frames. Back off only on failure. */
-				if (!liveview_process_live_frame(p_stream0, &rate, 1))
-					usleep(100);
-				continue;
-			}
+		}
+
+		/* Only the automatic startup calibration can run before the selected
+		 * outputs exist. Do not publish even a transfer-draining frame early. */
+		const int draining = (requested || due) && raw_recording_transfer_pending();
+		if (waiting_for_outputs && (!startup_ffc_pending || !due || draining)) {
+			liveview_wait_for_outputs(p_stream0);
+			if (liveview_is_stopping(p_stream0)) break;
+			waiting_for_outputs = 0;
+			printf("RAW warm-up and output wait complete, elapsed=%llu ms\n",
+			       (unsigned long long)(liveview_get_time_ms() - startup_ms));
+		}
+		if (!requested && !due) {
+			/* VCAP paces successful frames. Back off only on failure. */
+			if (!liveview_process_live_frame(p_stream0, &rate, 1))
+				usleep(100);
+			continue;
 		}
 
 		/* Finish the current PC file without starting another transfer.
 		 * Leave explicit requests queued until we can service them. */
-		if (raw_recording_transfer_pending()) {
+		if (draining) {
 			liveview_process_live_frame(p_stream0, &rate, 0);
 			continue;
 		}
@@ -605,6 +619,8 @@ void *raw_pipeline_thread(void *arg)
 		} else {
 			printf("Automatic shutter calibration result=%d\n", result);
 			if (result < 0) {
+				/* Stop may have cancelled the shutter wait during startup. */
+				if (liveview_is_stopping(p_stream0)) break;
 				raw_recording_stop("shutter calibration failed");
 				liveview_request_fault_stop(p_stream0, 0);
 				break;

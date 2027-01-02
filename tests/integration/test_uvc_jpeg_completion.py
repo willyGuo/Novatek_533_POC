@@ -13,6 +13,17 @@ EXTRA = r'''
 typedef unsigned UVAC_VID_DEV_CNT;
 typedef struct { UINT32 strmWidth, strmHeight, strmFps, strmCodec; } UVAC_STRM_INFO;
 #define UVAC_VIDEO_FORMAT_MJPG 1
+#define COMMAND_LINE_MAX 1024
+static int link_up, control_calls, control_failure;
+static void virtual_com_link_up(void) { ++link_up; }
+static int virtual_com_receive(void *ctx, const unsigned char *data, size_t size) {
+    (void)ctx; (void)data; (void)size; return 0;
+}
+static int cdc_start(int (*cb)(void *, const unsigned char *, size_t), void *ctx) {
+    assert(link_up && cb==virtual_com_receive && !ctx);
+    ++control_calls;
+    return control_failure;
+}
 static unsigned push_calls, deadline_reads;
 static int deadline_clock_offset;
 static int test_clock(int source, struct timespec *time) {
@@ -80,6 +91,26 @@ static void setup(UVC_OUTPUT *o, int streaming) {
 static void finish(UVC_OUTPUT *o) {
     assert(uvc_output_close(o)==HD_OK);
     assert(o->jpeg_state==UVC_JPEG_IDLE && !o->encoder_started);
+}
+static void test_early_enumeration(void) {
+    UVC_OUTPUT o={0};
+    UINT32 session;
+    UVAC_STRM_INFO info={640,480,60,UVAC_VIDEO_FORMAT_MJPG};
+    assert(uvc_output_enable_control(&o)==HD_ERR_NG && !link_up);
+    fresh(&o);
+    o.host_streaming=0; o.width=640; o.height=480; o.fps=60;
+    assert(uvc_start_video_cb(0,&info)==E_OK && o.host_streaming);
+    UINT32 early_session=o.host_session;
+    assert(!control_calls && !link_up && !usb_started);
+    assert(uvc_output_host_session(&o,&session)==HD_ERR_NG && !session);
+    assert(uvc_output_enable_control(&o)==HD_OK && control_calls==1);
+    assert(uvc_output_start(&o)==HD_OK);
+    assert(uvc_output_host_session(&o,&session)==HD_OK && session==early_session && session);
+    finish(&o);
+    fresh(&o); control_failure=-1;
+    assert(uvc_output_enable_control(&o)==HD_ERR_NG && !o.encoder_started);
+    finish(&o); control_failure=0;
+    puts("PASS: early UVC host negotiation survives encoder start; CDC starts separately");
 }
 static void test_full_queue_and_restart(void) {
     UVC_OUTPUT o;
@@ -254,6 +285,7 @@ static void test_usb_stall(int reconnect) {
 }
 
 int main(void) {
+    test_early_enumeration();
     test_full_queue_and_restart();
     test_host_stop_with_backlog();
     test_usb_stall(0);
@@ -426,7 +458,7 @@ def main():
     selected = (function(source, "static void uvc_advance_session_locked(")
                 + function(source, "static UINT32 uvc_start_video_cb(")
                 + function(source, "static void uvc_stop_video_cb(")
-                + source[start:end] + source[source.index("HD_RESULT uvc_output_start"):])
+                + source[start:end] + source[source.index("HD_RESULT uvc_output_enable_control"):])
     # Verify failure retains the actual RAWALL/VPE references, and normal Stop
     # cancels submission before joining the display worker that could be waiting.
     live = (ROOT / "Pipeline/liveview.c").read_text(encoding="utf-8")

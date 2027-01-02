@@ -152,8 +152,27 @@ static void check_spatial_nr_migration(void) {
     load_profile("mesh_filter_strength=0\nspatial_nr_strength=3\n");
     assert(app_config_spatial_nr_strength()==3);
 }
+static void check_early_usb_fps(void) {
+    assert(cfg_startup_fps()==30);
+    assert(!rename(APP_CONFIG_PATH,APP_CONFIG_PATH ".base"));
+    assert(!cfg_startup_fps());
+    const char *rows[]={"# fps=60\nsensor_fps=60\n", "fps=60\nfps=45\n",
+        "\xef\xbb\xbf  fps = 60 \r\n", "fps=60\nfps=30", "fps=30\nfps=60\n",
+        "fps=60junk\n"};
+    const unsigned expected[]={0,0,60,30,60,0};
+    for (unsigned i=0;i<sizeof(expected)/sizeof(expected[0]);++i) {
+        FILE *fp=fopen(APP_CONFIG_PATH,"wb");
+        assert(fp && fputs(rows[i],fp)!=EOF && !fclose(fp));
+        assert(cfg_startup_fps()==expected[i]);
+        assert(!host_apply_calls && host_fps==30 && !g_app_config.fps);
+    }
+    assert(!remove(APP_CONFIG_PATH));
+    assert(!rename(APP_CONFIG_PATH ".base",APP_CONFIG_PATH));
+    puts("PASS: early USB FPS uses the CFG parser without applying settings");
+}
 int main(void) {
     int value;
+    check_early_usb_fps();
     cfg_initialize_from_runtime();
     assert(!g_app_config.tdc_sensor_enable && !g_app_config.tdc_lens_enable);
     assert(app_config_load()==0);

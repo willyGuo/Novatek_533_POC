@@ -46,6 +46,8 @@ extern const HIST_CFG_ITEM histogram_items[HIST_CFG_COUNT];
 extern const char *const output_names[];
 extern const char *const noise_level_names[];
 APP_CONFIG_VALUES cfg_snapshot(void);
+/* USB descriptor hint only. Zero defers enumeration until the full CFG load. */
+unsigned int cfg_startup_fps(void);
 uint32_t *cfg_histogram_value(AGC_HISTOGRAM_P1_P99_PARAMS *p, unsigned int i);
 
 #endif

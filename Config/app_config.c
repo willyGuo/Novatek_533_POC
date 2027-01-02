@@ -90,6 +90,29 @@ static int cfg_read_pair(FILE *fp, char *line, int size, char **key, char **valu
 	}
 }
 
+unsigned int cfg_startup_fps(void)
+{
+	/* Runtime defaults depend on the calibration tables. Only parse FPS here,
+	 * without initializing, applying or migrating the profile. */
+	APP_CONFIG_VALUES candidate = {0};
+	char line[512], *key, *value;
+	unsigned int fps = 0;
+	int pair;
+
+	cfg_lock();
+	FILE *fp = cfg_open_read(APP_CONFIG_PATH);
+	if (fp) {
+		while ((pair = cfg_read_pair(fp, line, sizeof(line), &key, &value)) != 0) {
+			if (pair > 0 && !strcmp(key, "fps"))
+				fps = cfg_store_pair(&candidate, key, value) == 0 ? candidate.fps : 0;
+		}
+		if (ferror(fp)) fps = 0;
+		if (fclose(fp) != 0) fps = 0;
+	}
+	cfg_unlock();
+	return fps;
+}
+
 static int cfg_make_dir(void)
 {
 	if (mkdir(APP_CONFIG_DIR, 0755) != 0 &&

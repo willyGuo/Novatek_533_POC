@@ -52,6 +52,7 @@ typedef struct {
 
 HD_RESULT uvc_output_open(UVC_OUTPUT *output, UINT32 width, UINT32 height,
 	UINT32 fps, UINT32 isp_id);
+HD_RESULT uvc_output_enable_control(UVC_OUTPUT *output);
 HD_RESULT uvc_output_start(UVC_OUTPUT *output);
 void uvc_output_request_stop(UVC_OUTPUT *output);
 /* No UVC preview work is needed without a host or during a USB stall.

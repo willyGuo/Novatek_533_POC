@@ -660,13 +660,6 @@ HD_RESULT uvc_output_open(UVC_OUTPUT *output, UINT32 width, UINT32 height,
 		goto fail;
 	}
 	output->uvac_opened = 1;
-    virtual_com_link_up();
-	if (cdc_start(virtual_com_receive, NULL) != 0) {
-		ret = HD_ERR_NG;
-		goto fail;
-	}
-	printf("CDC Virtual COM control ready: 115200 8N1, max %u bytes per line\n",
-		(unsigned int)COMMAND_LINE_MAX);
 	printf("UVC device ready: MJPEG %ux%u %u fps quality=%u\n",
 		width, height, fps, UVC_MJPEG_QUALITY);
 	return HD_OK;
@@ -675,6 +668,22 @@ fail:
 	if (uvc_output_close(output) != HD_OK)
 		printf("UVC open cleanup incomplete; retry Stop\n");
 	return ret;
+}
+
+/* USB may enumerate while calibration data is loading. Do not dispatch host
+ * commands until the application has applied the full configuration. */
+HD_RESULT uvc_output_enable_control(UVC_OUTPUT *output)
+{
+	if (!output || !output->uvac_opened || !output->cdc_prepared)
+		return HD_ERR_NG;
+	virtual_com_link_up();
+	if (cdc_start(virtual_com_receive, NULL) != 0) {
+		virtual_com_link_down();
+		return HD_ERR_NG;
+	}
+	printf("CDC Virtual COM control ready: 115200 8N1, max %u bytes per line\n",
+		(unsigned int)COMMAND_LINE_MAX);
+	return HD_OK;
 }
 
 HD_RESULT uvc_output_start(UVC_OUTPUT *output)

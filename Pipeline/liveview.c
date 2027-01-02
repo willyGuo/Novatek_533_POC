@@ -222,6 +222,12 @@ static HD_RESULT open_module(VIDEO_LIVEVIEW *p_stream, HD_DIM* p_proc_max_dim)
 	if ((ret = hd_videoproc_open(HD_VIDEOPROC_0_IN_0, HD_VIDEOPROC_0_OUT_0, &p_stream->proc_path)) != HD_OK)
 		return ret;
 
+	/* The applied profile is authoritative, even if it changed during startup. */
+	if (p_stream->uvc_output.uvac_opened) {
+		if (p_stream->uvc_output.fps == g_fps) return HD_OK;
+		ret = uvc_output_close(&p_stream->uvc_output);
+		if (ret != HD_OK) return ret;
+	}
 	return uvc_output_open(&p_stream->uvc_output,
 		RAW_ACTIVE_W, RAW_ACTIVE_H, g_fps, g_thermal_pipeline_id);
 }
@@ -250,6 +256,25 @@ static HD_RESULT close_module(VIDEO_LIVEVIEW *p_stream)
 #undef CLOSE_PATH
 
 	return ret;
+}
+
+static HD_RESULT liveview_prepare_usb(LIVEVIEW_CONTEXT *ctx, UINT64 setup_start_ms)
+{
+	const UINT32 fps = cfg_startup_fps();
+	UVC_OUTPUT *output = &ctx->stream[0].uvc_output;
+	if (!fps) return HD_OK;
+
+	ctx->module_open_attempted = 1;
+	HD_RESULT ret = uvc_output_open(output, RAW_ACTIVE_W, RAW_ACTIVE_H, fps,
+	                               g_thermal_pipeline_id);
+	if (ret != HD_OK) {
+		/* A partially released encoder must never be overwritten by a retry. */
+		printf("Early UVC open failed=%d, deferring until video paths open\n", ret);
+		return uvc_output_close(output);
+	}
+	printf("USB enumeration started at pipeline +%llu ms\n",
+	       (unsigned long long)(liveview_get_time_ms() - setup_start_ms));
+	return HD_OK;
 }
 
 static void liveview_apply_startup_sensor(void)
@@ -283,6 +308,61 @@ static void liveview_apply_startup_sensor(void)
 			       label, (unsigned)requested, (unsigned)previous);
 		}
 	}
+}
+
+static void *liveview_load_nuc(void *unused)
+{
+	const UINT64 start_ms = liveview_get_time_ms();
+	(void)unused;
+	int status = nuc_init_table();
+	printf("NUC init result=%d, elapsed=%llu ms\n", status,
+	       (unsigned long long)(liveview_get_time_ms() - start_ms));
+	return NULL;
+}
+
+static void liveview_start_nuc(LIVEVIEW_CONTEXT *ctx)
+{
+	/* Only this loader touches the K/B buffers until the join. */
+	int err = pthread_create(&ctx->nuc_thread_id, NULL, liveview_load_nuc, NULL);
+	if (err == 0) {
+		ctx->nuc_thread_created = 1;
+	} else {
+		printf("NUC worker unavailable=%d, loading synchronously\n", err);
+		liveview_load_nuc(NULL);
+	}
+}
+
+static HD_RESULT liveview_wait_nuc(LIVEVIEW_CONTEXT *ctx)
+{
+	if (!ctx->nuc_thread_created) return HD_OK;
+	int err = pthread_join(ctx->nuc_thread_id, NULL);
+	if (err != 0) {
+		printf("NUC join failed=%d; retain buffers and retry Stop\n", err);
+		return HD_ERR_NG;
+	}
+	ctx->nuc_thread_created = 0;
+	return HD_OK;
+}
+
+/* The lifecycle lock stays held during Start and Stop. The RAW worker must
+ * be able to leave this one-time wait on either success or startup failure. */
+static pthread_mutex_t g_startup_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_startup_cond = PTHREAD_COND_INITIALIZER;
+
+void liveview_wait_for_outputs(VIDEO_LIVEVIEW *stream)
+{
+	pthread_mutex_lock(&g_startup_lock);
+	while (!stream->outputs_ready && !liveview_is_stopping(stream))
+		pthread_cond_wait(&g_startup_cond, &g_startup_lock);
+	pthread_mutex_unlock(&g_startup_lock);
+}
+
+static void liveview_signal_outputs(VIDEO_LIVEVIEW *stream)
+{
+	pthread_mutex_lock(&g_startup_lock);
+	stream->outputs_ready = !liveview_is_stopping(stream);
+	pthread_cond_broadcast(&g_startup_cond);
+	pthread_mutex_unlock(&g_startup_lock);
 }
 
 static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
@@ -331,6 +411,25 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 		goto exit;
 	}
 	ctx->isp_inited = 1;
+
+	/* Begin host enumeration before allocating and populating correction planes. */
+	ret = liveview_prepare_usb(ctx, setup_start_ms);
+	if (ret != HD_OK) goto exit;
+
+	ctx->thermal_frame_created = 1;
+	ret = init_thermal_frame(&stream[0]);
+	if (ret != HD_OK) {
+		printf("init thermal frame failed\n");
+		goto exit;
+	}
+	nuc_bind_runtime(stream[0].thermal_k_frame_va,
+			 stream[0].thermal_b_plus_va,
+			 stream[0].thermal_b_minus_va,
+			 VDO_RAW_BUFSIZE(RAW_SIZE_W, RAW_SIZE_H, CAP_OUT_FMT),
+			 &nuc_layout);
+	nuc_bind_capture_callback(liveview_copy_next_raw);
+	nuc_bind_calibration_state_callback(liveview_on_manual_calibration_state);
+	liveview_start_nuc(ctx);
 
 	cgain.id = g_thermal_pipeline_id;
 	cgain.gain[0] = 256;
@@ -391,23 +490,6 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 	}
 	liveview_set_shutter_fault(0);
 
-	ctx->thermal_frame_created = 1;
-	ret = init_thermal_frame(&stream[0]);
-	if (ret != HD_OK) {
-		printf("init thermal frame failed\n");
-		goto exit;
-	}
-	nuc_bind_runtime(stream[0].thermal_k_frame_va,
-			 stream[0].thermal_b_plus_va,
-			 stream[0].thermal_b_minus_va,
-			 VDO_RAW_BUFSIZE(RAW_SIZE_W, RAW_SIZE_H, CAP_OUT_FMT),
-			 &nuc_layout);
-	nuc_bind_capture_callback(liveview_copy_next_raw);
-	nuc_bind_calibration_state_callback(
-		liveview_on_manual_calibration_state);
-	fprintf(stderr, "[BOOT-D2] NUC init begin\n");
-	int nuc_status = nuc_init_table();
-	fprintf(stderr, "[BOOT-D2] NUC returned %d; FFC bind begin\n", nuc_status);
 	ffc_bind_runtime(stream[0].thermal_ffc_b_plus_va,
 					 stream[0].thermal_ffc_b_minus_va,
 			 VDO_RAW_BUFSIZE(RAW_SIZE_W, RAW_SIZE_H, CAP_OUT_FMT));
@@ -421,6 +503,9 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 		goto exit;
 	}
 
+	/* CFG defaults must see the final table availability. */
+	ret = liveview_wait_nuc(ctx);
+	if (ret != HD_OK) goto exit;
 	fprintf(stderr, "[BOOT-D2] APP config begin\n");
 	ret = app_config_load();
 	fprintf(stderr, "[BOOT-D2] APP config returned %d\n", (int)ret);
@@ -434,6 +519,11 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 	ret = open_module(&stream[0], &stream[0].proc_max_dim);
 	if (ret != HD_OK) {
 		printf("open fail=%d\n", ret);
+		goto exit;
+	}
+	ret = uvc_output_enable_control(&stream[0].uvc_output);
+	if (ret != HD_OK) {
+		printf("CDC control start failed=%d\n", ret);
 		goto exit;
 	}
 
@@ -531,10 +621,21 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 		goto exit;
 	}
 
-	/* Start the workers once capture, VideoProc and UVC are ready. */
+	/* Overlap real sensor warm-up and startup FFC with display setup.
+	 * No frame can reach VideoProc or a RAW output before the signal. */
 	const APP_CONFIG_VALUES cfg = cfg_snapshot();
 	const int route = cfg.output_route;
 	OUTPUT_ERROR error = {0};
+	raw_profile_reset();
+	liveview_set_ffc_test_worker_active(1);
+	ret = pthread_create(&stream[0].cap_thread_id, NULL, raw_pipeline_thread, &stream[0]);
+	if (ret != 0) {
+		liveview_set_ffc_test_worker_active(0);
+		printf("create raw_pipeline_thread failed\n");
+		goto exit;
+	}
+	ctx->cap_thread_created = 1;
+
 	if (route != LIVEVIEW_OUTPUT_UVC && output_route_set(route, cfg.mipi_source, &error) != HD_OK)
 		printf("Saved output %d unavailable (%s). Using UVC.\n", route,
 		       error.code ? error.code : "invalid setting");
@@ -546,17 +647,12 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 	}
 	ctx->proc_thread_created = 1;
 
-	raw_profile_reset();
-	liveview_set_ffc_test_worker_active(1);
-	ret = pthread_create(&stream[0].cap_thread_id, NULL, raw_pipeline_thread, &stream[0]);
-	if (ret != 0) {
-		liveview_set_ffc_test_worker_active(0);
-		printf("create raw_pipeline_thread failed\n");
+	if (liveview_is_stopping(&stream[0])) {
+		ret = HD_ERR_NG;
 		goto exit;
 	}
-	ctx->cap_thread_created = 1;
-
 	ctx->running = 1;
+	liveview_signal_outputs(&stream[0]);
 	printf("Thermal liveview started, output route=%d, pipeline setup=%llu ms\n",
 	       output_route_get(), (unsigned long long)(liveview_get_time_ms() - setup_start_ms));
 	return 0;
@@ -572,11 +668,14 @@ static HD_RESULT liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)
 	VIDEO_LIVEVIEW *stream = ctx->stream;
 	HD_RESULT ret;
 
+	ret = liveview_wait_nuc(ctx);
+	if (ret != HD_OK) goto failed;
 	output_route_request_stop();
 	nuc_calibration_cancel();
 	raw_recording_stop("Liveview stopped");
 	ctx->running = 0; /* Retained resources block Start until cleanup succeeds. */
 	__atomic_store_n(&stream[0].stop_requested, 1, __ATOMIC_RELAXED);
+	liveview_signal_outputs(&stream[0]);
     raw_input_wake();
 	uvc_output_request_stop(&stream[0].uvc_output);
 

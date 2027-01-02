@@ -130,6 +130,7 @@ typedef struct _VIDEO_LIVEVIEW {
 	pthread_t  cap_thread_id;
 	pthread_t  proc_thread_id;
 	int stop_requested;
+	int outputs_ready;
 	volatile UINT32 cap_snap; /* Published RAW stage mask, or zero when idle. */
 
 	// (2)
@@ -209,6 +210,8 @@ static inline int liveview_is_stopping(const VIDEO_LIVEVIEW *stream)
 	return __atomic_load_n(&stream->stop_requested, __ATOMIC_RELAXED);
 }
 
+void liveview_wait_for_outputs(VIDEO_LIVEVIEW *stream);
+
 typedef struct {
 	VIDEO_LIVEVIEW stream[1];
 	int initialized;
@@ -219,6 +222,8 @@ typedef struct {
 	unsigned modules_inited;
 	int isp_inited;
 	int thermal_frame_created;
+	pthread_t nuc_thread_id;
+	int nuc_thread_created;
 	int module_open_attempted;
 	int cap_thread_created;
 	int proc_thread_created;

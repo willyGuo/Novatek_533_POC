@@ -216,7 +216,8 @@ def main():
         display = startup.index("pthread_create(&stream[0].proc_thread_id")
         capture = startup.index("pthread_create(&stream[0].cap_thread_id")
         assert startup.index("liveview_apply_startup_sensor();") < startup.index("uvc_output_start(")
-        assert startup.index("uvc_output_start(") < display < capture
+        assert startup.index("uvc_output_start(") < capture < startup.index("output_route_set(")
+        assert startup.index("output_route_set(") < display < startup.index("liveview_signal_outputs(")
         overrides = extract_function(liveview, "liveview_apply_startup_sensor", "void")
         unit.write_text(TEST.replace("/* Startup sensor implementation */", overrides), encoding="utf-8")
         sources = [ROOT / "Device/SensorTemp/sensor_temp.c", ROOT / "Driver/I2C/i2c.c",

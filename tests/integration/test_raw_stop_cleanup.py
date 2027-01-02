@@ -17,7 +17,7 @@ PREFIX = r'''
 static HD_RESULT atto640_input_stop(void) { return HD_OK; }
 typedef struct { int unused; } UVC_OUTPUT;
 typedef struct {
-    int stop_requested;
+    int stop_requested, outputs_ready;
     pthread_t cap_thread_id, proc_thread_id;
     HD_PATH_ID proc_path, cap_path;
     FRAME_LEASE proc_lease, cap_lease;
@@ -25,11 +25,16 @@ typedef struct {
     uint64_t raw_input_timestamp, raw_input_count;
     unsigned raw_input_next_slot;
 } VIDEO_LIVEVIEW;
+static int liveview_is_stopping(const VIDEO_LIVEVIEW *s) {
+    return __atomic_load_n(&s->stop_requested,__ATOMIC_RELAXED);
+}
 typedef struct {
     VIDEO_LIVEVIEW stream[1];
     int initialized, running, result, common_inited, mem_inited;
     unsigned modules_inited;
     int isp_inited, thermal_frame_created;
+    pthread_t nuc_thread_id;
+    int nuc_thread_created;
     int module_open_attempted, cap_thread_created, proc_thread_created;
     int pseudo_started, snapshot_writer_started;
     int cap_started, proc_started;
@@ -123,9 +128,31 @@ static HD_RESULT exit_module(unsigned *count) {
 static HD_RESULT vendor_isp_uninit(void) { return fail_isp ? -24 : HD_OK; }
 static HD_RESULT mem_exit(void) { ++mem_exits; return fail_mem ? -21 : HD_OK; }
 static HD_RESULT hd_common_uninit(void) { ++common_exits; return fail_common ? -22 : HD_OK; }
+typedef uint64_t UINT64;
+static UINT64 liveview_get_time_ms(void) { return 0; }
+static int fail_create, fail_join, fail_table, nuc_loads;
+static int nuc_init_table(void) {
+    assert(!frees);
+    ++nuc_loads;
+    return fail_table ? -1 : 0;
+}
+static int start_loader(pthread_t *id, const pthread_attr_t *a, void *(*fn)(void *), void *arg) {
+    return fail_create ? 1 : pthread_create(id,a,fn,arg);
+}
+static int join_loader(pthread_t id, void **result) {
+    return fail_join ? 1 : pthread_join(id,result);
+}
+#define pthread_create start_loader
+#define pthread_join join_loader
 '''
 
 MAIN = r'''
+static void *waiting_raw(void *arg) {
+    VIDEO_LIVEVIEW *stream=arg;
+    liveview_wait_for_outputs(stream);
+    assert(liveview_is_stopping(stream) && !stream->outputs_ready);
+    return NULL;
+}
 static void *waiting_display(void *unused) {
     (void)unused;
     pthread_mutex_lock(&waiter_lock);
@@ -157,6 +184,31 @@ static void assert_retained(const LIVEVIEW_CONTEXT *ctx) {
 }
 int main(void) {
     LIVEVIEW_CONTEXT ctx;
+    set_running(&ctx);
+    liveview_signal_outputs(ctx.stream);
+    liveview_wait_for_outputs(ctx.stream);
+    assert(ctx.stream[0].outputs_ready);
+    set_running(&ctx);
+    ctx.cap_thread_created=1;
+    assert(!pthread_create(&ctx.stream[0].cap_thread_id,NULL,waiting_raw,ctx.stream));
+    assert(liveview_stop_pipeline(&ctx)==HD_OK && !ctx.cap_thread_created);
+    set_running(&ctx);
+    fail_create=1;
+    liveview_start_nuc(&ctx);
+    assert(!ctx.nuc_thread_created && nuc_loads==1 && liveview_wait_nuc(&ctx)==HD_OK);
+    fail_create=0; fail_table=1;
+    liveview_start_nuc(&ctx);
+    assert(ctx.nuc_thread_created && liveview_wait_nuc(&ctx)==HD_OK && nuc_loads==2);
+    assert(!ctx.nuc_thread_created);
+    fail_table=0;
+    liveview_start_nuc(&ctx);
+    fail_join=1;
+    assert(liveview_stop_pipeline(&ctx)==HD_ERR_NG && ctx.nuc_thread_created);
+    assert(ctx.thermal_frame_created && !frees && !closes && !module_exits);
+    fail_join=0;
+    assert(liveview_stop_pipeline(&ctx)==HD_OK && !ctx.nuc_thread_created);
+    assert(nuc_loads==3 && !ctx.thermal_frame_created);
+    puts("PASS: Stop releases RAW startup wait and joins NUC before freeing buffers");
     set_running(&ctx);
     ctx.stream[0].proc_lease.held=1;
     waiter_created=ctx.proc_thread_created=1;
@@ -242,7 +294,9 @@ def main():
     reset = (fw.definitions(fw.pipeline("Buffer/frame_sync.c"),
                             "raw_input_cancel", "raw_input_reset_after_stop", "raw_input_wake") +
              fw.definitions(fw.pipeline("Calibration/calibration_control.c"), "liveview_cancel_raw_copy"))
-    stop = section(source, "static HD_RESULT liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)\n{", "int liveview_init(")
+    stop = section(source, "static void *liveview_load_nuc(", "static int liveview_start_pipeline(")
+    stop += "\n#undef pthread_create\n#undef pthread_join\n"
+    stop += section(source, "static HD_RESULT liveview_stop_pipeline(LIVEVIEW_CONTEXT *ctx)\n{", "int liveview_init(")
     env = dict(os.environ)
     env["PATH"] = str(Path(compiler).parent) + os.pathsep + env.get("PATH", "")
     with tempfile.TemporaryDirectory(prefix="raw_stop_") as name:
