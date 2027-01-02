@@ -191,22 +191,22 @@ static const CTL_SENDRV_GET_MODE_PARA_PARAM mode_param[SEN_MAX_MODE] = {
 };
 
 static const CTL_SEN_CMD atto640_mode_init[] = {
-   {SEN_CMD_DELAY, 1, {0xFF, 0x0}},//Delay 101 msec//Wait 1.6 msec + 99 msec = 100.6 msec
+   {SEN_CMD_DELAY, 1, {10, 0}},  // UG038 Table 32: at least 1.6 ms after NRST
    {0x005C, 1, {0x01, 0x0}},//Enable I2C Diffusion, CONFIG_B
    {0x005E, 1, {0x02, 0x0}},//Initialize Registers, CONFIG_E
    {0x005A, 1, {0x03, 0x0}},//Configure ADC, ADC_CONFIG_A
    {0x00C8, 1, {0x0A, 0x0}},//Configure ADC, ADC_CONFIG_E
    {0x009F, 1, {0x0E, 0x0}},//Configure ADC, ADC_CONFIG_B
    {0x00A1, 1, {0xFC, 0x0}},//Configure ADC, ADC_CONFIG_C
-   {SEN_CMD_DELAY, 1, {0xFF, 0x0}},//Delay 101 msec//Wait 1.6 msec + 99 msec = 100.6 msec
+   {SEN_CMD_DELAY, 1, {110, 0}}, // 1.6 ms without I2C, then at least 99 ms
    {0x0041, 1, {0xE0, 0x0}},//Start the 1st ADC calibration process, DIGITAL OUTPUT
-   {SEN_CMD_DELAY, 1, {0xFF, 0x0}},//Delay 200,000 x Tmc
+   {SEN_CMD_DELAY, 1, {20, 0}},  // 200,000 MCLK cycles take <= 5.22 ms at 30/60 fps
    {0x0041, 1, {0x60, 0x0}},//Stop the ADC Calibration process, DIGITAL OUTPUT
    {0x0041, 1, {0xE0, 0x0}},//Start the 2nd ADC calibration process, DIGITAL OUTPUT
-   {SEN_CMD_DELAY, 1, {0xFF, 0x0}},//Delay 200,000 x Tmc
+   {SEN_CMD_DELAY, 1, {20, 0}},  // Same interval for the second ADC calibration
    {0x0041, 1, {0x60, 0x0}},//Stop the ADC calibration process, DITIAL OUTPUT
    {0x00C8, 1, {0x20, 0x0}},//Configure ADC, ADC_CONFIG_E    
-   {SEN_CMD_DELAY, 2, {0xFF, 0x02}},//Delay 170 msec
+   {SEN_CMD_DELAY, 1, {190, 0}}, // At least 170 ms after ADC_CONFIG_E
    {0x0040, 1, {0x57, 0x0}},//Default = 0xD3, bit7 : TRIGGER_1, (bit6~bit4) : GAIN[3:1], bit2 : VTEMP_D_CORR_EN
    {0x0045, 1, {0x01, 0x0}},//Set Y MAX [8]
    {0x0046, 1, {0xDF, 0x0}},//Set Y MAX[7:0]
@@ -219,7 +219,7 @@ static const CTL_SEN_CMD atto640_mode_init[] = {
    {0x004C, 1, {0x01, 0x0}},//Set DAC_GSK[9:8]
    {0x004D, 1, {0x67, 0x0}},//Set DAC_GSK[7:0]
    {0x005C, 1, {0x05, 0x0}},//Set START_SEQ to 1(bit2), WINDOW(bit1) = 0, and Disable I2C Diffusion(bit0)
-   {SEN_CMD_DELAY, 1, {0xFF, 0x0}},//Delay 101 msec//Wait 1.6 msec + 99 msec = 100.6 msec
+   {SEN_CMD_DELAY, 1, {10, 0}},  // Settle after START_SEQ before the status read
 };
 
 static UINT32 cur_sen_mode[CTL_SEN_ID_MAX]; /* CTL_SEN_MODE_1 is zero. */

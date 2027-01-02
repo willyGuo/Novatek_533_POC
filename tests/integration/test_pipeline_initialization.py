@@ -544,6 +544,9 @@ def main():
     capture = fw.pipeline("Input/video_capture.c")
     display = fw.pipeline("Processing/display_pipeline.c")
     raw = fw.pipeline("Processing/raw_pipeline.c")
+    startup = extract_function(source, "liveview_start_pipeline", "int")
+    assert not re.search(r"\b(?:sleep|usleep|nanosleep|liveview_sleep_ms)\s*\(", startup), \
+        "Liveview startup should wait for captured frames in the RAW worker"
     modes = re.findall(r"^#define ATTO640_MODE_\d+_FPS .+$", source, re.MULTILINE)
     assert len(modes) == 1
     selected = ("\n".join(modes) + "\n" + fw.definitions(capture, "set_cap_cfg", "set_cap_param") +

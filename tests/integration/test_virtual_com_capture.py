@@ -112,8 +112,10 @@ static int g_manual_calibration_active;
 static int tdc_update_correction_table(void) { return HD_OK; }
 static unsigned tdc_get_interval_sec(void) { return 60; }
 static int rawall_pending=1, drain_calls, drain_failure, fault_stops;
-static void skip_vcap_frame(VIDEO_LIVEVIEW *s,unsigned n) {(void)s;(void)n;}
-static int ffc_is_startup_enabled(void) { return 0; }
+static int startup_ffc;
+static unsigned skipped;
+static void skip_vcap_frame(VIDEO_LIVEVIEW *s,unsigned n) { (void)s; skipped += n; }
+static int ffc_is_startup_enabled(void) { return startup_ffc; }
 static int liveview_prepare_shutter_interval(UINT64 *next) {
     if (!*next) *next = calibrated ? 10000 : 123;
     return 0;
@@ -161,8 +163,9 @@ static int liveview_run_shutter_calibration_cycle(VIDEO_LIVEVIEW *s,UINT64 *next
     LIVEVIEW_FFC_RAW_CAPTURE *capture)
 {
     (void)s; (void)next;
-    assert(test == (expected_request == 1) && force == forced_refresh);
-    assert(!capture && preview_only == 1);
+    assert(test == (expected_request == 1) && force == (forced_refresh || startup_ffc));
+    assert(!capture && preview_only == !startup_ffc);
+    if (startup_ffc) assert(skipped == 30 && !resumed);
     assert(g_shutter_calibrating && !raw_recording_transfer_pending());
     assert(drain_calls==1 && !rawall_pending);
     ++calibrated;
@@ -516,6 +519,16 @@ int main(void)
         assert(fault_stops == (scenario == 4) && resumed == (scenario != 4));
     }
     puts("PASS: manual FFC, shading and forced refresh share drain gates and preserve failure handling");
+    /* No transfer, periodic FFC or refresh is due. Only startup FFC can gate this frame. */
+    stream = (VIDEO_LIVEVIEW){0};
+    g_raw_recording.job = mock_transfer_pending = forced_refresh = fail_cycle = 0;
+    preview_only = calibrated = resumed = drain_calls = fault_stops = 0;
+    clock_ms = skipped = 0;
+    g_startup_skip_frames = 30;
+    rawall_pending = startup_ffc = 1;
+    raw_pipeline_thread(&stream);
+    assert(skipped == 30 && calibrated == 1 && resumed == 1 && !fault_stops);
+    puts("PASS: skipped startup frames and completed startup FFC before first live frame");
     test_capture_start_checks();
     puts("PASS: real RAW writer thread holds copied buffers, skips while busy, and counts only PC-confirmed files");
     puts("PASS: Stop finishes the in-flight file; PC failure stops without counting; all three snapshot stages transmit");

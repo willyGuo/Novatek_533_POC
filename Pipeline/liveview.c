@@ -287,6 +287,7 @@ static void liveview_apply_startup_sensor(void)
 
 static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 {
+	const UINT64 setup_start_ms = liveview_get_time_ms();
 	HD_RESULT ret = HD_OK;
 	VIDEO_LIVEVIEW *stream = ctx->stream;
 	HD_DIM main_dim;
@@ -523,8 +524,7 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 		goto exit;
 	}
 
-	// wait thermal stable
-	sleep(2);
+	/* The RAW worker skips startup frames and runs the configured startup FFC. */
 	ret = uvc_output_start(&stream[0].uvc_output);
 	if (ret != HD_OK) {
 		printf("UVC output start failed=%d\n", ret);
@@ -557,7 +557,8 @@ static int liveview_start_pipeline(LIVEVIEW_CONTEXT *ctx)
 	ctx->cap_thread_created = 1;
 
 	ctx->running = 1;
-	printf("Thermal liveview started, output route=%d\n", output_route_get());
+	printf("Thermal liveview started, output route=%d, pipeline setup=%llu ms\n",
+	       output_route_get(), (unsigned long long)(liveview_get_time_ms() - setup_start_ms));
 	return 0;
 
 exit:

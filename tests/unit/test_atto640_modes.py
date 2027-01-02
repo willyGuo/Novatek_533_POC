@@ -41,13 +41,30 @@ TEST = r"""
 #undef DBG_ERR
 #define DBG_WRN(...) ((void)0)
 #define DBG_ERR(...) ((void)0)
-static unsigned delay_us;
-#define vos_util_delay_us_polling(us) (delay_us += (us))
-#define vos_util_delay_ms(ms) (delay_us += (ms) * 1000)
+static int fail_write, fail_read, writes, reads;
+static unsigned delay_us, delay_count;
+static const struct { int after_writes; unsigned ms; } waits[] = {
+    {0, 10}, {6, 110}, {7, 20}, {9, 20}, {11, 190}, {21, 10}
+};
+static void record_delay(unsigned us)
+{
+    assert(delay_count < sizeof(waits) / sizeof(waits[0]));
+    assert(reads == 0 && writes == waits[delay_count].after_writes);
+    assert(us == waits[delay_count].ms * 1000);
+    ++delay_count;
+    delay_us += us;
+}
+#define vos_util_delay_us_polling(us) record_delay(us)
+#define vos_util_delay_ms(ms) record_delay((ms) * 1000)
 #include "sen_atto640.c"
 
 static unsigned char regs[65536];
-static int fail_write, fail_read, writes, reads;
+
+static void reset_trace(void)
+{
+    reads = writes = 0;
+    delay_us = delay_count = 0;
+}
 
 int sen_i2c_transfer(unsigned id, struct i2c_msg *msgs, int n)
 {
@@ -96,9 +113,10 @@ static void check_mode(CTL_SEN_MODE mode, UINT32 rate, UINT32 mclk, UINT32 pclk)
     assert(thermal.rx_mode == CTL_SEN_THERMAL_RX_DECODE_MODE_DVP_14BIT);
     memset(regs, 0, sizeof(regs));
     regs[0x56] = regs[0x62] = 0xff;
-    reads = writes = delay_us = 0;
+    reset_trace();
     assert(sen_chg_mode_atto640(0, change) == E_OK);
-    assert(writes == 21 && reads == 1 && delay_us == 2042000);
+    assert(writes == 21 && reads == 1 && delay_us == 360000);
+    assert(delay_count == sizeof(waits) / sizeof(waits[0]));
     assert(regs[0x56] == 0x00);
     assert(regs[0x62] == 0x00);
     assert(regs[0x40] == 0x57 && regs[0x4c] == 1 && regs[0x4d] == 0x67);
@@ -121,12 +139,15 @@ int main(void)
     change.mode = CTL_SEN_MODE_2;
     assert(sen_chg_mode_atto640(CTL_SEN_ID_MAX, change) != E_OK);
     check_mode(CTL_SEN_MODE_1, 3000, 38383838, 9595960);
+    reset_trace();
     fail_write = 1;
     assert(sen_chg_mode_atto640(0, change) != E_OK);
+    assert(delay_count == 1 && writes == 0 && reads == 0);
     CTL_SENDRV_GET_FPS_PARAM fps;
     sen_get_fps_atto640(0, &fps);
     assert(fps.cur_fps == 3000 && fps.chg_fps == 3000 && cur_sen_mode[0] == CTL_SEN_MODE_1);
     fail_write = 0;
+    reset_trace();
     fail_read = 1;
     assert(sen_chg_mode_atto640(0, change) != E_OK);
     sen_get_fps_atto640(0, &fps);
@@ -137,7 +158,7 @@ int main(void)
     sen_get_speed_atto640(0, &power);
     assert(power.mode == CTL_SEN_MODE_1 && power.mclk == 38383838);
     check_mode(CTL_SEN_MODE_1, 3000, 38383838, 9595960);
-    puts("PASS: ATTO640 648x480 RX at 30/60/30 fps, interframe, interline, clocks, Gain/GSK and failed I2C transition");
+    puts("PASS: ATTO640 648x480 RX at 30/60/30 fps, 360 ms init timing, clocks, Gain/GSK and failed I2C transition");
 }
 """
 
