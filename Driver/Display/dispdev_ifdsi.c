@@ -23,6 +23,8 @@ static DEFINE_SPINLOCK(my_lock);
 static  VK_DEFINE_SPINLOCK(my_lock);
 #define loc_cpu(flags) vk_spin_lock_irqsave(&my_lock, flags)
 #define unl_cpu(flags) vk_spin_unlock_irqrestore(&my_lock, flags)
+//#define DISPDEV_IFDSI_NT35410  1
+//#define DISPDEV_IFDSI_NT35510  2
 #define DISPDEV_IFDSI_TYPE     DISPDEV_IFDSI_NT35510
 #else
 #define DISPDEV_IFDSI_TYPE     DISPDEV_IFDSI_NT35510
@@ -45,31 +47,43 @@ static void     dispdev_set_if_dsi_ioctrl(FP p_io_ctrl_func);
 static ER       dispdev_get_lcd_dsi_size(PDISPDEV_GET_PRESIZE t_lcd_size);
 
 #define MAX_DSI_CMD         200
+#define IDE_SRC_CLK_480     5242880
 static UINT8    dsi_cmd_param[MAX_DSI_CMD];
 
 #define LOG_DSI_CFG_MSG DISABLE
 #define DSI_ERR_MSG(...)      DBG_ERR(__VA_ARGS__)
 
+#define DSI_READ_TEST	DISABLE
+
+
 #if LOG_DSI_CFG_MSG == ENABLE
 #define DSI_CFG_MSG(...)      DBG_IND(__VA_ARGS__)
 #define DSI_IND_MSG(...)      DBG_IND(__VA_ARGS__)
+#define DSI_CMD_MSG(...)
 #else
 #define DSI_CFG_MSG(...)
 #define DSI_IND_MSG(...)
+#define DSI_CMD_MSG(...)
 #endif
 
 /*
     Exporting display device object
 */
+//#if   (DISPLCDSEL_IFDSI_TYPE == DISPLCDSEL_IFDSI_LCD1)
 static DISPDEV_OBJ     disp_dev_ifdsi_obj_lcd1 = { dispdev_open_if_dsi, dispdev_close_if_dsi, dispdev_set_device_rotate, dispdev_write_lcd_reg, dispdev_read_lcd_reg, dispdev_get_lcd_dsi_size, dispdev_set_if_dsi_ioctrl, {NULL, NULL, NULL} };
 static volatile DISPDEV_IOCTRL  p_ifdsi_io_control1;
+//#elif (DISPLCDSEL_IFDSI_TYPE == DISPLCDSEL_IFDSI_LCD2)
+//static DISPDEV_OBJ     disp_dev_ifdsi_obj_lcd2 = { dispdev_open_if_dsi, dispdev_close_if_dsi, dispdev_set_device_rotate, dispdev_write_lcd_reg, dispdev_read_lcd_reg, dispdev_get_lcd_dsi_size, dispdev_set_if_dsi_ioctrl, {NULL, NULL, NULL} };
+//static volatile DISPDEV_IOCTRL  p_ifdsi_io_control2 = NULL;
+//#endif
 
 #ifndef __KERNEL__
 static UINT32   disp_dev_src_freq;
 #endif
 
-/* DSI long command checksum covers the command byte and parameters. */
-static UINT8 dsi_cmd_payload[210];
+#define _CFG_USE_LP_ 1
+#if _CFG_USE_LP_
+static UINT8 test_pat2[210];
 static UINT32 ecc_poly[6] = {0xF12CB7, 0xF2555B, 0x749A6D, 0xB8E38E, 0xDF03F0, 0xEFFC00};
 
 static UINT32 dsi_gen_ecc(UINT32 ui_pkt_hdr)
@@ -82,14 +96,20 @@ static UINT32 dsi_gen_ecc(UINT32 ui_pkt_hdr)
 
 	ui_pkt_hdr &= 0xFFFFFF;
 
+
 	for (j = 0; j < 6; j++) {
 		tmp = 0;
 		for (i = 0; i < 24; i++) {
 			tmp ^= ((ui_pkt_hdr >> i) & 0x1 & (ecc_poly[j] >> i));
 		}
-		csi_pkt_hdr |= (tmp << (j));
+#if 1
+		csi_pkt_hdr |= (tmp << (/*24+*/j));
+#else
+		csi_pkt_hdr |= (tmp << (31 - j));
+#endif
 	}
 
+	//emu_msg(("0x%08X\r\n",csi_pkt_hdr));
 	return csi_pkt_hdr;
 }
 
@@ -116,11 +136,14 @@ static UINT16 dsi_gen_crc(char *data_p, UINT16 length)
 	} while (--length);
 
 	return (UINT16)((crc) & 0xFFFF);
+
 }
+
 
 static ER dsi_lp_write_cmd(DSI_LANESEL ui_data_lane, UINT32 ui_dsc_cmd, UINT8 *param, UINT32 param_no, DSI_PACKET_TYPE pkt_type, BOOL b_eot)
 {
 	UINT32 ui_pkt_hd = 0;
+	//UINT32 ui_packet_header;
 	UINT32 ui_trans_data;
 	UINT32 ui_param_cnt;
 	UINT32 ui_ecc_code;
@@ -142,13 +165,19 @@ static ER dsi_lp_write_cmd(DSI_LANESEL ui_data_lane, UINT32 ui_dsc_cmd, UINT8 *p
 		if (ui_dsc_cmd == 0x32) {
 			ui_pkt_hd = 0x32;
 		}
+#elif (DISPDEV_IFDSI_TYPE == DISPDEV_IFDSI_NT35510)
+		//if(ui_dsc_cmd == 0x35 && b_te_on == FALSE)
+		//    ui_pkt_hd = 0x32;
 #endif
 		ui_pkt_hd |= (ui_dsc_cmd << 8);
 		for (ui_param_cnt = 0; ui_param_cnt < param_no; ui_param_cnt++) {
 			ui_pkt_hd |= (param[ui_param_cnt] << 16);
 		}
+		//DSI_IND_MSG("emu_dsiLPWriteCmd = 0x%08x\r\n", (uint)ui_pkt_hd);
 
 		ui_ecc_code = (dsi_gen_ecc(ui_pkt_hd) & 0xFF);
+
+		//EMU_DSI_LOG_MSG("emu_dsiLPWriteCmd ui_ecc_code = 0x%08x\r\n", (uint)ui_ecc_code);
 
 		ui_pkt_hd |= (ui_ecc_code << 24);
 
@@ -172,12 +201,15 @@ static ER dsi_lp_write_cmd(DSI_LANESEL ui_data_lane, UINT32 ui_dsc_cmd, UINT8 *p
 			dsi_set_escape_transmission(ui_data_lane, 0x0F, DSI_SET_ESC_NOT_STOP);
 			ui_pkt_hd = 0x000F0F08;
 			ui_ecc_code = (dsi_gen_ecc(ui_pkt_hd) & 0xFF);
+			//debug_msg("EoT ECC = 0x%02x\r\n", (uint)ui_ecc_code);
 			dsi_set_escape_transmission(ui_data_lane, ui_ecc_code, DSI_SET_ESC_STOP_WITH_ESC_CMD);
 		}
 	} else {
 		ui_pkt_hd = DATA_TYPE_LONG_WRITE;
 		ui_pkt_hd |= ((param_no + 1) << 8);
 		ui_ecc_code = (dsi_gen_ecc(ui_pkt_hd) & 0xFF);
+
+		//EMU_DSI_LOG_MSG("emu_dsiLPWriteCmd ui_ecc_code = 0x%08x\r\n", (uint)ui_ecc_code);
 
 		ui_pkt_hd |= (ui_ecc_code << 24);
 
@@ -190,9 +222,11 @@ static ER dsi_lp_write_cmd(DSI_LANESEL ui_data_lane, UINT32 ui_dsc_cmd, UINT8 *p
 		dsi_set_escape_entry(ui_data_lane, (UINT32)ULPS_ENTRY_CMD_LPDT, FALSE);
 
 		//1. Packet Header
+		//("Start send long packet via Low power => ");
 		for (ui_param_cnt = 0; ui_param_cnt <= 3; ui_param_cnt++) {
 			ui_trans_data = ((ui_pkt_hd >> (ui_param_cnt * 8)) & 0xFF);
 			dsi_set_escape_transmission(ui_data_lane, ui_trans_data, DSI_SET_ESC_NOT_STOP);
+			//EMU_DSI_LOG_MSG("[0x%02x] ", (uint)ui_trans_data);
 		}
 
 		//2. DCS command always be 1st byte of packet data in long packet
@@ -200,19 +234,21 @@ static ER dsi_lp_write_cmd(DSI_LANESEL ui_data_lane, UINT32 ui_dsc_cmd, UINT8 *p
 
 		DSI_IND_MSG(" [Data00] : [0x%02x]\r\n", (uint)ui_dsc_cmd);
 
-		dsi_cmd_payload[0] = ui_dsc_cmd;
+		test_pat2[0] = ui_dsc_cmd;
 
 		//3. Send remain data 1 ~ n
 		for (ui_param_cnt = 0; ui_param_cnt < param_no; ui_param_cnt++) {
 			dsi_set_escape_transmission(ui_data_lane, param[ui_param_cnt], DSI_SET_ESC_NOT_STOP);
 			DSI_IND_MSG(" [Data%02d] : [0x%02x]\r\n", (uint)ui_param_cnt + 1, param[ui_param_cnt]);
-			dsi_cmd_payload[ui_param_cnt + 1] = param[ui_param_cnt];
+			test_pat2[ui_param_cnt + 1] = param[ui_param_cnt];
 		}
 
 		//4. Final generate 2 bytes Checksum data
-		ui_trans_data = dsi_gen_crc((CHAR *)&dsi_cmd_payload[0], (UINT16)(param_no + 1));
+		ui_trans_data = dsi_gen_crc((CHAR *)&test_pat2[0], (UINT16)(param_no + 1));
 
 		DSI_IND_MSG("    CRC   : [0x%04x]\r\n", (uint)ui_trans_data);
+
+		//debug_msg("Generate CRC = 0x%04x\r\n", ui_trans_data);
 
 		dsi_set_escape_transmission(ui_data_lane, (ui_trans_data & 0xFF), DSI_SET_ESC_NOT_STOP);
 
@@ -225,6 +261,7 @@ static ER dsi_lp_write_cmd(DSI_LANESEL ui_data_lane, UINT32 ui_dsc_cmd, UINT8 *p
 static ER dsi_lp_read_cmd(DSI_LANESEL ui_data_lane, UINT32 ui_dsc_cmd, UINT8 * param, UINT32 param_no, DSI_PACKET_TYPE pkt_type, BOOL b_eot)
 {
     UINT32 ui_pkt_hd = 0;
+    //UINT32 uiPacketHeader;
     UINT32 ui_trans_data;
     UINT32 ui_param_cnt;
     UINT32 ui_ecc_code;
@@ -246,8 +283,11 @@ static ER dsi_lp_read_cmd(DSI_LANESEL ui_data_lane, UINT32 ui_dsc_cmd, UINT8 * p
         {
             ui_pkt_hd |= (param[ui_param_cnt] << 16);
         }
+        //DSI_IND_MSG("emu_dsiLPWriteCmd = 0x%08x\r\n", (uint)ui_pkt_hd);
 
         ui_ecc_code = (dsi_gen_ecc(ui_pkt_hd) & 0xFF);
+
+        //DSI_IND_MSG("emu_dsiLPWriteCmd uiECCCode = 0x%08x\r\n", (uint)ui_ecc_code);
 
         ui_pkt_hd |= (ui_ecc_code << 24);
 
@@ -275,11 +315,69 @@ static ER dsi_lp_read_cmd(DSI_LANESEL ui_data_lane, UINT32 ui_dsc_cmd, UINT8 * p
             dsi_set_escape_transmission(ui_data_lane, 0x0F, DSI_SET_ESC_NOT_STOP);
             ui_pkt_hd = 0x000F0F08;
             ui_ecc_code = (dsi_gen_ecc(ui_pkt_hd) & 0xFF);
+            //debug_msg("EoT ECC = 0x%02x\r\n", (uint)ui_ecc_code);
             dsi_set_escape_transmission(ui_data_lane, ui_ecc_code, DSI_SET_ESC_STOP_WITH_ESC_CMD);
         }
     }
+#if 0
+    else
+    {
+        uiPKTHD = DATA_TYPE_LONG_WRITE;
+        uiPKTHD |= ((paramNo + 1)<<8);
+        uiECCCode = (dsi_GenECC(uiPKTHD) & 0xFF);
+
+        //EMU_DSI_LOG_MSG("emu_dsiLPWriteCmd uiECCCode = 0x%08x\r\n", uiECCCode);
+
+        uiPKTHD |= (uiECCCode << 24);
+
+        DSI_IND_MSG("emu_dsiLPWriteCmd Packet header = 0x%08x\r\n", uiPKTHD);
+
+        DSI_IND_MSG("   [ DI] [0x%02x]\r\n", (uiPKTHD & 0xFF));
+        DSI_IND_MSG("   [WC0] [0x%02x]\r\n", ((uiPKTHD & 0xFF00)>>8));
+        DSI_IND_MSG("   [WC1] [0x%02x]\r\n", ((uiPKTHD & 0xFF0000)>>16));
+        DSI_IND_MSG("   [ECC] [0x%02x]\r\n", ((uiPKTHD & 0xFF000000)>>24));
+        dsi_setEscapeEntry(uiDataLane, (UINT32)ULPS_ENTRY_CMD_LPDT, FALSE);
+
+        //1. Packet Header
+        //("Start send long packet via Low power => ");
+        for(uiParamCnt = 0; uiParamCnt <= 3; uiParamCnt++)
+        {
+            uiTransData = ((uiPKTHD >> (uiParamCnt * 8))& 0xFF);
+            dsi_setEscapeTransmission(uiDataLane, uiTransData, DSI_SET_ESC_NOT_STOP);
+            //EMU_DSI_LOG_MSG("[0x%02x] ", uiTransData);
+        }
+
+        //2. DCS command always be 1st byte of packet data in long packet
+        dsi_setEscapeTransmission(uiDataLane, uiDCSCmd, DSI_SET_ESC_NOT_STOP);
+
+        DSI_IND_MSG(" [Data00] : [0x%02x]\r\n", uiDCSCmd);
+
+        testPat2[0] = uiDCSCmd;
+
+        //3. Send remain data 1 ~ n
+        for(uiParamCnt = 0; uiParamCnt < paramNo; uiParamCnt++)
+        {
+            dsi_setEscapeTransmission(uiDataLane, param[uiParamCnt], DSI_SET_ESC_NOT_STOP);
+            DSI_IND_MSG(" [Data%02d] : [0x%02x]\r\n", uiParamCnt+1, param[uiParamCnt]);
+            testPat2[uiParamCnt+1] = param[uiParamCnt];
+        }
+
+        //4. Final generate 2 bytes Checksum data
+        uiTransData = dsi_GenCRC((CHAR *)&testPat2[0], (UINT16)(paramNo+1));
+
+        DSI_IND_MSG("    CRC   : [0x%04x]\r\n", uiTransData);
+
+        //debug_msg("Generate CRC = 0x%04x\r\n", uiTransData);
+
+        dsi_setEscapeTransmission(uiDataLane, (uiTransData & 0xFF), DSI_SET_ESC_NOT_STOP);
+
+        dsi_setEscapeTransmission(uiDataLane, ((uiTransData >> 8)&0xFF), DSI_SET_ESC_STOP_WITH_ESC_CMD);
+    }
+#endif
     return E_OK;
 }
+
+#endif
 
 static ER disp_device_init(T_LCD_PARAM *p_mode)
 {
@@ -423,7 +521,7 @@ static ER disp_device_init(T_LCD_PARAM *p_mode)
 
 #ifdef __KERNEL__
 /* dispdev_set_display does not propagate these individual control errors.
- * Both transparent-mask video and RAW need the same full byte range. */
+ * Grayscale, masked color and RAW all need the full byte range. */
 static ER configure_full_range(DISPDEV_IOCTRL control)
 {
 	DISPDEV_IOCTRL_PARAM ctrl = {0};
@@ -965,8 +1063,16 @@ static ER dispdev_close_if_dsi(void)
 	UINT32                  i, cmd_number, data_cnt;
 	T_PANEL_CMD              *p_standby = NULL;
 	DISPDEV_IOCTRL_PARAM    dev_io_ctrl;
+#if !_CFG_USE_LP_
+	DSI_CMD_RW_CTRL_PARAM   dcs_context;
+#endif
 	DSI_CMD_CTRL_PARAM      dcs_ctrl_context;
+//#if   (DISPLCDSEL_IFDSI_TYPE == DISPLCDSEL_IFDSI_LCD1)
 	DISPDEV_IOCTRL          p_disp_dev_control = p_ifdsi_io_control1;
+//#elif (DISPLCDSEL_IFDSI_TYPE == DISPLCDSEL_IFDSI_LCD2)
+//	DISPDEV_IOCTRL          p_disp_dev_control = p_ifdsi_io_control2;
+//#endif
+
 
 	BOOL                    b_eopt = TRUE;
 #ifndef __KERNEL__
@@ -974,26 +1080,49 @@ static ER dispdev_close_if_dsi(void)
 #endif
 	unsigned long           flags;
 
-	dispanl_debug(("^GcloseIFDsi START\r\n"));
 
+	dispanl_debug(("^GcloseIFDsi START\r\n"));
 #ifdef __KERNEL__
 	WRITE_ONCE(full_range, false);
 #endif
+
 	dev_io_ctrl.SEL.SET_ENABLE.b_en = FALSE;
+	/*    if(dsi_get_config(DSI_CONFIG_ID_PIXPKT_MODE) == DSI_PIXMODE_VIDEO_MODE)
+	    {
+			p_disp_dev_control(DISPDEV_IOCTRL_WAIT_FRAMEEND, NULL);
+			p_disp_dev_control(DISPDEV_IOCTRL_SET_ENABLE, &dev_io_ctrl); //Disable ide
+			dsi_wait_frame_end();
+			dsi_set_tx_en(FALSE, TRUE);                               //Disable DSI
+		}
+		else
+		{
+			dsi_wait_frame_end();
+			p_disp_dev_control(DISPDEV_IOCTRL_SET_ENABLE, &dev_io_ctrl); //Disable ide
+			dsi_set_tx_en(FALSE, TRUE);
+			p_disp_dev_control(DISPDEV_IOCTRL_WAIT_FRAMEEND, NULL);
+			p_disp_dev_control(DISPDEV_IOCTRL_WAIT_FRAMEEND, NULL);
+		}*/
 	{
+		//DBG_ERR("wait dsi_wait_frame_end\r\n");
+		// dsi_wait_frame_end();
 		loc_cpu(flags);
 		p_disp_dev_control(DISPDEV_IOCTRL_SET_ENABLE, &dev_io_ctrl); //Disable ide
 		dsi_set_tx_en(FALSE, FALSE);                              //Disable DSI
 		unl_cpu(flags);
+		//DBG_ERR("wait ide frame end .....\r\n");
 		p_disp_dev_control(DISPDEV_IOCTRL_WAIT_FRAMEEND, NULL);
+		//DBG_ERR("wait frame 1\r\n");
 		p_disp_dev_control(DISPDEV_IOCTRL_WAIT_FRAMEEND, NULL);
+		//DBG_ERR("wait frame 2\r\n");
 
 		dev_io_ctrl.SEL.SET_DEVICE.disp_dev_type = DISPDEV_TYPE_RGB_SERIAL; //switch to display format 0
 		p_disp_dev_control(DISPDEV_IOCTRL_SET_DEVICE, &dev_io_ctrl);
 
 	}
+//#if   (DISPLCDSEL_IFDSI_TYPE == DISPLCDSEL_IFDSI_LCD1)
 	dev_io_ctrl.SEL.SET_CLK_EN.b_clk_en = FALSE;
 	p_disp_dev_control(DISPDEV_IOCTRL_SET_CLK_EN, &dev_io_ctrl);
+//#endif
 
 	p_standby = dispdev_get_standby_cmd_dsi(&cmd_number);
 
@@ -1013,12 +1142,29 @@ static ER dispdev_close_if_dsi(void)
 				dispdev_platform_delay_us(p_standby[i].ui_value);
 				i++;
 			} else if (p_standby[i].ui_address == DSICMD_CMD) {
+#if !_CFG_USE_LP_
+				dcs_context.b_bta_en = FALSE;
+				dcs_context.b_bta_only = FALSE;
+				dcs_context.ui_cmd_no = 1;
+				dcs_context.b_eot_en = FALSE;
+				dcs_context.ui_sram_ofs = 128;
+#endif
 				dcs_ctrl_context.ui_param_cnt = 0;
 				dcs_ctrl_context.ui_virtual_channel = 0;
 
 				dcs_ctrl_context.ui_dcs_cmd = p_standby[i].ui_value;
 
 				for (data_cnt = i + 1; data_cnt < cmd_number; data_cnt++) {
+					/*if (p_standby[data_cnt].ui_address == DSICMD_DATA) {
+						//data cnt++;
+						if (p_standby[data_cnt].ui_value > 0xFF) {
+							DSI_ERR_MSG("MIPI command exceed 1 bytes error 0x%08x\r\n", p_standby[data_cnt].ui_value);
+						}
+						dsi_cmd_param[dcs_ctrl_context.ui_param_cnt] = p_standby[data_cnt].ui_value;
+						dcs_ctrl_context.ui_param_cnt++;
+					} else {
+						break;
+					}*/
 					if (p_standby[data_cnt].ui_address != DSICMD_DATA) {
 						break;
 					}
@@ -1033,25 +1179,43 @@ static ER dispdev_close_if_dsi(void)
 					dcs_ctrl_context.ui_packet_type = DSI_SHORT_PACKET;
 					dcs_ctrl_context.ui_data_type = DATA_TYPE_SHORT_WRITE_NO_PARAM;
 					dcs_ctrl_context.ui_param = NULL;
+#if _CFG_USE_LP_
 					dsi_cmd_param[0] = 0x0;
 					dsi_lp_write_cmd(DSI_DATA_LANE_0, dcs_ctrl_context.ui_dcs_cmd, dsi_cmd_param, 0, DSI_SHORT_PACKET, b_eopt);
+#endif
 
 				} else if (dcs_ctrl_context.ui_param_cnt == 1) {
 					dcs_ctrl_context.ui_packet_type = DSI_SHORT_PACKET;
 					dcs_ctrl_context.ui_data_type = DATA_TYPE_SHORT_WRITE_1_PARAM;
 					dcs_ctrl_context.ui_param = (UINT8 *)&dsi_cmd_param;
+#if _CFG_USE_LP_
 					dsi_cmd_param[0] = 0x0;
 					dsi_lp_write_cmd(DSI_DATA_LANE_0, dcs_ctrl_context.ui_dcs_cmd, dsi_cmd_param, 1, DSI_SHORT_PACKET, b_eopt);
+#endif
 				} else {
 					dcs_ctrl_context.ui_packet_type = DSI_LONG_PACKET;
 					dcs_ctrl_context.ui_data_type = DATA_TYPE_LONG_WRITE;
 					dcs_ctrl_context.ui_param = (UINT8 *)&dsi_cmd_param;
+#if _CFG_USE_LP_
 					dsi_cmd_param[0] = 0x0;
 					dsi_lp_write_cmd(DSI_DATA_LANE_0, dcs_ctrl_context.ui_dcs_cmd, dsi_cmd_param, dcs_ctrl_context.ui_param_cnt, DSI_LONG_PACKET, b_eopt);
+#endif
 				}
+				/*
+				else
+				{
+				    DSI_ERR_MSG("Max 8 param \r\n");
+				}
+				*/
+#if !_CFG_USE_LP_
+				dcs_context.p_dsi_cmd_ctx = &dcs_ctrl_context;
+				dsi_set_hs_dcs_command(&dcs_context);
+#endif
 
+				//dispdev_write_lcd_reg(p_mode->p_cmd_queue[i].ui_address, p_mode->p_cmd_queue[i].ui_value);
 				i += (dcs_ctrl_context.ui_param_cnt + 1);
 			} else {
+				//dispdev_write_lcd_reg(p_mode->p_cmd_queue[i].ui_address, p_mode->p_cmd_queue[i].ui_value);
 				i += (dcs_ctrl_context.ui_param_cnt + 1);
 			}
 		}
@@ -1063,22 +1227,38 @@ static ER dispdev_close_if_dsi(void)
 	p_disp_dev_control(DISPDEV_IOCTRL_GET_SRCCLK, &dev_io_ctrl);
 
 	switch (dev_io_ctrl.SEL.GET_SRCCLK.src_clk) {
-	case DISPCTRL_SRCCLK_PLL1: {
+	case DISPCTRL_SRCCLK_PLL1:
+	/*case DISPCTRL_SRCCLK_IDE2_PLL1:*/ {
 			src_pll = PLL_ID_1;
 		}
 		break;
 
-	case DISPCTRL_SRCCLK_PLL4: {
+	/*case DISPCTRL_SRCCLK_PLL2:
+	case DISPCTRL_SRCCLK_IDE2_PLL2: {
+			src_pll = PLL_ID_2;
+		}
+		break;*/
+
+	case DISPCTRL_SRCCLK_PLL4:
+	/*case DISPCTRL_SRCCLK_IDE2_PLL4:*/ {
 			src_pll = PLL_ID_4;
 		}
 		break;
 
-	case DISPCTRL_SRCCLK_PLL6: {
+	case DISPCTRL_SRCCLK_PLL6:
+	/*case DISPCTRL_SRCCLK_IDE2_PLL6:*/ {
 			src_pll = PLL_ID_6;
 		}
 		break;
 
-	case DISPCTRL_SRCCLK_PLL9: {
+	/*case DISPCTRL_SRCCLK_PLL14:
+	case DISPCTRL_SRCCLK_IDE2_PLL14: {
+			src_pll = PLL_ID_14;
+		}
+		break;*/
+
+	case DISPCTRL_SRCCLK_PLL9:
+	/*case DISPCTRL_SRCCLK_IDE2_PLL9:*/ {
 			src_pll = PLL_ID_9;
 		}
 		break;
@@ -1086,6 +1266,7 @@ static ER dispdev_close_if_dsi(void)
 	default:
 		DBG_ERR("Unknow src clock = %d\r\n", (int)(dev_io_ctrl.SEL.GET_SRCCLK.src_clk));
 		return E_SYS;
+		//break;
 	}
 
 	if (disp_dev_src_freq != 0) {
@@ -1113,27 +1294,124 @@ static ER dispdev_close_if_dsi(void)
 */
 static void dispdev_write_lcd_reg(UINT32 ui_addr, UINT32 ui_value)
 {
+	//#if   (DISPLCDSEL_IFDSI_TYPE == DISPLCDSEL_IFDSI_LCD1)
+	//DISPDEV_IOCTRL          p_disp_dev_control = p_ifdsi_io_control1;
+	//#elif (DISPLCDSEL_IFDSI_TYPE == DISPLCDSEL_IFDSI_LCD2)
+	//DISPDEV_IOCTRL          p_disp_dev_control = p_ifdsi_io_control2;
+	//#endif
+	//dispdev_writeToLcdMi(p_disp_dev_control, ui_addr, ui_value);
 }
 
-/* Issue the register request on lane 0, then request bus turnaround. */
-static UINT32 dispdev_read_lcd_reg(UINT32 ui_addr)
-{
-	DSI_CMD_CTRL_PARAM command = {
-		.ui_data_type = DATA_TYPE_SHORT_READ_NO_PARAM,
-		.ui_packet_type = DSI_SHORT_PACKET,
-	};
-	DSI_CMD_RW_CTRL_PARAM request = {
-		.ui_cmd_no = 1,
-		.b_bta_en = TRUE,
-		.b_bta_only = TRUE,
-		.ui_sram_ofs = 0x80,
-		.p_dsi_cmd_ctx = &command,
-	};
+//#define OUTW(addr,value)    (*(UINT32 volatile *)(addr) = (UINT32)(value))
 
-	dsi_cmd_param[0] = 0;
-	dsi_lp_read_cmd(DSI_DATA_LANE_0, ui_addr, dsi_cmd_param, 0, DSI_SHORT_PACKET, TRUE);
-	dsi_set_hs_dcs_command(&request);
-	return 0;
+/*
+    Read LCD Register
+
+    Read LCD Register
+
+    @param[in] p_devif   Please refer to dispdevctrl.h for details.
+    @param[in] ui_addr   LCD Register Offset.
+
+    @return Read back LCD Register value
+*/
+static UINT32  dispdev_read_lcd_reg(UINT32 ui_addr)
+{
+#if 0
+	DSI_CMD_RW_CTRL_PARAM	dcsContext;
+	DSI_CMD_CTRL_PARAM		dcsCtrlContext;
+	UINT32					uiValue=0x0;
+
+	dcsContext.b_bta_en = TRUE;
+	dcsContext.b_bta_only = FALSE;
+	dcsContext.ui_cmd_no = 1;
+	dcsContext.ui_sram_ofs = 0x80;
+
+	dcsCtrlContext.ui_data_type = DATA_TYPE_SHORT_READ_NO_PARAM;
+	dcsCtrlContext.ui_packet_type = DSI_SHORT_PACKET;
+	dcsCtrlContext.ui_virtual_channel = 0;
+	dcsCtrlContext.ui_dcs_cmd = ui_addr;
+	dcsCtrlContext.ui_param = NULL;
+	dcsCtrlContext.ui_param_cnt = 0;
+
+	dcsContext.p_dsi_cmd_ctx = &dcsCtrlContext;
+	dsi_set_hs_dcs_command_BTA(&dcsContext);
+
+	uiValue = dsi_get_config(DSI_CONFIG_ID_BTA_VALUE);
+
+	return uiValue;
+#else
+	DSI_CMD_RW_CTRL_PARAM	dcsContext = {0};
+	DSI_CMD_CTRL_PARAM		dcsCtrlContext = {0};
+	UINT32					uiValue=0x0;
+#if _CFG_USE_LP_
+	BOOL                    bEoPT = TRUE;
+//	UINT32					uiDsiCmdCtrl;
+//	UINT32					SRAM_RD_CNT;
+//	UINT32					uiReadCnt;
+//	UINT32					uiRdCnt;
+//	UINT32					SRAM_RD_OFS;
+#endif
+	dcsContext.b_bta_en = FALSE;
+	dcsContext.b_bta_only = FALSE;
+	dcsContext.ui_cmd_no = 1;
+	dcsContext.ui_sram_ofs = 0x80;
+    dcsContext.b_eot_en = 0;
+
+	dcsCtrlContext.ui_data_type = DATA_TYPE_SHORT_READ_NO_PARAM;
+	dcsCtrlContext.ui_packet_type = DSI_SHORT_PACKET;
+	dcsCtrlContext.ui_virtual_channel = 0;
+	dcsCtrlContext.ui_dcs_cmd = ui_addr;
+	dcsCtrlContext.ui_param = NULL;
+	dcsCtrlContext.ui_param_cnt = 0;
+
+#if !_CFG_USE_LP_
+	dcsContext.p_dsi_cmd_ctx = &dcsCtrlContext;
+	dsi_set_hs_dcs_command(&dcsContext);
+#else
+//	if(dcsCtrlContext.uiParamCnt == 0)
+//    {
+        dcsCtrlContext.ui_packet_type = DSI_SHORT_PACKET;
+        dcsCtrlContext.ui_data_type = DATA_TYPE_SHORT_READ_NO_PARAM;
+        dcsCtrlContext.ui_param = NULL;
+        dsi_cmd_param[0] = 0x0;
+        dsi_lp_read_cmd(DSI_DATA_LANE_0, dcsCtrlContext.ui_dcs_cmd, dsi_cmd_param, 0, DSI_SHORT_PACKET, bEoPT);
+//    }
+/*
+    else if(dcsCtrlContext.uiParamCnt == 1)
+    {
+        dcsCtrlContext.uiPacketType = DSI_SHORT_PACKET;
+        dcsCtrlContext.ui_data_type = DATA_TYPE_SHORT_WRITE_1_PARAM;
+        dcsCtrlContext.uiParam = (UINT8 *)&dsiCmdParam;
+        dsi_LPWriteCmd(DSI_DATA_LANE_0, dcsCtrlContext.uiDCSCmd, dsiCmdParam, 1, DSI_SHORT_PACKET, bEoPT);
+    }
+    else
+    {
+        dcsCtrlContext.uiPacketType = DSI_LONG_PACKET;
+        dcsCtrlContext.ui_data_type = DATA_TYPE_LONG_WRITE;
+        dcsCtrlContext.uiParam = (UINT8 *)&dsiCmdParam[0];
+        dsi_LPWriteCmd(DSI_DATA_LANE_0, dcsCtrlContext.uiDCSCmd, dsiCmdParam, dcsCtrlContext.uiParamCnt, DSI_LONG_PACKET, bEoPT);
+    }
+*/
+	dcsContext.b_bta_en = TRUE;
+	dcsContext.b_bta_only = TRUE;
+	dcsContext.ui_cmd_no = 1;
+	dcsContext.ui_sram_ofs = 0x80;
+    dcsContext.b_eot_en = 0;
+
+	dcsCtrlContext.ui_data_type = DATA_TYPE_SHORT_READ_NO_PARAM;
+	dcsCtrlContext.ui_packet_type = DSI_SHORT_PACKET;
+	dcsCtrlContext.ui_virtual_channel = 0;
+	dcsCtrlContext.ui_dcs_cmd = 0x0;
+	dcsCtrlContext.ui_param = NULL;
+	dcsCtrlContext.ui_param_cnt = 0;
+
+	dcsContext.p_dsi_cmd_ctx = &dcsCtrlContext;
+
+	dsi_set_hs_dcs_command(&dcsContext);
+
+#endif
+	return uiValue;
+#endif
 }
 
 /*
@@ -1149,6 +1427,7 @@ static UINT32 dispdev_read_lcd_reg(UINT32 ui_addr)
 */
 static ER dispdev_get_lcd_dsi_size(DISPDEV_GET_PRESIZE *t_size)
 {
+	//UINT32                  i;
 	T_LCD_PARAM              *p_mode      = NULL;
 	T_LCD_PARAM              *p_config_mode = NULL;
 #ifndef __KERNEL__
@@ -1156,7 +1435,13 @@ static ER dispdev_get_lcd_dsi_size(DISPDEV_GET_PRESIZE *t_size)
 #endif
 	UINT32                  mode_number;
 	PINMUX_FUNC_ID          pin_func_id;
+	//DISPDEV_IOCTRL_PARAM    dev_io_ctrl;
+//#if   (DISPLCDSEL_IFDSI_TYPE == DISPLCDSEL_IFDSI_LCD1)
 	DISPDEV_IOCTRL          p_disp_dev_control = p_ifdsi_io_control1;
+//#elif (DISPLCDSEL_IFDSI_TYPE == DISPLCDSEL_IFDSI_LCD2)
+//	DISPDEV_IOCTRL          p_disp_dev_control = p_ifdsi_io_control2;
+//#endif
+
 
 	dispanl_debug(("^GgetLcdSize START\r\n"));
 
@@ -1169,14 +1454,32 @@ static ER dispdev_get_lcd_dsi_size(DISPDEV_GET_PRESIZE *t_size)
 	t_size->ui_win_width = 0;
 	t_size->ui_win_height = 0;
 
+	//
+	//  Sortig the SysInit Config mode support
+	//
+//#if (DISPLCDSEL_IFDSI_TYPE == DISPLCDSEL_IFDSI_LCD1)
 	pin_func_id = PINMUX_FUNC_ID_LCD;
+//#elif ((DISPLCDSEL_IFDSI_TYPE == DISPLCDSEL_IFDSI_LCD2))
+//	pin_func_id = PINMUX_FUNC_ID_LCD2;
+//#endif
 #ifndef __KERNEL__
 	lcd_mode = pinmux_get_dispmode(pin_func_id);
 #endif
 	p_config_mode = dispdev_get_config_mode_dsi(&mode_number);
+#if 0
+	if ((p_config_mode != NULL) && (mode_number > 0)) {
+		for (i = 0; i < mode_number; i++) {
+			if (p_config_mode[i].panel.lcd_mode == lcd_mode) {
+				p_mode = (T_LCD_PARAM *)&p_config_mode[i];
+				break;
+			}
+		}
+	}
+#else
 	if (p_config_mode != NULL) {
 		p_mode = (T_LCD_PARAM *)&p_config_mode[0];
 	}
+#endif
 	if (p_mode == NULL) {
 #ifndef __KERNEL__
 		DBG_ERR("lcd_mode=%d not support\r\n", lcd_mode);
@@ -1192,12 +1495,18 @@ static ER dispdev_get_lcd_dsi_size(DISPDEV_GET_PRESIZE *t_size)
 	return E_OK;
 }
 
+
+
 /*
     Set TV Display Device IOCTRL function pointer
 */
 static void dispdev_set_if_dsi_ioctrl(FP p_io_ctrl_func)
 {
+//#if (DISPLCDSEL_IFDSI_TYPE == DISPLCDSEL_IFDSI_LCD1)
 	p_ifdsi_io_control1 = (DISPDEV_IOCTRL)p_io_ctrl_func;
+//#elif (DISPLCDSEL_IFDSI_TYPE == DISPLCDSEL_IFDSI_LCD2)
+//	p_ifdsi_io_control2 = (DISPDEV_IOCTRL)p_io_ctrl_func;
+//#endif
 }
 
 /*
@@ -1205,9 +1514,16 @@ static void dispdev_set_if_dsi_ioctrl(FP p_io_ctrl_func)
 */
 static ER dispdev_set_device_rotate(DISPDEV_LCD_ROTATE rot)
 {
+	//UINT32          mode_no,index;
+	//T_LCD_ROT        *p_cmd_rot=NULL;
+	//BOOL            b_valid = FALSE;
+
 	return E_NOSPT;
 }
 
+
+
+//#if   (DISPLCDSEL_IFDSI_TYPE == DISPLCDSEL_IFDSI_LCD1)
 /**
     Get LCD 1 Device Object
 
@@ -1224,3 +1540,17 @@ DISPDEV_IOCTRL dispdev_get_lcd1_dev_io_ctrl(void)
 {
 	return p_ifdsi_io_control1;
 }
+
+//#elif (DISPLCDSEL_IFDSI_TYPE == DISPLCDSEL_IFDSI_LCD2)
+/**
+    Get LCD 2 Device Object
+
+    Get LCD 2 Device Object. This Object is used to control the LCD Device.
+
+    @return The pointer of LCD Display Device object.
+*/
+//PDISPDEV_OBJ dispdev_get_lcd2_dev_obj(void)
+//{
+//	return &disp_dev_ifdsi_obj_lcd2;
+//}
+//#endif

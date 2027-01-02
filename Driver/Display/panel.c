@@ -16,8 +16,8 @@
 #define V_BLANKING      0x20
 
 /* Fixed four-lane RGB888 video timing shared by video, patterns and RAW. */
-#define DSI_TARGET_CLK  400
-#define _IDE_FDCLK      66666668
+#define DSI_TARGET_CLK  600
+#define _IDE_FDCLK      100000000
 
 const T_LCD_PARAM t_mode_dsi[] = {
 	/***********       MI Serial Format 1      *************/
